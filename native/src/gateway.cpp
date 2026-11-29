@@ -1,4 +1,7 @@
 #include "holos/gateway.hpp"
+#ifdef HOLOS_CONTEXTUAL_STRESS
+#include "holos/contextual_stress.hpp"
+#endif
 
 #include "json.hpp"
 #include "jobs.hpp"
@@ -769,6 +772,24 @@ struct GatewayState {
     std::atomic_size_t connections = 0;
     std::atomic_flag running = ATOMIC_FLAG_INIT;
 
+#ifdef HOLOS_CONTEXTUAL_STRESS
+    void contextual(const Request& request, const Connection& wire) {
+        const auto body = read_body(request, wire, contextual_max_request);
+        if (!body) return;
+        const auto cancelled = [&] { return stopped.load(std::memory_order_acquire) || wire.cancelled(); };
+        try {
+            const auto resolution = addons.contextual_stress->resolve(*body, cancelled);
+            if (!cancelled()) wire.json(200, resolution,
+                "X-Holos-Stress-Recipe: " + std::string(addons.contextual_stress->recipe()) + "\r\n");
+        } catch (const ContextualPayload&) {
+            if (!cancelled()) wire.error(422, "contextual_invalid_projection");
+        } catch (const ContextualBusy&) {
+            if (!cancelled()) wire.error(503, "contextual_busy", "Retry-After: 1\r\n");
+        } catch (...) {
+            if (!cancelled()) wire.error(500, "contextual_inference_failed");
+        }
+    }
+#endif
     void connection(int fd) {
         Connection wire(fd);
         Request request;
@@ -785,6 +806,10 @@ struct GatewayState {
         }
         if (auth && !authorized(request, *auth))
             return wire.error(401, "unauthorized", "WWW-Authenticate: Bearer\r\n");
+#ifdef HOLOS_CONTEXTUAL_STRESS
+        if (addons.contextual_stress && request.path == "/v1/contextual-stress-prepared" && request.method == "POST")
+            return contextual(request, wire);
+#endif
         if (request.path == "/v1/jobs" || request.path.starts_with("/v1/jobs/")) return offline(request,wire);
         if (request.path == "/v1/capabilities" && request.method == "GET") {
             using Json=nlohmann::json;
@@ -801,6 +826,12 @@ struct GatewayState {
                 result["offline"].update(Json{{"cacheVersion",2},{"pauseMs",260},{"maxRequestBytes",2*1024*1024},
                                              {"maxChapters",256},{"maxBlocksPerChapter",1024},{"maxSegmentsPerBlock",16}});
             }
+#ifdef HOLOS_CONTEXTUAL_STRESS
+            if (addons.contextual_stress) {
+                result["contextualStressPrepared"] = {{"version",1},{"profile",contextual_profile},
+                    {"textMode",prepared_text_mode},{"recipe",addons.contextual_stress->recipe()}};
+            }
+#endif
             if (!adaptive_live.empty() || !adaptive_offline.empty()) {
                 auto adaptive_descriptors=[&](const VoiceCatalog& catalog) {
                     Json result=Json::array();
@@ -968,6 +999,15 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
         if (!loopback && ipv6.sin6_addr.s6_addr[0] != 0xfd)
             throw std::invalid_argument("IPv6 bind requires loopback or locally assigned ULA");
     } else throw std::invalid_argument("numeric bind required");
+    if (state_->addons.contextual_stress) {
+#ifdef HOLOS_CONTEXTUAL_STRESS
+        if (!loopback || token.empty() || !offline || !state_->engine->supports_prepared_text() ||
+            !offline->supports_prepared_text())
+            throw std::invalid_argument("contextual stress requires authenticated loopback prepared narration");
+#else
+        throw std::invalid_argument("contextual stress support is disabled");
+#endif
+    }
     if (!loopback && token.empty()) throw std::invalid_argument("non-loopback bind requires bearer token");
     if (!token.empty()) {
         if (token.size() < 32 || token.size() > 256 ||

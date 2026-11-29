@@ -1,0 +1,25 @@
+# Private Holos voice enrollment v1
+
+Enrollment is opt-in and disabled until the server is configured with both `HOLOS_VOICE_ENCODER_ASSETS` and `HOLOS_PRIVATE_VOICE_STORE`. Use CPU Holos with prepared adaptive voices, offline jobs, a bearer-token file, and a loopback listener behind trusted private HTTPS. Private LAN HTTP is ineligible. Use a read-only model mount and an existing writable 0700 state directory owned by the server UID. The state directory must be dedicated to this installation and mounted persistently if it runs in a container.
+
+The installation and its shared bearer credential form one owner. All devices sharing that credential can list, use, and delete the same voices. Deploy separate installations and storage for separate owners. An operator credential rotation grants the new bearer credential access to the same installation. Reader resets its verified selection and sample transfer when its saved endpoint or credential changes.
+
+## Model and audio contract
+
+Use the [Reader release Voice Encoder](https://github.com/smyhlin/HolosReader/releases/tag/onnx-addons-v1), `voice_encoder.onnx`, with 97,359,300 bytes and SHA-256 `31c2cd3a8b9d7849b7fd9c485f28b469148a71db4ee01362d93e720f5a881fc1`. The [upstream Voice Encoder checkpoint](https://huggingface.co/patriotyk/HolosTTS/blob/5d40fbaa99e55ebd3359a161bc86728ffdbd5c5f/voice_encoder.pt) at `5d40fbaa99e55ebd3359a161bc86728ffdbd5c5f` has SHA-256 `81d6134dbfe105131d908333f5132a01c471e80d9070f5f381745eabdd48fe74` and the upstream package includes the [MIT license](https://huggingface.co/patriotyk/HolosTTS/blob/5d40fbaa99e55ebd3359a161bc86728ffdbd5c5f/LICENSE). The Reader release card documents the quantized derivative and its waveform parity. The old in-tree Android exporter does not reproduce this artifact from the checkpoint's state dictionary. Stage the exact pinned release graph and keep the model and notice outside the server source and CI outputs.
+
+The graph accepts float `audio[1,samples]` at 24 kHz and returns float `style[1,256]`. WAV samples are scaled by 32768 and linearly resampled. The server requires finite output and normalizes it to unit L2 norm before passing the same float tensor shape used for Holos presets. The server accepts RIFF mono uncompressed PCM16, 8–96 kHz, 1–15 seconds and up to 3 MiB. This is a stricter contract than Reader's local clone path, which downmixes PCM16 channels, reads up to 16 MiB, requires one second after resampling and clips excess samples to 15 seconds. Local settings recommend a 5–15 second recording.
+
+## Wire operations
+
+All routes are authenticated. Request capabilities with `X-Holos-Voice-Enrollment: 1`. A ready profile has `voiceEnrollment.version=1`, `ownerScope=deployment-owner-v1`, the concrete WAV limits, and its enrollment, listing and deletion operations. Private voices appear in the prepared catalogs for eligible Play and Save operations. Older clients keep the preset catalogs.
+
+| Method and path | Behavior |
+| --- | --- |
+| `PUT /v1/voice-enrollments/{key}` | Send the exact WAV as `audio/wav` with a 32-character lowercase hex idempotency key. Returns a stable `id` and its Holos model. An identical request repeats the receipt, altered bytes return 409, and retrying an enrollment whose voice was deleted returns 410. |
+| `GET /v1/private-voices` | Lists the installation's current private Holos IDs. |
+| `DELETE /v1/private-voices/{id}` | Removes the voice and vector. An identical delete is idempotent. New synthesis or Save requests using the unavailable ID return `private_voice_unavailable`. Already admitted operations keep their exact shared vector and can finish. Prior job Retry returns the original receipt while the job is retained. |
+
+The service admits one encoder operation at a time and up to eight active voices. Completed records are published atomically and survive restart. A cancelled connection detected before publication leaves no catalog entry. A lost response after publication is recoverable with the same idempotency key. Original WAV bytes are used only in memory and are never retained by the service. The private store contains embeddings and minimal metadata, including a digest for idempotency. The deletion record retains metadata for retry and omits the embedding. Exclude this directory from application logs, Git, CI, and shared backups.
+
+Use the per-operation catalog version, stable ID and exact recipe in ordinary single-voice and adaptive role requests. Standard prepared playback uses 24 kHz for a private Holos voice. It can also join a 48 kHz mixed plan with Supertonic. If FlashSR is provisioned, it can use the 48 kHz FlashSR Holos profile in either plan. Contextual Stress and paragraph Dynamic Emotions use their existing prepared paths. The aggregate offline catalog recipe remains stable as private voices appear and disappear. It is supplemented by the precise per-segment voice recipe and plan digest. A changed or missing voice never falls back to a preset.

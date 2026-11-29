@@ -27,6 +27,7 @@ constexpr Spec specs[] = {
     {"voice_styles/M4.json", 291522, "ca8eefad4fcd989c9379032ff3e50738adc547eeb5e221b82593a6d7b3bac303"},
     {"voice_styles/M5.json", 291469, "dd22b92740314321f8ae11c5e87f8dd60d060f15dd3a632b5adf77f471f77af2"},
     {"holos_onnx.json", 2566, "d83ca98a93515eef8bb85276bf5ae7710f07f6da39b87be3e6fedbfca4476919"},
+    {"voice_encoder.onnx", 97359300, "31c2cd3a8b9d7849b7fd9c485f28b469148a71db4ee01362d93e720f5a881fc1"},
     {"speaker-84.f32le", 1024, "25921e295aa9d6b11e4fe04280e9ca2527e964137feb15b0799ccf0822246be7"},
     {"speaker-43.f32le", 1024, "2bcc320b9268a02e991e765ab7d3d552384f6f6ce6894a64ba37a5293fc44a78"},
     {"speaker-0.f32le", 1024, "c2fbf3cc3fb74f3b3fd436f8a5baa7d108aa460d4e135e6595a447624c55e84c"},

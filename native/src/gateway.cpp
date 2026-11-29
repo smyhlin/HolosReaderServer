@@ -1165,19 +1165,25 @@ struct GatewayState {
         }
         if (auth && !authorized(request, *auth))
             return wire.error(401, "unauthorized", "WWW-Authenticate: Bearer\r\n");
+        if (request.path == "/v1/emotion-pacing-prepared" && request.method == "POST") {
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
-        if (addons.paragraph_pacing && request.path=="/v1/emotion-pacing-prepared" && request.method=="POST")
-            return estimate_paragraph(request,wire);
+            if (addons.paragraph_pacing) return estimate_paragraph(request, wire);
+#endif
+            return wire.error(422, "emotion_unavailable");
+        }
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
         if(addons.emotion && request.path=="/v1/synthesize-prepared-block" && request.method=="POST")
             return emotion_live(request,wire);
         if(addons.emotion && !addons.emotion->local() && request.path=="/v1/experiments/emotion" && request.method=="GET") {
             return wire.json(200,research::emotion_descriptor(addons.emotion->live.recipe(),false).dump());
         }
 #endif
+        if (request.path == "/v1/contextual-stress-prepared" && request.method == "POST") {
 #ifdef HOLOS_CONTEXTUAL_STRESS
-        if (addons.contextual_stress && request.path == "/v1/contextual-stress-prepared" && request.method == "POST")
-            return contextual(request, wire);
+            if (addons.contextual_stress) return contextual(request, wire);
 #endif
+            return wire.error(422, "contextual_stress_unavailable");
+        }
         if (request.path=="/v1/private-voices" || request.path.starts_with("/v1/private-voices/") ||
             request.path.starts_with("/v1/voice-enrollments/")) return private_voice_request(request,wire);
         if (request.path == "/v1/jobs" || request.path.starts_with("/v1/jobs/")) return offline(request,wire);

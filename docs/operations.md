@@ -158,7 +158,9 @@ Reader requests the optional mixed PCM catalogs with `X-Holos-Voice-Catalog: mix
 
 To offer Dynamic Emotions, build with `HOLOS_BUILD_ONNX_ADDONS=ON`, start `holos-reader-server-local-emotion` with authenticated loopback and offline jobs, and set `HOLOS_EMOTION_ASSETS` to a read-only directory containing the pinned `model_quantized.onnx` and `tokenizer.json`. These are from the [publisher's INT8 export](https://huggingface.co/speed-brain-ai/speedbrain-emotion-uk-onnx/tree/697874900d7bab7b17904a9b75250c8a23b400c1) of the Ukrainian EmoBench classifier. Provision the weights independently of the source repository and containers. The server checks both hashes and runs distinct joy and neutral controls before advertising the option.
 
-The classifier reads the beginning of each prepared paragraph within its 128-token limit. The synthesizer receives all prepared text. The model adjusts speech speed and paragraph pauses. Anger, disgust and surprise may be misclassified. The same policy is used by live playback and offline jobs, including FlashSR and contextual stress. Dynamic Emotions is off until explicitly enabled in Reader. A failed classifier startup leaves the ordinary endpoint available. A failed requested classification returns an error instead of changing the audio profile silently.
+See the [HomePC ONNX qualification](onnx-addon-qualification.md) for exact mounted pins, previously verified combinations and the remaining upstream terms.
+
+The classifier reads the beginning of each prepared paragraph within its 128-token limit. The synthesizer receives all prepared text. The model adjusts speech speed and paragraph pauses. Anger, disgust and surprise may be misclassified. The same policy is used by live playback and offline jobs, including FlashSR and contextual stress. Dynamic Emotions is off until explicitly enabled in Reader. A failed classifier startup leaves the ordinary endpoint available. An authenticated explicit paragraph pacing or Save request then returns `422 emotion_unavailable`. A failed requested classification returns an error instead of changing the audio profile silently.
 
 ## Private voice enrollment
 

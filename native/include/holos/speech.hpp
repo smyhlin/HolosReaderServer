@@ -16,9 +16,12 @@ public:
     SpeechModel(const SpeechModel&)=delete;
     void render(std::string_view text,float speed,const Cancel&,const Emit&,bool prepared=false,
                 HolosPreset preset=HolosPreset::speaker84);
+    // Prepared-block research uses explicit sentence pauses instead of generic span silence.
+    void render_prepared_no_implicit_pause(std::string_view,float,const Cancel&,const Emit&,HolosPreset);
     void render_float(std::string_view text,float speed,const Cancel&,const FloatEmit&,bool prepared,
                       HolosPreset preset=HolosPreset::speaker84);
 private:
+    void render_float_impl(std::string_view,float,const Cancel&,const FloatEmit&,bool,HolosPreset,bool);
     struct State;
     std::unique_ptr<State> state_;
 };

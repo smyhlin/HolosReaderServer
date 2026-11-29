@@ -114,6 +114,22 @@ void SpeechModel::render(std::string_view text,float speed,const Cancel& stop,co
 
 void SpeechModel::render_float(std::string_view text,float speed,const Cancel& stop,const FloatEmit& emit,
                                bool prepared,HolosPreset preset) {
+    render_float_impl(text,speed,stop,emit,prepared,preset,true);
+}
+
+void SpeechModel::render_prepared_no_implicit_pause(std::string_view text,float speed,const Cancel& stop,
+                                                     const Emit& emit,HolosPreset preset) {
+    if(state_->stress) throw RuntimeError("paced_prepared_disallows_native_stress");
+    render_float_impl(text,speed,stop,[&](auto normalized) {
+        std::vector<std::int16_t> pcm;
+        pcm.reserve(normalized.size());
+        for(float x:normalized) pcm.push_back(static_cast<std::int16_t>(std::nearbyint(32767.0f*x)));
+        return emit(pcm);
+    },true,preset,false);
+}
+
+void SpeechModel::render_float_impl(std::string_view text,float speed,const Cancel& stop,const FloatEmit& emit,
+                                    bool prepared,HolosPreset preset,bool implicit_pauses) {
     if(!std::isfinite(speed) || speed<0.5f || speed>2.5f)
         throw RuntimeError("invalid_speed");
     auto& state=*state_;
@@ -179,7 +195,7 @@ void SpeechModel::render_float(std::string_view text,float speed,const Cancel& s
                 pcm.push_back(std::clamp(audio[i]*gain,-1.0f,1.0f));
             }
             if(pcm.empty()) continue;
-            if(first&&emitted&&gap) {
+            if(implicit_pauses&&first&&emitted&&gap) {
                 static constexpr float pause[SAMPLE_RATE/10]{};
                 if(!emit(pause)) return;
             }

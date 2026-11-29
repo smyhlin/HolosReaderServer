@@ -5,6 +5,16 @@
 #include "holos/speech.hpp"
 #include "holos/triton.hpp"
 #include "holos/supertonic.hpp"
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+#include "emotion_http.hpp"
+#endif
+#ifdef HOLOS_EMOTION_TEST_FIXTURE
+#include "emotion_operator_fixture.hpp"
+#endif
+#ifdef HOLOS_OPERATOR_LOCAL_EMOTION
+#include "emotion_local_config.hpp"
+#include <optional>
+#endif
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -152,6 +162,13 @@ int main(int argc,char** argv) {
             threads=env("HOLOS_THREADS","4"), triton_url=env("HOLOS_TRITON_URL");
         bool probe=false, stress=env("HOLOS_STRESS","0")=="1", private_lan_http=false,
              adaptive=env("HOLOS_ADAPTIVE_VOICES","0")=="1", flashsr=env("HOLOS_FLASHSR","0")=="1";
+#if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
+        std::string emotion_manifest;
+#elif defined(HOLOS_EMOTION_TEST_FIXTURE)
+        bool synthetic_emotion=false;
+#elif defined(HOLOS_EXPERIMENTAL_EMOTION)
+        std::string emotion_graph,emotion_tokenizer;
+#endif
         for(int i=1;i<argc;++i) {
             const std::string_view arg=argv[i];
             if(arg=="--help") {
@@ -159,8 +176,22 @@ int main(int argc,char** argv) {
                          <<" [--token-file path] [--threads n] [--backend cpu|triton]"
                          <<" [--triton-url http://host:8000] [--stress] [--probe]"
                          <<" [--allow-private-lan-http] [--adaptive-voices] [--flashsr]\n";
+#if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
+                std::cout<<"Operator-local bounded profile (off by default): --local-emotion-manifest absolute_path\n";
+#elif defined(HOLOS_EMOTION_TEST_FIXTURE)
+                std::cout<<"TEST FIXTURE only: --test-deterministic-emotion\n";
+#elif defined(HOLOS_EXPERIMENTAL_EMOTION)
+                std::cout<<"Laboratory loopback only: --emotion-f16-graph path --emotion-tokenizer path\n";
+#endif
                 return 0;
             }
+#ifdef HOLOS_EMOTION_TEST_FIXTURE
+            if(arg=="--test-deterministic-emotion") {
+                if (synthetic_emotion) throw holos::RuntimeError("duplicate_emotion_fixture_flag");
+                synthetic_emotion=true;
+                continue;
+            }
+#endif
             if(arg=="--probe") {probe=true;continue;}
             if(arg=="--flashsr") {flashsr=true;continue;}
             if(arg=="--adaptive-voices") {adaptive=true;continue;}
@@ -176,6 +207,15 @@ int main(int argc,char** argv) {
             else if(arg=="--threads") threads=value;
             else if(arg=="--backend") backend=value;
             else if(arg=="--triton-url") triton_url=value;
+#if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
+            else if(arg=="--local-emotion-manifest") {
+                if(!emotion_manifest.empty()||value.empty()) throw holos::RuntimeError("invalid_emotion_local_manifest_argument");
+                emotion_manifest=value;
+            }
+#elif defined(HOLOS_EXPERIMENTAL_EMOTION) && !defined(HOLOS_EMOTION_TEST_FIXTURE)
+            else if(arg=="--emotion-f16-graph") emotion_graph=value;
+            else if(arg=="--emotion-tokenizer") emotion_tokenizer=value;
+#endif
             else throw holos::RuntimeError("unknown_argument");
         }
         sigset_t stop_signals;
@@ -208,6 +248,32 @@ int main(int argc,char** argv) {
         bool jobs=env("HOLOS_OFFLINE","0")=="1";
         if(jobs && token.empty()) throw holos::RuntimeError("offline_token_required");
         auto model=env("HOLOS_MODEL","holos");
+#if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
+        std::optional<holos::research::LocalEmotionManifest> local_emotion;
+        std::optional<holos::research::LocalEmotionResources> emotion_resources;
+        if(!emotion_manifest.empty()) {
+            if(tokenfile.empty()||token.empty()||private_lan_http||(bind!="127.0.0.1"&&bind!="::1")||
+               model!="holos"||backend!="cpu"||stress||flashsr||!jobs||!adaptive||probe||thread_count!=1)
+                throw holos::RuntimeError("emotion_local_requires_loopback_auth_holos_cpu_prepared_jobs");
+            try {
+                local_emotion=holos::research::open_local_emotion_manifest(emotion_manifest);
+                emotion_resources=holos::research::LocalEmotionResources::open_system(*local_emotion);
+                emotion_resources->require_before_load();
+            } catch(const holos::research::BlockError& e) { throw holos::RuntimeError(e.what()); }
+              catch(...) {throw holos::RuntimeError("emotion_local_manifest_or_resource_guard_invalid");}
+        }
+#elif defined(HOLOS_EMOTION_TEST_FIXTURE)
+        if(synthetic_emotion && (tokenfile.empty()||token.empty()||private_lan_http||
+            (bind!="127.0.0.1"&&bind!="::1")||model!="holos"||backend!="cpu"||
+            stress||flashsr||!jobs||!adaptive||probe||thread_count!=1))
+            throw holos::RuntimeError("test_emotion_fixture_requires_loopback_explicit_auth");
+#elif defined(HOLOS_EXPERIMENTAL_EMOTION)
+        const bool paced=!emotion_graph.empty()||!emotion_tokenizer.empty();
+        if(paced && (emotion_graph.empty()||emotion_tokenizer.empty()||tokenfile.empty()||token.empty()||
+                     private_lan_http||(bind!="127.0.0.1"&&bind!="::1")||model!="holos"||backend!="cpu"||
+                     stress||!jobs||!adaptive||probe))
+            throw holos::RuntimeError("emotion_experiment_requires_explicit_loopback_auth_holos_cpu_prepared_jobs");
+#endif
         holos::AdaptiveEngines catalog;
         holos::AudioAddonEngines addons;
         if (adaptive && (model!="holos" || backend!="cpu" || stress))
@@ -273,6 +339,29 @@ int main(int argc,char** argv) {
                     catalog.offline.push_back(std::move(voice));
                 }
                 if (flashsr) addons.flash_offline=make_flash(jobs_model,addons.flash_adaptive.offline);
+#if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
+                if(local_emotion) {
+                    const auto limits=*emotion_resources;
+                    try {
+                        limits.require_before_load();
+                        auto candidate=std::make_shared<holos::research::EmotionExperiment>(
+                            live_model,jobs_model,local_emotion->graph,local_emotion->tokenizer,lib,
+                            [limits]{return limits.still_safe();});
+                        candidate->verify_local_startup();
+                        addons.emotion=std::move(candidate);
+                    } catch(const holos::research::BlockError& e) {throw holos::RuntimeError(e.what());}
+                      catch(...) {throw holos::RuntimeError("emotion_local_startup_failed");}
+                }
+#elif defined(HOLOS_EMOTION_TEST_FIXTURE)
+                if(synthetic_emotion) {
+                    addons.emotion=holos::research::SyntheticEmotionFixture::create(live_model,jobs_model);
+                    std::cerr<<"TEST FIXTURE: synthetic deterministic Emotion only\n";
+                }
+#elif defined(HOLOS_EXPERIMENTAL_EMOTION)
+                if(paced)
+                    addons.emotion=std::make_shared<holos::research::EmotionExperiment>(
+                        live_model,jobs_model,emotion_graph,emotion_tokenizer,lib);
+#endif
                 offline=std::move(primary);
             }
         } else throw holos::RuntimeError("invalid_model");

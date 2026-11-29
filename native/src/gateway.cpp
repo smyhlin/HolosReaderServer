@@ -536,6 +536,9 @@ struct GatewayState {
     std::string adaptive_offline_recipe, flash_adaptive_offline_recipe;
 
     static void add_job_options(nlohmann::json& receipt,const Jobs::Job& job) {
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+        if(job.pacing) job.pacing->identity(receipt);
+#endif
         if (job.flashsr) {
             receipt["audioAddonVersion"]=1;
             receipt["audioAddons"]={flashsr_addon_id};
@@ -586,6 +589,9 @@ struct GatewayState {
             auto job_engine=jobs->engine_handle();
             std::string recipe(job_engine->recipe()), voice_plan;
             double speed=1.0;
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+            std::shared_ptr<research::PacingJob> pacing;
+#endif
             try {
                 std::vector<std::set<std::string>> keys;
                 auto j = Json::parse(*raw, [&](int depth, Json::parse_event_t event, Json& value){
@@ -597,6 +603,19 @@ struct GatewayState {
                     return true;
                 });
                 if (!j.is_object() || j.size() != 1+static_cast<size_t>(j.contains("config"))) throw InvalidPayload{};
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                if(j.contains("config") && j.at("config").contains("emotionPreparedBlockVersion")) {
+                    if(!keyed || !addons.emotion) return wire.error(422,"emotion_unavailable");
+                    if(!addons.emotion->available()) return wire.error(503,"emotion_resource_unavailable","Retry-After: 1\r\n");
+                    pacing=research::parse_save(j,*raw,addons.emotion);
+                    book=true;prepared=true;recipe=pacing->recipe;
+                    for(const auto& b:pacing->blocks) {
+                        if(chapters.empty()||chapters.back().id!=static_cast<int>(b.chapter))
+                            chapters.push_back({static_cast<int>(b.chapter),{}});
+                        chapters.back().blocks.push_back({static_cast<int>(b.id),{}});
+                    }
+                } else {
+#endif
                 book=j.contains("chapters");
                 if (j.contains("config")) {
                     const auto& config=j.at("config");
@@ -670,11 +689,21 @@ struct GatewayState {
                     add_chapter(0,j.at("blocks"));
                 }
                 if (adaptive) voice_plan=plan_digest(chapters);
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                }
+#endif
             } catch (const UnsupportedTextMode&) { return wire.error(422,"unsupported_text_mode"); }
               catch (const UnsupportedAdaptiveVoice&) { return wire.error(422,"adaptive_voice_unavailable"); }
               catch (const UnsupportedAudioAddon&) { return wire.error(422,"audio_addon_unavailable"); }
               catch (const StaleRecipe&) { return wire.error(412,"recipe_changed"); }
               catch (const InvalidPreparedText&) { return wire.error(422,"invalid_prepared_text"); }
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+              catch (const research::BlockError& e) {
+                auto code=std::string_view(e.what());
+                if(code=="emotion_recipe_changed") return wire.error(412,"recipe_changed");
+                return wire.error(422,code);
+              }
+#endif
               catch (...) { return wire.error(400,"invalid_chapter"); }
             std::string id;
             Jobs::Handle job;
@@ -684,7 +713,11 @@ struct GatewayState {
                 if (job) id=key;
                 else {
                     id=jobs->create(std::move(chapters),book,speed,prepared,key,fingerprint,std::move(recipe),
-                                    std::move(voice_plan),job_engine->rate(),flashsr);
+                                    std::move(voice_plan),job_engine->rate(),flashsr
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                                    ,std::move(pacing)
+#endif
+                                    );
                     if (!id.empty()) job=jobs->lookup(id);
                 }
             }
@@ -713,14 +746,29 @@ struct GatewayState {
                 result["voicePlanSha256"]=job->voice_plan;
             }
             add_job_options(result,*job);
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+            if(job->pacing) {
+                result.erase("speed");
+                if(job->state=="ready") result.update(job->pacing->terminal);
+            }
+#endif
             if (!job->failure.empty()) result["failureCode"]=job->failure;
             if (job->book) {
                 result["chapters"]=Json::array();
                 for (size_t i=0;i<job->chapters.size();++i)
-                    result["chapters"].push_back({{"id",job->chapters[i].id},{"ready",i<job->completed_chapters}});
+                    result["chapters"].push_back({{"id",job->chapters[i].id},{"ready",i<job->completed_chapters
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                        && (!job->pacing || job->state=="ready")
+#endif
+                    }});
             }
             lock.unlock();
-            return wire.json(200,result.dump());
+            auto encoded=result.dump();
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+            if(job->pacing && encoded.size()>research::emotion_ready_max)
+                return wire.error(500,"emotion_receipt_byte_cap");
+#endif
+            return wire.json(200,encoded);
         }
         if (split == tail.npos || req.method != "GET") { lock.unlock(); return wire.error(404,"not_found"); }
         auto name = tail.substr(split+1);
@@ -743,6 +791,9 @@ struct GatewayState {
         }
         auto artifact=std::find(artifact_names.begin(),artifact_names.end(),name);
         if (artifact==artifact_names.end()) { lock.unlock(); return wire.error(404,"not_found"); }
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+        if(job->pacing && job->state!="ready") {lock.unlock();return wire.error(409,"chapter_unavailable");}
+#endif
         if (index>=job->completed_chapters) { lock.unlock(); return wire.error(409,"chapter_unavailable"); }
         auto dir=job->dir / std::to_string(job->chapters[index].id);
         auto receipt=job->chapters[index].artifacts[artifact-artifact_names.begin()];
@@ -769,6 +820,69 @@ struct GatewayState {
     std::atomic_size_t connections = 0;
     std::atomic_flag running = ATOMIC_FLAG_INIT;
 
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+    void emotion_live(const Request& request,const Connection& wire) {
+        using namespace research;
+        if(!addons.emotion->available()) return wire.error(503,"emotion_resource_unavailable","Retry-After: 1\r\n");
+        auto body=read_body(request,wire,emotion_http_max);
+        if(!body)return;
+        std::optional<research::Block> parsed;
+        try {parsed=parse_live(*body,addons.emotion->live);}
+        catch(const BlockError& e) {
+            auto code=std::string_view(e.what());
+            if(code=="emotion_recipe_changed")return wire.error(412,"recipe_changed");
+            return wire.error(422,code);
+        }
+        catch(...) {return wire.error(400,"emotion_invalid_payload");}
+        if(running.test_and_set(std::memory_order_acquire))
+            return wire.error(503,"synthesis_busy","Retry-After: 1\r\n");
+        struct Release {std::atomic_flag& f;~Release(){f.clear(std::memory_order_release);}} release{running};
+        const auto cancelled=[&]{return stopped.load(std::memory_order_acquire)||wire.cancelled();};
+        std::optional<Decision> decision;
+        try {decision=addons.emotion->live.plan(*parsed,Access::live,Clock::now()+std::chrono::seconds(2),cancelled);}
+        catch(const BlockError& e) {
+            if(cancelled())return;
+            const auto error=std::string_view(e.what());
+            if(error=="emotion_busy"||error=="emotion_deadline")
+                return wire.error(503,error,"Retry-After: 1\r\n");
+            return wire.error(500,"emotion_pacing_failed");
+        }
+        catch(...) {if(!cancelled())wire.error(500,"emotion_pacing_failed");return;}
+        if(!addons.emotion->available()) return wire.error(503,"emotion_resource_unavailable","Retry-After: 1\r\n");
+        bool started=false;
+        try {
+            const auto request_digest=research::sha256(*body);
+            addons.emotion->live.render(*parsed,*decision,cancelled,[&](auto samples) {
+                if(cancelled()||samples.empty()||samples.size()>max_samples)return false;
+                if(!started) {
+                    std::string header(pcm_header);
+                    header.insert(header.size()-2,wire_receipt_headers(*parsed,*decision,request_digest));
+                    started=true;
+                    if(!wire.write(header))return false;
+                }
+                std::array<char,32> length{};
+                auto end=std::to_chars(length.data(),length.data()+length.size(),samples.size_bytes(),16);
+                std::string packed(length.data(),end.ptr);
+                packed+="\r\n";
+                packed.reserve(packed.size()+samples.size_bytes()+2);
+                for(auto sample:samples) {
+                    auto value=static_cast<std::uint16_t>(sample);
+                    packed.push_back(static_cast<char>(value&255));
+                    packed.push_back(static_cast<char>(value>>8));
+                }
+                packed+="\r\n";
+                return wire.write(packed);
+            });
+        } catch(...) {
+            if(!started&&!cancelled())wire.error(500,"emotion_pacing_failed");
+            return;
+        }
+        if(!cancelled()) {
+            if(started)wire.write("0\r\n\r\n");
+            else wire.error(422,"no_speech");
+        }
+    }
+#endif
     void connection(int fd) {
         Connection wire(fd);
         Request request;
@@ -785,6 +899,13 @@ struct GatewayState {
         }
         if (auth && !authorized(request, *auth))
             return wire.error(401, "unauthorized", "WWW-Authenticate: Bearer\r\n");
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+        if(addons.emotion && request.path=="/v1/synthesize-prepared-block" && request.method=="POST")
+            return emotion_live(request,wire);
+        if(addons.emotion && !addons.emotion->local() && request.path=="/v1/experiments/emotion" && request.method=="GET") {
+            return wire.json(200,research::emotion_descriptor(addons.emotion->live.recipe(),false).dump());
+        }
+#endif
         if (request.path == "/v1/jobs" || request.path.starts_with("/v1/jobs/")) return offline(request,wire);
         if (request.path == "/v1/capabilities" && request.method == "GET") {
             using Json=nlohmann::json;
@@ -835,6 +956,10 @@ struct GatewayState {
                 result["audioAddons"]={{"version",1},{"live",addon_descriptors(addons.flash_live)},
                     {"offline",addon_descriptors(addons.flash_offline)}};
             }
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+            if(addons.emotion && addons.emotion->local() && addons.emotion->available())
+                result["emotionPreparedBlock"]=research::emotion_descriptor(addons.emotion->live.recipe(),true);
+#endif
             return wire.json(200,result.dump());
         }
         if (request.path == "/v1/voices" && request.method == "GET") {
@@ -968,6 +1093,14 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
         if (!loopback && ipv6.sin6_addr.s6_addr[0] != 0xfd)
             throw std::invalid_argument("IPv6 bind requires loopback or locally assigned ULA");
     } else throw std::invalid_argument("numeric bind required");
+    if (state_->addons.emotion) {
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+        if(!loopback || token.empty() || !offline)
+            throw std::invalid_argument("emotion research requires authenticated loopback jobs");
+#else
+        throw std::invalid_argument("emotion research requires the separate laboratory binary");
+#endif
+    }
     if (!loopback && token.empty()) throw std::invalid_argument("non-loopback bind requires bearer token");
     if (!token.empty()) {
         if (token.size() < 32 || token.size() > 256 ||

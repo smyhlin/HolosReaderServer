@@ -1,0 +1,31 @@
+name: Docker image
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and smoke test (ONNX add-ons ${{ matrix.onnx_addons }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        onnx_addons: ['OFF', 'ON']
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build image
+        run: docker build --build-arg HOLOS_BUILD_ONNX_ADDONS=${{ matrix.onnx_addons }} -t holos-reader-server:ci .
+      - name: Smoke test runtime image
+        run: |
+          docker run --rm --network none holos-reader-server:ci --help
+          if [ "${{ matrix.onnx_addons }}" = ON ]; then
+            docker run --rm --network none --entrypoint /usr/local/bin/holos-reader-server-local-emotion holos-reader-server:ci --help
+          fi

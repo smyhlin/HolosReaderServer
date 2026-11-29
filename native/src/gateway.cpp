@@ -303,20 +303,96 @@ void require_adaptive(const nlohmann::json& config,const VoiceCatalog& catalog) 
         throw UnsupportedTextMode{};
 }
 
-const std::shared_ptr<Engine>& select_voice(const nlohmann::json& config,const VoiceCatalog& catalog) {
+const std::shared_ptr<Engine>& select_voice(const nlohmann::json& config,const VoiceCatalog& catalog,
+                                           const VoiceCatalog& alternate={}) {
     const auto voice=config.at("voice").get<std::string_view>();
     const auto recipe=config.at("recipe").get<std::string_view>();
     if (!valid_adaptive_id(voice) || !valid_adaptive_id(recipe)) throw InvalidPayload{};
-    const auto selected=std::find_if(catalog.begin(),catalog.end(),[&](const auto& v){return v->voice()==voice;});
-    if (selected==catalog.end()) throw UnsupportedAdaptiveVoice{};
-    if ((*selected)->recipe()!=recipe) throw StaleRecipe{};
-    return *selected;
+    bool found_voice=false;
+    for (const auto* entries:{&catalog,&alternate}) {
+        for (const auto& selected:*entries) {
+            if (selected->voice()!=voice) continue;
+            found_voice=true;
+            if (selected->recipe()==recipe) return selected;
+        }
+    }
+    if (found_voice) throw StaleRecipe{};
+    throw UnsupportedAdaptiveVoice{};
 }
 
 bool requests_addons(const nlohmann::json& config) {
     return config.contains("audioAddonVersion") || config.contains("audioAddons");
 }
 using EngineHandle=std::shared_ptr<Engine>;
+
+// An alternate 48 kHz profile lets an adaptive plan switch between native
+// voice rates without reopening the Android AudioTrack or corrupting WAV offsets.
+class Pcm48Engine final : public Engine {
+    EngineHandle source_;
+    std::string recipe_;
+public:
+    explicit Pcm48Engine(EngineHandle source)
+        :source_(std::move(source)),recipe_(std::string(source_->recipe())+"-pcm48-r1") {}
+    std::string_view voice() const noexcept override { return source_->voice(); }
+    std::string_view recipe() const noexcept override { return recipe_; }
+    std::string_view model_id() const noexcept override { return source_->model_id(); }
+    std::string_view backend() const noexcept override { return source_->backend(); }
+    int rate() const noexcept override { return 48000; }
+    bool supports_prepared_text() const noexcept override { return source_->supports_prepared_text(); }
+    bool valid_prepared_text(std::string_view text) const override { return source_->valid_prepared_text(text); }
+    EngineResult synthesize(std::string_view,float,PcmSink&) override { return EngineResult::failed; }
+    EngineResult synthesize_prepared(std::string_view text,float speed,PcmSink& sink) override {
+        // Integer phase survives source chunk boundaries. Retain one previous
+        // sample so interpolation is identical for every source chunk size.
+        const auto source_rate=static_cast<std::uint64_t>(source_->rate());
+        const auto output_rate=static_cast<std::uint64_t>(rate());
+        std::uint64_t next=0, seen=0;
+        std::int64_t previous=0;
+        std::vector<std::int16_t> out;
+        out.reserve(2048);
+        const auto flush=[&] {
+            if (out.empty()) return true;
+            const bool accepted=sink.send(out);
+            out.clear();
+            return accepted;
+        };
+        auto sample=[&](std::int64_t value) {
+            out.push_back(static_cast<std::int16_t>(value));
+            next+=source_rate;
+            return out.size()<2048 || flush();
+        };
+        PcmSink input([&]{return sink.cancelled();},[&](std::span<const std::int16_t> pcm) {
+            for (const auto current:pcm) {
+                if (!seen) previous=current;
+                const auto end=seen*output_rate;
+                while (next<=end) {
+                    const auto weight=static_cast<std::int64_t>(end-next);
+                    const auto divisor=static_cast<std::int64_t>(output_rate);
+                    if (!sample((previous*weight+current*(divisor-weight))/divisor)) return false;
+                }
+                previous=current;
+                ++seen;
+            }
+            return flush();
+        });
+        const auto result=source_->synthesize_prepared(text,speed,input);
+        if (result!=EngineResult::completed) return result;
+        while (next<seen*output_rate) if (!sample(previous)) return EngineResult::cancelled;
+        return flush() ? EngineResult::completed : EngineResult::cancelled;
+    }
+};
+
+VoiceCatalog make_pcm48_catalog(const VoiceCatalog& dry,const VoiceCatalog& flash={}) {
+    VoiceCatalog result;
+    for (const auto& source:dry) {
+        const auto wet=std::find_if(flash.begin(),flash.end(),[&](const auto& entry) {
+            return entry->voice()==source->voice();
+        });
+        if (source->rate()>48000) throw std::invalid_argument("mixed voice exceeds output sample rate");
+        result.push_back(wet==flash.end() ? std::make_shared<Pcm48Engine>(source) : *wet);
+    }
+    return result;
+}
 
 void check_addon_catalog(const EngineHandle& primary,const EngineHandle& flash) {
     if (!flash) return;
@@ -442,7 +518,7 @@ std::string checked_text(std::string text, const Engine& engine, bool prepared) 
 }
 
 Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& primary, const VoiceCatalog& catalog,const EngineHandle& flash,
-                      const VoiceCatalog& adaptive_flash) {
+                      const VoiceCatalog& adaptive_flash,const VoiceCatalog& mixed,const VoiceCatalog& mixed_flash) {
     using json = nlohmann::json;
     std::set<std::string> keys;
     auto object = json::parse(raw, [&](int depth, json::parse_event_t event, json& value) {
@@ -472,7 +548,7 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
         if (adaptive) {
             if (adaptive_flash.empty()) throw UnsupportedAudioAddon{};
             require_adaptive(object,adaptive_flash);
-            engine=select_voice(object,adaptive_flash);
+            engine=select_voice(object,adaptive_flash,mixed_flash);
         } else {
             const auto voice=object.at("voice").get<std::string_view>();
             const auto recipe=object.at("recipe").get<std::string_view>();
@@ -483,7 +559,7 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
         }
     } else if (adaptive) {
         require_adaptive(object,catalog);
-        engine=select_voice(object,catalog);
+        engine=select_voice(object,catalog,mixed);
     } else if (object.contains("recipe") ||
         (object.contains("voice") &&
          (!object["voice"].is_string() || object["voice"].get<std::string_view>()!=engine->voice()))) {
@@ -546,12 +622,15 @@ struct GatewayState {
     std::optional<Auth> auth;
     std::unique_ptr<Jobs> jobs;
     VoiceCatalog adaptive_live, adaptive_offline, legacy_adaptive_live, legacy_adaptive_offline;
+    VoiceCatalog mixed_live, mixed_offline, mixed_flash_live, mixed_flash_offline;
     VoiceCatalog flash_adaptive_live, flash_adaptive_offline;
     AudioAddonEngines addons;
     std::string adaptive_offline_recipe, legacy_adaptive_offline_recipe, flash_adaptive_offline_recipe;
+    std::string mixed_offline_recipe, mixed_flash_offline_recipe;
 
     static void add_job_options(nlohmann::json& receipt,const Jobs::Job& job) {
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
+        if (job.paragraph_pacing) receipt["emotionPacingRecipe"]=research::paragraph_pacing_recipe;
         if(job.pacing) job.pacing->identity(receipt);
 #endif
         if (job.flashsr) {
@@ -608,6 +687,7 @@ struct GatewayState {
             const VoiceCatalog* job_catalog=nullptr;
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
             std::shared_ptr<research::PacingJob> pacing;
+            std::shared_ptr<research::ParagraphPacing> paragraph_pacing;
 #endif
             try {
                 std::vector<std::set<std::string>> keys;
@@ -645,22 +725,44 @@ struct GatewayState {
                         recipe=job_engine->recipe();
                     }
                     if (!config.is_object() || config.size()!=2+static_cast<size_t>(config.contains("textMode"))+
-                        static_cast<size_t>(adaptive)+2*static_cast<size_t>(flashsr) || !config.at("recipe").is_string() || !config.at("speed").is_number())
+                        static_cast<size_t>(adaptive)+2*static_cast<size_t>(flashsr)
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                        +static_cast<size_t>(config.contains("emotionPacingRecipe"))
+#endif
+                        || !config.at("recipe").is_string() || !config.at("speed").is_number())
                         throw InvalidPayload{};
                     if (adaptive) {
                         if (!keyed || !book) throw InvalidPayload{};
                         if (flashsr && flash_adaptive_offline.empty()) throw UnsupportedAudioAddon{};
-                        const bool legacy=!flashsr && !legacy_adaptive_offline.empty() &&
-                            config.at("recipe")==legacy_adaptive_offline_recipe;
-                        job_catalog=flashsr ? &flash_adaptive_offline : legacy ? &legacy_adaptive_offline : &adaptive_offline;
+                        const auto requested=config.at("recipe").get<std::string_view>();
+                        const auto& mixed=flashsr ? mixed_flash_offline : mixed_offline;
+                        const auto& mixed_recipe=flashsr ? mixed_flash_offline_recipe : mixed_offline_recipe;
+                        if (!mixed.empty() && requested==mixed_recipe) {
+                            job_catalog=&mixed;
+                            recipe=mixed_recipe;
+                        } else if (!flashsr && !legacy_adaptive_offline.empty() && requested==legacy_adaptive_offline_recipe) {
+                            job_catalog=&legacy_adaptive_offline;
+                            recipe=legacy_adaptive_offline_recipe;
+                        } else {
+                            job_catalog=flashsr ? &flash_adaptive_offline : &adaptive_offline;
+                            recipe=flashsr ? flash_adaptive_offline_recipe : adaptive_offline_recipe;
+                        }
                         require_adaptive(config,*job_catalog);
-                        recipe=flashsr ? flash_adaptive_offline_recipe : legacy ? legacy_adaptive_offline_recipe : adaptive_offline_recipe;
                     }
                     if (config.at("recipe").get<std::string_view>()!=recipe) throw StaleRecipe{};
                     auto candidate=config.at("speed").get<double>();
                     if (!std::isfinite(candidate) || candidate<.5 || candidate>2.5) throw InvalidPayload{};
                     speed=candidate;
                     prepared=parse_text_mode(config,*job_engine);
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                    if (config.contains("emotionPacingRecipe")) {
+                        if (!keyed || !book || !prepared) throw InvalidPayload{};
+                        if (!addons.paragraph_pacing) return wire.error(422,"emotion_unavailable");
+                        if (config.at("emotionPacingRecipe")!=research::paragraph_pacing_recipe)
+                            throw StaleRecipe{};
+                        paragraph_pacing=addons.paragraph_pacing;
+                    }
+#endif
                 }
                 auto parse_id=[](const Json& row) {
                     if (!row.at("id").is_number_unsigned() || row.at("id").get<uint64_t>()>INT32_MAX)
@@ -679,7 +781,8 @@ struct GatewayState {
                             if (adaptive) {
                                 if (!selected_job_voice) selected_job_voice=selected;
                                 if (selected->rate()!=selected_job_voice->rate() ||
-                                    selected->model_id()!=selected_job_voice->model_id())
+                                    (job_catalog!=&mixed_offline && job_catalog!=&mixed_flash_offline &&
+                                     selected->model_id()!=selected_job_voice->model_id()))
                                     throw UnsupportedAdaptiveVoice{};
                             }
                             block.segments.push_back({checked_text(text.get<std::string>(),*selected,prepared),selected});
@@ -741,7 +844,7 @@ struct GatewayState {
                     id=jobs->create(std::move(chapters),book,speed,prepared,key,fingerprint,std::move(recipe),
                                     std::move(voice_plan),(selected_job_voice ? selected_job_voice : job_engine)->rate(),flashsr
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
-                                    ,std::move(pacing)
+                                    ,std::move(pacing),std::move(paragraph_pacing)
 #endif
                                     );
                     if (!id.empty()) job=jobs->lookup(id);
@@ -847,6 +950,43 @@ struct GatewayState {
     std::atomic_flag running = ATOMIC_FLAG_INIT;
 
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
+    void estimate_paragraph(const Request& request,const Connection& wire) {
+        auto raw=read_body(request,wire,256*1024);
+        if (!raw) return;
+        double speed=1.;
+        std::vector<std::string> segments;
+        try {
+            const auto body=research::strict_parse(*raw);
+            research::shape(body,{"recipe","textMode","speed","segments"});
+            if (body.at("recipe")!=research::paragraph_pacing_recipe) throw StaleRecipe{};
+            if (body.at("textMode")!=prepared_text_mode || !body.at("speed").is_number()) throw InvalidPayload{};
+            speed=body.at("speed").get<double>();
+            const auto& list=body.at("segments");
+            if (!std::isfinite(speed) || speed<.5 || speed>2.5 || !list.is_array() || list.empty() || list.size()>16)
+                throw InvalidPayload{};
+            for (const auto& segment:list) segments.push_back(checked_text(segment.get<std::string>(),*engine,true));
+        } catch (const StaleRecipe&) {
+            return wire.error(412,"recipe_changed");
+        } catch (...) {
+            return wire.error(422,"invalid_prepared_pacing_input");
+        }
+        try {
+            std::vector<std::string_view> prepared(segments.begin(),segments.end());
+            const auto tempo=addons.paragraph_pacing->estimate(prepared,speed,research::Access::live,
+                [&]{return stopped.load(std::memory_order_acquire) || wire.cancelled();});
+            wire.json(200,nlohmann::json{{"recipe",research::paragraph_pacing_recipe},
+                {"speedMilli",tempo.speed_milli},{"pauseMs",tempo.pause_ms}}.dump());
+        } catch (const research::BlockError& error) {
+            const std::string_view reason=error.what();
+            if (wire.cancelled()) return;
+            if (reason=="emotion_busy" || reason=="emotion_deadline")
+                return wire.error(503,"emotion_busy","Retry-After: 1\r\n");
+            wire.error(500,"emotion_pacing_failed");
+        } catch (...) {
+            if (!wire.cancelled()) wire.error(500,"emotion_pacing_failed");
+        }
+    }
+
     void emotion_live(const Request& request,const Connection& wire) {
         using namespace research;
         if(!addons.emotion->available()) return wire.error(503,"emotion_resource_unavailable","Retry-After: 1\r\n");
@@ -944,6 +1084,8 @@ struct GatewayState {
         if (auth && !authorized(request, *auth))
             return wire.error(401, "unauthorized", "WWW-Authenticate: Bearer\r\n");
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
+        if (addons.paragraph_pacing && request.path=="/v1/emotion-pacing-prepared" && request.method=="POST")
+            return estimate_paragraph(request,wire);
         if(addons.emotion && request.path=="/v1/synthesize-prepared-block" && request.method=="POST")
             return emotion_live(request,wire);
         if(addons.emotion && !addons.emotion->local() && request.path=="/v1/experiments/emotion" && request.method=="GET") {
@@ -997,6 +1139,12 @@ struct GatewayState {
                     : describe_catalog(adaptive_live,adaptive_offline,adaptive_offline_recipe);
                 if (extended)
                     result["preparedVoiceCatalog"]=describe_catalog(adaptive_live,adaptive_offline,adaptive_offline_recipe);
+                const auto [extension_count,extension]=request.header("x-holos-voice-catalog");
+                if (extension_count==1 && extension=="mixed-pcm-v1" && !mixed_offline.empty()) {
+                    result["mixedVoiceCatalog"]=describe_catalog(mixed_live,mixed_offline,mixed_offline_recipe);
+                    if (!mixed_flash_offline.empty())
+                        result["mixedFlashVoiceCatalog"]=describe_catalog(mixed_flash_live,mixed_flash_offline,mixed_flash_offline_recipe);
+                }
                 if (!flash_adaptive_live.empty() || !flash_adaptive_offline.empty()) {
                     Json combined{{"addons",{flashsr_addon_id}},{"live",adaptive_descriptors(flash_adaptive_live)},
                                   {"offline",adaptive_descriptors(flash_adaptive_offline)}};
@@ -1019,6 +1167,9 @@ struct GatewayState {
                     {"offline",addon_descriptors(addons.flash_offline)}};
             }
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
+            if (addons.paragraph_pacing)
+                result["emotionPacing"]={{"version",1},{"recipe",research::paragraph_pacing_recipe},
+                    {"textMode",prepared_text_mode},{"scope","paragraph"},{"precision","int8"}};
             if(addons.emotion && addons.emotion->local() && addons.emotion->available())
                 result["emotionPreparedBlock"]=research::emotion_descriptor(addons.emotion->live.recipe(),true);
 #endif
@@ -1034,7 +1185,7 @@ struct GatewayState {
         const auto body = read_body(request, wire);
         if (!body) return;
         std::optional<Payload> parsed;
-        try { parsed = parse_payload(*body,engine,adaptive_live,addons.flash_live,flash_adaptive_live); }
+        try { parsed = parse_payload(*body,engine,adaptive_live,addons.flash_live,flash_adaptive_live,mixed_live,mixed_flash_live); }
         catch (const UnsupportedTextMode&) { return wire.error(422,"unsupported_text_mode"); }
         catch (const UnsupportedAdaptiveVoice&) { return wire.error(422,"adaptive_voice_unavailable"); }
         catch (const UnsupportedAudioAddon&) { return wire.error(422,"audio_addon_unavailable"); }
@@ -1146,6 +1297,16 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
             throw std::invalid_argument("flashsr adaptive live/offline profiles differ");
     }
     state_->flash_adaptive_offline_recipe=adaptive_recipe(state_->flash_adaptive_offline,true);
+    if (!state_->legacy_adaptive_live.empty() && !state_->adaptive_offline.empty()) {
+        state_->mixed_live=make_pcm48_catalog(state_->adaptive_live);
+        state_->mixed_offline=make_pcm48_catalog(state_->adaptive_offline);
+        state_->mixed_offline_recipe=adaptive_recipe(state_->mixed_offline);
+        if (!state_->flash_adaptive_live.empty() && !state_->flash_adaptive_offline.empty()) {
+            state_->mixed_flash_live=make_pcm48_catalog(state_->adaptive_live,state_->flash_adaptive_live);
+            state_->mixed_flash_offline=make_pcm48_catalog(state_->adaptive_offline,state_->flash_adaptive_offline);
+            state_->mixed_flash_offline_recipe=adaptive_recipe(state_->mixed_flash_offline,true);
+        }
+    }
     state_->addons=std::move(addons);
     state_->engine = std::move(engine);
     if (bind.empty() || bind.find('\0') != std::string_view::npos) throw std::invalid_argument("numeric bind required");
@@ -1169,6 +1330,15 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
         if (!loopback && ipv6.sin6_addr.s6_addr[0] != 0xfd)
             throw std::invalid_argument("IPv6 bind requires loopback or locally assigned ULA");
     } else throw std::invalid_argument("numeric bind required");
+    if (state_->addons.paragraph_pacing) {
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+        if (!loopback || token.empty() || !offline || !state_->engine->supports_prepared_text() ||
+            !offline->supports_prepared_text())
+            throw std::invalid_argument("paragraph pacing requires authenticated loopback prepared narration");
+#else
+        throw std::invalid_argument("paragraph pacing support is disabled");
+#endif
+    }
     if (state_->addons.emotion) {
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
         if(!loopback || token.empty() || !offline)

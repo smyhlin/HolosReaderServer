@@ -96,7 +96,7 @@ public:
         }
         require(bos_==0 && eos_==2 && unk_==3,"tokenizer_special_ids");
     }
-    std::vector<std::int64_t> encode(std::string_view text) const {
+    std::vector<std::int64_t> encode(std::string_view text,bool truncate=false) const {
         require(!text.empty() && text.size()<=emotion_text_cap,"text_bytes");
         auto decoded=utf16(text);
         auto begin=std::ranges::find_if_not(decoded,whitespace);
@@ -130,13 +130,16 @@ public:
         std::vector<std::int64_t> ids{eos_};
         for(auto i=s.size();i>0;) {
             const auto& p=seen[i];
-            // Match Reader’s untruncated DP, then reject; never amputate text.
-            if(ids.size()>=emotion_token_cap-1) throw BlockError("token_cap_with_specials");
+            if(!truncate && ids.size()>=emotion_token_cap-1) throw BlockError("token_cap_with_specials");
             ids.push_back(p.id);
             i-=p.len;
         }
         ids.push_back(bos_);
         std::ranges::reverse(ids);
+        if(ids.size()>emotion_token_cap) {
+            ids.resize(emotion_token_cap);
+            ids.back()=eos_;
+        }
         return ids;
     }
 };
@@ -223,8 +226,9 @@ struct EmotionClassifier::State {
     std::mutex mutex;
     std::condition_variable wake;
     bool active=false, waiter=false;
-    State(const std::filesystem::path& graph,const std::filesystem::path& tokenizer_path)
-      :tokenizer(tokenizer_path) {
+    const bool quantized;
+    State(const std::filesystem::path& graph,const std::filesystem::path& tokenizer_path,bool use_quantized)
+      :tokenizer(tokenizer_path),quantized(use_quantized) {
         env.DisableTelemetryEvents();
         Ort::SessionOptions o;
         o.SetIntraOpNumThreads(1);o.SetInterOpNumThreads(1);
@@ -238,17 +242,19 @@ struct EmotionClassifier::State {
     }
 };
 EmotionClassifier::EmotionClassifier(const std::filesystem::path& graph,const std::filesystem::path& tokenizer,
-                                     const std::filesystem::path& ort) {
-    verify(graph,pinned_f16_graph_bytes,pinned_f16_graph_sha);
+                                     const std::filesystem::path& ort,bool quantized) {
+    constexpr std::string_view graph_sha="d20b9fa79c597e092f79b6e42d44330975e03b8ef70270b987f146868dfcf86b";
+    constexpr std::string_view tokenizer_sha="8bf8afbfd11306bd872018c53bfdf2e160a56f8edbcf49933324404791c148d3";
+    verify(graph,quantized ? 563120366 : pinned_f16_graph_bytes,quantized ? graph_sha : pinned_f16_graph_sha);
     // Cap tokenizer disk input, then verify exact authoritative bytes.
     auto tokenizer_bytes=std::filesystem::file_size(tokenizer);
     require(tokenizer_bytes>1'000'000 && tokenizer_bytes<32'000'000,"tokenizer_bytes");
-    verify(tokenizer,tokenizer_bytes,pinned_f16_tokenizer_sha);
+    verify(tokenizer,tokenizer_bytes,quantized ? tokenizer_sha : pinned_f16_tokenizer_sha);
     bind_api(ort);
-    state_=std::make_unique<State>(graph,tokenizer);
+    state_=std::make_unique<State>(graph,tokenizer,quantized);
 }
 EmotionClassifier::~EmotionClassifier()=default;
-std::vector<std::int64_t> EmotionClassifier::tokens(std::string_view text) const { return state_->tokenizer.encode(text); }
+std::vector<std::int64_t> EmotionClassifier::tokens(std::string_view text) const { return state_->tokenizer.encode(text,state_->quantized); }
 Logits EmotionClassifier::run(std::string_view text,Access access,Clock::time_point deadline,const Stop& stop) {
     auto& s=*state_;
     const auto alive=[&](){
@@ -294,15 +300,47 @@ Logits EmotionClassifier::run(std::string_view text,Access access,Clock::time_po
         auto result=s.session.Run(options,names,inputs.data(),inputs.size(),out,1);
         monitor.request_stop();alive();
         const auto info=result[0].GetTensorTypeAndShapeInfo();
-        require(info.GetElementType()==ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 && info.GetShape()==std::vector<std::int64_t>{1,7},
-                "invalid_output");
-        const auto* values=result[0].GetTensorData<Ort::Float16_t>();
+        const auto expected=s.quantized ? ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+        require(info.GetElementType()==expected && info.GetShape()==std::vector<std::int64_t>{1,7},"invalid_output");
         Logits decoded{};
-        for(std::size_t i=0;i<decoded.size();++i) decoded[i]=values[i].ToFloat();
+        if(s.quantized) {
+            std::copy_n(result[0].GetTensorData<float>(),decoded.size(),decoded.begin());
+        } else {
+            const auto* values=result[0].GetTensorData<Ort::Float16_t>();
+            for(std::size_t i=0;i<decoded.size();++i) decoded[i]=values[i].ToFloat();
+        }
         require(std::ranges::all_of(decoded,[](float x){return std::isfinite(x);}),"invalid_logits");
         return decoded;
     } catch(const Ort::Exception&) { monitor.request_stop();alive();throw BlockError("emotion_inference_failed"); }
 }
+ParagraphPacing::ParagraphPacing(const std::filesystem::path& assets,const std::filesystem::path& ort)
+    :classifier_(assets/"model_quantized.onnx",assets/"tokenizer.json",ort,true) {
+    const std::array<std::string_view,1> joy{{"Я так раділа, коли побачила твоє ім'я в списку переможців!"}};
+    const std::array<std::string_view,1> neutral{{"На столі лежали три зошити, а біля них стояла склянка води."}};
+    const auto never=[] {return false;};
+    const auto a=estimate(joy,1.15,Access::live,never);
+    const auto b=estimate(neutral,1.15,Access::live,never);
+    require(a.pause_ms==160 && b.pause_ms==180,"emotion_startup_decision_mismatch");
+}
+
+ParagraphTempo ParagraphPacing::estimate(std::span<const std::string_view> prepared,double speed,
+                                          Access access,const Stop& cancelled) {
+    constexpr std::size_t classifier_bytes=4096;
+    std::string text;
+    for(const auto part:prepared) {
+        if(text.size()+1>=classifier_bytes) break;
+        if(!text.empty()) text+=' ';
+        auto count=std::min(classifier_bytes-text.size(),part.size());
+        while(count<part.size() && count && (static_cast<unsigned char>(part[count])&0xc0)==0x80) --count;
+        text.append(part.substr(0,count));
+        if(count<part.size()) break;
+    }
+    Block block;
+    block.speed_milli=static_cast<std::uint32_t>(std::lround(speed*1000));
+    const auto decision=choose(block,text,classifier_.run(text,access,Clock::now()+std::chrono::seconds(4),cancelled));
+    return {decision.speed_milli,decision.pause_ms};
+}
+
 BlockEngine::BlockEngine(PacingClassifier& classifier,SpeechModel& synth,std::span<const Voice> voices)
    :classifier_(classifier),synth_(synth),voices_(voices.begin(),voices.end()) {
     require(voices_.size()==1 || (voices_.size()==2 && voices_[0].id!=voices_[1].id &&

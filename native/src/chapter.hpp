@@ -50,12 +50,12 @@ public:
         for (auto sample : samples) word(static_cast<uint16_t>(sample), 2);
         bytes_ += static_cast<uint32_t>(samples.size_bytes());
     }
-    void finish_block() {
+    void finish_block(unsigned pause_ms=260) {
         auto speech = bytes_ / 2 - start_;
         if (!open_ || !speech) throw std::runtime_error("empty_block");
         index_ << previous_ << '\t' << start_ << '\t' << speech << '\n';
         static constexpr std::array<int16_t, 48000*260/1000> pause{};
-        append(std::span(pause).first(rate_*260/1000));
+        append(std::span(pause).first(rate_*pause_ms/1000));
         ++blocks_;
         open_ = false;
     }

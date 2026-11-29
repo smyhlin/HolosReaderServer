@@ -110,13 +110,13 @@ private:
     bool stopping_ = false;
     uint64_t sequence_ = 0;
     std::thread worker_;
-    void record_job_timing(Job& job, std::string_view outcome, Clock::time_point ended) {
+    void record_job_timing(Job& job, TimingOutcome outcome, Clock::time_point ended) {
         if (!timings_ || job.timing_recorded) return;
         job.timing_recorded = true;
         std::optional<double> first_pcm_ms;
         if (job.first_pcm_at) first_pcm_ms = duration_ms(*job.first_pcm_at - job.created_at);
         timings_->record(TimingEvent{
-            .operation = "save",
+            .operation = TimingOperation::save,
             .queued = true,
             .outcome = outcome,
             .queue_wait_ms = duration_ms(job.queue_wait),
@@ -312,7 +312,10 @@ private:
                 for (auto& pending:job->chapters) pending.blocks.clear();
             }
             job->ended = Clock::now();
-            record_job_timing(*job, job->state == "ready" ? "completed" : std::string_view(job->state), job->ended);
+            const auto outcome = job->state == "ready"
+                ? TimingOutcome::completed
+                : (job->state == "cancelled" ? TimingOutcome::cancelled : TimingOutcome::failed);
+            record_job_timing(*job, outcome, job->ended);
         }
     }
 public:
@@ -381,7 +384,7 @@ public:
         if (timings_ && job->state == "queued") {
             const auto now = Clock::now();
             job->queue_wait += (now - job->enqueued_at);
-            record_job_timing(*job, "cancelled", now);
+            record_job_timing(*job, TimingOutcome::cancelled, now);
         }
         std::erase(queue_,job);
         jobs_.erase(id);

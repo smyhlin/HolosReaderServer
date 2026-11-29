@@ -936,9 +936,9 @@ struct GatewayState {
             if (!job) {
                 if (timings) {
                     timings->record(TimingEvent{
-                        .operation = "save",
+                        .operation = TimingOperation::save,
                         .queued = true,
-                        .outcome = "rejected_queue_full",
+                        .outcome = TimingOutcome::rejected_queue_full,
                         .queue_wait_ms = 0.0,
                         .server_first_pcm_ms = std::nullopt,
                         .synthesis_ms = 0.0,
@@ -1329,9 +1329,9 @@ struct GatewayState {
         if (running.test_and_set(std::memory_order_acquire)) {
             if (timings) {
                 timings->record(TimingEvent{
-                    .operation = "play",
+                    .operation = TimingOperation::play,
                     .queued = false,
-                    .outcome = "rejected_busy",
+                    .outcome = TimingOutcome::rejected_busy,
                     .queue_wait_ms = 0.0,
                     .server_first_pcm_ms = std::nullopt,
                     .synthesis_ms = 0.0,
@@ -1398,13 +1398,13 @@ struct GatewayState {
         } catch (...) {
             // An adapter exception may contain book text; never log it.
         }
-        const auto record_play = [&](std::string_view outcome) {
+        const auto record_play = [&](TimingOutcome outcome) {
             if (!timings) return;
             const auto ended = clock_type::now();
             std::optional<double> first_pcm_ms;
             if (first_pcm_at) first_pcm_ms = duration_ms(*first_pcm_at - accepted_at);
             timings->record(TimingEvent{
-                .operation = "play",
+                .operation = TimingOperation::play,
                 .queued = false,
                 .outcome = outcome,
                 .queue_wait_ms = 0.0,
@@ -1416,17 +1416,17 @@ struct GatewayState {
             });
         };
         if (sink.cancelled() || result == EngineResult::cancelled) {
-            record_play("cancelled");
+            record_play(TimingOutcome::cancelled);
             return;
         }
         if (failed || result != EngineResult::completed) {
-            record_play("failed");
+            record_play(TimingOutcome::failed);
             if (!started) wire.error(500, "synthesis_failed");
         } else if (started) {
-            record_play("completed");
+            record_play(TimingOutcome::completed);
             wire.write("0\r\n\r\n");
         } else {
-            record_play("no_speech");
+            record_play(TimingOutcome::no_speech);
             wire.error(422, "no_speech");
         }
     }

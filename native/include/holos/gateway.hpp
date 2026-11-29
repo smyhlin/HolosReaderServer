@@ -10,6 +10,8 @@
 namespace holos {
 
 class ContextualStress;
+class VoiceEnrollment;
+struct PrivateVoice;
 inline constexpr std::string_view voice_id = "holos-uk";
 inline constexpr int sample_rate = 24000;
 
@@ -68,6 +70,9 @@ struct AudioAddonEngines {
     std::shared_ptr<research::EmotionExperiment> emotion; // Experimental binary only; otherwise rejected.
     std::shared_ptr<ContextualStress> contextual_stress;
     std::shared_ptr<research::ParagraphPacing> paragraph_pacing;
+    // Optional owner-only voice registry, with shared live and offline Holos engines.
+    std::shared_ptr<VoiceEnrollment> voice_enrollment;
+    std::function<std::shared_ptr<Engine>(const PrivateVoice&, bool offline, bool flash)> private_voice;
 };
 
 class Gateway {

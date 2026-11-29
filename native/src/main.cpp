@@ -6,6 +6,7 @@
 #include "holos/flashsr.hpp"
 #include "holos/ort_cpu.hpp"
 #include "holos/speech.hpp"
+#include "holos/voice_enrollment.hpp"
 #include "holos/triton.hpp"
 #include "holos/supertonic.hpp"
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
@@ -78,6 +79,7 @@ void validate_private_lan_bind(const std::string& address) {
 class HolosEngine final: public holos::Engine {
     std::shared_ptr<holos::SpeechModel> model_;
     holos::HolosPreset preset_;
+    std::shared_ptr<const holos::SpeakerEmbedding> speaker_;
     std::shared_ptr<holos::FlashSr> flash_;
     bool triton_;
     bool stress_;
@@ -96,6 +98,13 @@ public:
             if (stress_) recipe_id_+="-stress";
             recipe_id_+=long_phrases ? "-r3" : "-r2";
         }
+    }
+    HolosEngine(std::shared_ptr<holos::SpeechModel> model,const holos::PrivateVoice& voice,
+                std::shared_ptr<holos::FlashSr> flash,bool long_phrases)
+        : model_(std::move(model)),preset_(holos::HolosPreset::speaker84),speaker_(voice.speaker),
+          flash_(std::move(flash)),triton_(false),stress_(false),voice_id_(voice.id),recipe_id_(voice.recipe) {
+        if (flash_) recipe_id_+=long_phrases ? "-flash-fp32-r2" : "-flash-fp32-r1";
+        else recipe_id_+=long_phrases ? "-fp32-r3" : "-fp32-r2";
     }
     int rate() const noexcept override { return flash_ ? holos::FlashSr::output_rate : holos::sample_rate; }
     std::string_view model_id() const noexcept override { return "holos-tts"; }
@@ -119,11 +128,11 @@ private:
             if (flash_) {
                 if (!prepared) return holos::EngineResult::failed;
                 holos::FlashSrPcmStream stream(*flash_,cancelled,[&](auto samples){return sink.send(samples);});
-                model_->render_float(text,speed,cancelled,[&](auto samples){return stream.push(samples);},true,preset_);
+                model_->render_float(text,speed,cancelled,[&](auto samples){return stream.push(samples);},true,preset_,speaker_.get());
                 if (!stream.finish() && !cancelled()) return holos::EngineResult::failed;
             } else {
                 model_->render(text,speed,cancelled,
-                               [&](const auto samples){return sink.send(samples);},prepared,preset_);
+                               [&](const auto samples){return sink.send(samples);},prepared,preset_,speaker_.get());
             }
             return sink.cancelled()?holos::EngineResult::cancelled:holos::EngineResult::completed;
         } catch(...) {
@@ -145,7 +154,7 @@ public:
         };
         if (flash_) {
             holos::FlashSrPcmStream stream(*flash_,[]{return false;},record);
-            model_->render_float(probe_text,1.f,[]{return false;},[&](auto samples){return stream.push(samples);},true,preset_);
+            model_->render_float(probe_text,1.f,[]{return false;},[&](auto samples){return stream.push(samples);},true,preset_,speaker_.get());
             if (!stream.finish()) throw holos::RuntimeError("flashsr_probe_failed");
         } else model_->render(probe_text,1.f,[]{return false;},record,true,preset_);
         if(!has_wave || total<static_cast<std::size_t>(rate())) throw holos::RuntimeError("synthesis_probe_failed");
@@ -345,14 +354,16 @@ int main(int argc,char** argv) {
                 voices.insert(voices.end(),presets.begin(),presets.end());
             };
             register_supertonic(catalog.live,thread_count);
-            auto make_flash=[&](const std::shared_ptr<holos::SpeechModel>& model, auto& flash_catalog) {
-                auto processor=std::make_shared<holos::FlashSr>(asset,lib);
+            std::shared_ptr<holos::FlashSr> live_flash_processor, offline_flash_processor;
+            auto make_flash=[&](const std::shared_ptr<holos::SpeechModel>& model, auto& flash_catalog,
+                                std::shared_ptr<holos::FlashSr>& processor) {
+                processor=std::make_shared<holos::FlashSr>(asset,lib);
                 auto up=std::make_shared<HolosEngine>(model,holos::HolosPreset::speaker84,false,false,processor,all_voices);
                 up->probe(false);
                 add_voices(model,flash_catalog,processor);
                 return up;
             };
-            if (flashsr) addons.flash_live=make_flash(live_model,addons.flash_adaptive.live);
+            if (flashsr) addons.flash_live=make_flash(live_model,addons.flash_adaptive.live,live_flash_processor);
             if(probe) return 0;
             engine=holos_engine;
             if(jobs) {
@@ -361,7 +372,7 @@ int main(int argc,char** argv) {
                 if (adaptive) primary->probe(false);
                 add_voices(jobs_model,catalog.offline);
                 register_supertonic(catalog.offline,1);
-                if (flashsr) addons.flash_offline=make_flash(jobs_model,addons.flash_adaptive.offline);
+                if (flashsr) addons.flash_offline=make_flash(jobs_model,addons.flash_adaptive.offline,offline_flash_processor);
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
                 if(local_emotion) {
                     const auto limits=*emotion_resources;
@@ -379,6 +390,26 @@ int main(int argc,char** argv) {
                     }
                 }
 #endif
+                const auto voice_assets=env("HOLOS_VOICE_ENCODER_ASSETS");
+                const auto voice_store=env("HOLOS_PRIVATE_VOICE_STORE");
+                if (!voice_assets.empty() || !voice_store.empty()) {
+                    try {
+                        if (voice_assets.empty() || voice_store.empty() || !adaptive || stress || backend!="cpu" ||
+                            tokenfile.empty() || token.empty() || private_lan_http || (bind!="127.0.0.1" && bind!="::1"))
+                            throw holos::RuntimeError("private_voice_requires_authenticated_prepared_holos");
+                        addons.voice_enrollment=std::make_shared<holos::VoiceEnrollment>(voice_store,voice_assets,lib);
+                        addons.private_voice=[live_model,jobs_model,live_flash_processor,offline_flash_processor,all_voices](
+                            const holos::PrivateVoice& voice,bool offline,bool flash) -> std::shared_ptr<holos::Engine> {
+                            const auto processor=offline ? offline_flash_processor : live_flash_processor;
+                            if (flash && !processor) return {};
+                            return std::make_shared<HolosEngine>(offline ? jobs_model : live_model,voice,
+                                                                 flash ? processor : nullptr,all_voices);
+                        };
+                    } catch (...) {
+                        addons.voice_enrollment.reset();
+                        std::cerr<<"Private voices unavailable: verify local encoder and private voice store permissions.\n";
+                    }
+                }
                 offline=std::move(primary);
             }
         } else throw holos::RuntimeError("invalid_model");

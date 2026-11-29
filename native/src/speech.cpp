@@ -1,5 +1,6 @@
 // MIT port of patriotyk/HolosTTS ONNX streaming; see LICENSE-HolosTTS.txt.
 #include "holos/speech.hpp"
+#include "holos/voice_encoder.hpp"
 #include "holos/assets.hpp"
 #include "frontend.hpp"
 #include <nlohmann/json.hpp>
@@ -113,19 +114,20 @@ SpeechModel::SpeechModel(const std::filesystem::path& assets,std::unique_ptr<Run
 }
 SpeechModel::~SpeechModel()=default;
 
-void SpeechModel::render(std::string_view text,float speed,const Cancel& stop,const Emit& emit,bool prepared,HolosPreset preset) {
+void SpeechModel::render(std::string_view text,float speed,const Cancel& stop,const Emit& emit,bool prepared,HolosPreset preset,
+                         const SpeakerEmbedding* speaker) {
     render_float(text,speed,stop,[&](auto normalized) {
         std::vector<std::int16_t> pcm;
         pcm.reserve(normalized.size());
         for (float sample:normalized)
             pcm.push_back(static_cast<std::int16_t>(std::nearbyint(32767.0f*sample)));
         return emit(pcm);
-    },prepared,preset);
+    },prepared,preset,speaker);
 }
 
 void SpeechModel::render_float(std::string_view text,float speed,const Cancel& stop,const FloatEmit& emit,
-                               bool prepared,HolosPreset preset) {
-    render_float_impl(text,speed,stop,emit,prepared,preset,true);
+                               bool prepared,HolosPreset preset,const SpeakerEmbedding* speaker) {
+    render_float_impl(text,speed,stop,emit,prepared,preset,true,speaker);
 }
 
 void SpeechModel::render_prepared_no_implicit_pause(std::string_view text,float speed,const Cancel& stop,
@@ -136,19 +138,20 @@ void SpeechModel::render_prepared_no_implicit_pause(std::string_view text,float 
         pcm.reserve(normalized.size());
         for(float x:normalized) pcm.push_back(static_cast<std::int16_t>(std::nearbyint(32767.0f*x)));
         return emit(pcm);
-    },true,preset,false);
+    },true,preset,false,nullptr);
 }
 
 void SpeechModel::render_float_impl(std::string_view text,float speed,const Cancel& stop,const FloatEmit& emit,
-                                    bool prepared,HolosPreset preset,bool implicit_pauses) {
+                                    bool prepared,HolosPreset preset,bool implicit_pauses,
+                                    const SpeakerEmbedding* speaker) {
     if(!std::isfinite(speed) || speed<0.5f || speed>2.5f)
         throw RuntimeError("invalid_speed");
     auto& state=*state_;
     std::lock_guard lock(state.lock); // Triton and ORT sessions are reused per instance
     auto& r=*state.runtime;
     const auto selected=state.voices.find(preset);
-    if (selected==state.voices.end()) throw RuntimeError("voice_not_loaded");
-    const auto& voice=selected->second;
+    if (!speaker && selected==state.voices.end()) throw RuntimeError("voice_not_loaded");
+    const auto& voice=speaker ? speaker->tensor_ : selected->second;
     bool emitted=false;
     const bool long_phrases=prepared && state.prepared_phrases;
     const auto limit=long_phrases

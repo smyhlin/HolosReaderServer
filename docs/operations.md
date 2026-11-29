@@ -161,3 +161,7 @@ To offer Dynamic Emotions, build with `HOLOS_BUILD_ONNX_ADDONS=ON`, start `holos
 See the [HomePC ONNX qualification](onnx-addon-qualification.md) for exact mounted pins, previously verified combinations and the remaining upstream terms.
 
 The classifier reads the beginning of each prepared paragraph within its 128-token limit. The synthesizer receives all prepared text. The model adjusts speech speed and paragraph pauses. Anger, disgust and surprise may be misclassified. The same policy is used by live playback and offline jobs, including FlashSR and contextual stress. Dynamic Emotions is off until explicitly enabled in Reader. A failed classifier startup leaves the ordinary endpoint available. An authenticated explicit paragraph pacing or Save request then returns `422 emotion_unavailable`. A failed requested classification returns an error instead of changing the audio profile silently.
+
+## Private voice enrollment
+
+See the [private Holos voice enrollment guide](private-voice-enrollment.md) for the pinned encoder, private state directory, HTTPS configuration, and compatibility contract.

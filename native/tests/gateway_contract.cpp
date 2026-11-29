@@ -112,12 +112,13 @@ private:
 
 std::string req(std::string_view path, std::string_view body = "", std::string_view key_value = key,
                 std::string_view extra = "", std::string_view host = "localhost") {
-    std::string result = path == "/v1/synthesize" ? "POST " : "GET ";
+    const bool post = path == "/v1/synthesize" || !body.empty();
+    std::string result = post ? "POST " : "GET ";
     result += path;
     result += " HTTP/1.1\r\nHost: ";
     result += host;
     if (!key_value.empty()) result += "\r\nAuthorization: Bearer " + std::string(key_value);
-    if (path == "/v1/synthesize")
+    if (post)
         result += "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size());
     result += "\r\n";
     result += extra;
@@ -156,6 +157,18 @@ void run_contract() {
     status(call(server, req("/v1/voices", "", "")), 401);
     status(call(server, req("/v1/voices", "", "wrong")), 401);
     status(call(server, req("/v1/voices", "", key, "Origin: http://localhost\r\n")), 403);
+    const auto capabilities = call(server, req("/v1/capabilities"));
+    status(capabilities, 200);
+    require(capabilities.find("contextualStressPrepared") == std::string::npos, "unconfigured stress advertised");
+    require(capabilities.find("emotionPacing") == std::string::npos, "unconfigured emotion advertised");
+    const auto stress = call(server, req("/v1/contextual-stress-prepared", "{}"));
+    status(stress, 422);
+    require(stress.ends_with(R"({"error":"contextual_stress_unavailable"})"), "missing stress error");
+    const auto emotion = call(server, req("/v1/emotion-pacing-prepared", "{}"));
+    status(emotion, 422);
+    require(emotion.ends_with(R"({"error":"emotion_unavailable"})"), "missing emotion error");
+    status(call(server, req("/v1/contextual-stress-prepared", "{}", "")), 401);
+    status(call(server, req("/v1/emotion-pacing-prepared", "{}", "")), 401);
     {
         Server local("");
         status(call(local, req("/v1/voices", "", "", "", "localhost:8787")), 200);

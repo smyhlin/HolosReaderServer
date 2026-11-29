@@ -29,3 +29,34 @@ jobs:
           if [ "${{ matrix.onnx_addons }}" = ON ]; then
             docker run --rm --network none --entrypoint /usr/local/bin/holos-reader-server-local-emotion holos-reader-server:ci --help
           fi
+
+  native-tests:
+    name: Native CTest (ONNX add-ons ${{ matrix.onnx_addons }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        onnx_addons: ['OFF', 'ON']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config libicu-dev libcurl4-openssl-dev libssl-dev
+      - name: Provision pinned ONNX Runtime
+        run: PYTHON=python3 native/tools/fetch_ort.sh .local/ort
+      - name: Configure and build native targets
+        run: |
+          cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DHOLOS_ORT_INCLUDE="$PWD/.local/ort/include" \
+            -DHOLOS_ENABLE_CONTEXTUAL_STRESS=${{ matrix.onnx_addons }} \
+            -DHOLOS_BUILD_OPERATOR_LOCAL_EMOTION=${{ matrix.onnx_addons }}
+          cmake --build build/native -j"$(nproc)"
+      - name: Run native CTest suite
+        run: ctest --test-dir build/native --output-on-failure

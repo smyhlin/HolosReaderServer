@@ -1,6 +1,9 @@
 #pragma once
 #include "chapter.hpp"
 #include "holos/gateway.hpp"
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+#include "emotion_http.hpp"
+#endif
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -71,6 +74,9 @@ public:
         bool book = false;
         bool prepared = false;
         bool flashsr = false;
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+        std::shared_ptr<research::PacingJob> pacing;
+#endif
         int rate = 0;
         double speed = 1.0;
         std::atomic_bool cancel{false};
@@ -94,6 +100,39 @@ private:
     bool stopping_ = false;
     uint64_t sequence_ = 0;
     std::thread worker_;
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+    static void finish_pacing(Job& job) {
+        using namespace research;
+        auto& p=*job.pacing;
+        enforce(p.decisions.size()==p.blocks.size(),"emotion_partial_plan");
+        Json terminal{{"emotionBlockDecisions",Json::array()},{"emotionChapterReceipts",Json::array()}};
+        std::vector<Digest> decisions,artifacts;
+        for(std::size_t i=0;i<p.blocks.size();++i) {
+            decisions.push_back(p.decisions[i].output);
+            terminal["emotionBlockDecisions"].push_back(decision_fields(p.blocks[i],p.decisions[i]));
+        }
+        for(const auto& chapter:job.chapters) {
+            Json records=Json::array();
+            std::array<ArtifactTranscript,artifact_names.size()> entries;
+            for(std::size_t i=0;i<entries.size();++i) {
+                const auto& a=chapter.artifacts[i];
+                entries[i]={artifact_names[i],a.bytes,from_hex(a.sha256)};
+                records.push_back({{"name",artifact_names[i]},{"bytes",a.bytes},{"sha256",a.sha256}});
+            }
+            auto digest=chapter_receipt(chapter.id,entries);
+            terminal["emotionChapterReceipts"].push_back({{"chapter",chapter.id},{"sampleRate",emotion_rate},
+                                                          {"artifacts",std::move(records)},{"receiptSha256",digest.hex()}});
+            artifacts.push_back(digest);
+        }
+        const auto plan=ordered_plan("holos-emotion-plan-decisions-v1\n",p.blocks,decisions);
+        terminal["pacingPlanSha256"]=plan.hex();
+        terminal["finalReceiptSha256"]=final_receipt(p.request_sha,p.input_plan,plan,artifacts).hex();
+        // Leave a conservative margin for the unchanged status wrapper; never serve a partial report.
+        enforce(terminal.dump().size()<=emotion_ready_max-8192,"emotion_receipt_byte_cap");
+        p.terminal=std::move(terminal);
+        p.blocks.clear();p.decisions.clear();
+    }
+#endif
     void run() {
         std::unique_lock lock(mutex);
         while (!stopping_) {
@@ -132,6 +171,13 @@ private:
                         return true;
                     });
                     bool complete = true;
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                    if(job->pacing) {
+                        failure="emotion_pacing_failed";
+                        job->pacing->render(chapter.id,block.id,[&]{return sink.cancelled();},
+                                            [&](auto pcm){return sink.send(pcm);});
+                    } else
+#endif
                     for (const auto& segment : block.segments) {
                         if (job->cancel) { complete = false; break; }
                         if (!segment.engine || segment.engine->rate()!=job->rate)
@@ -186,11 +232,32 @@ private:
                     queue_.push_back(job);
                     continue;
                 }
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                if(job->pacing) {
+                    try { finish_pacing(*job); }
+                    catch(...) {
+                        job->pacing->blocks.clear();job->pacing->decisions.clear();
+                        job->state="failed";job->failure="emotion_receipt_failed";
+                        job->completed_chapters=0;
+                        std::error_code ec;
+                        std::filesystem::remove_all(job->dir,ec);
+                        job->ended=Clock::now();
+                        continue;
+                    }
+                }
+#endif
                 job->state="ready";
             } else {
                 job->state=job->cancel ? "cancelled" : "failed";
                 if (!job->cancel) job->failure=failure;
                 std::error_code ec;
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                if(job->pacing) {
+                    job->pacing->blocks.clear();job->pacing->decisions.clear();
+                    job->completed_chapters=0;
+                    std::filesystem::remove_all(job->dir,ec);
+                } else
+#endif
                 std::filesystem::remove_all(job->dir / std::to_string(chapter.id),ec);
                 for (auto& pending:job->chapters) pending.blocks.clear();
             }
@@ -215,7 +282,11 @@ public:
     const std::shared_ptr<Engine>& engine_handle() const noexcept { return engine_; }
     // Caller holds mutex for all operations below.
     std::string create(std::vector<Chapter> chapters, bool book, double speed, bool prepared, std::string id, std::string fingerprint,
-                       std::string recipe, std::string voice_plan, int rate, bool flashsr) {
+                       std::string recipe, std::string voice_plan, int rate, bool flashsr
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                       ,std::shared_ptr<research::PacingJob> pacing={}
+#endif
+                       ) {
         if (jobs_.size() >= 4) return {};
         auto generation = std::to_string(++sequence_);
         if (id.empty()) id = root_.filename().string() + "-" + generation;
@@ -230,6 +301,9 @@ public:
         job->prepared=prepared;
         job->rate=rate;
         job->flashsr=flashsr;
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+        job->pacing=std::move(pacing);
+#endif
         for (const auto& chapter:chapters) job->total+=chapter.blocks.size();
         job->chapters=std::move(chapters);
         jobs_.emplace(id,job);

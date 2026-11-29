@@ -8,14 +8,20 @@ WORKDIR /src
 COPY native/tools/fetch_ort.sh native/tools/ort-headers.sha256 native/tools/ort-cpu.lock ./native/tools/
 RUN native/tools/fetch_ort.sh /ort
 COPY native ./native
+ARG HOLOS_BUILD_ONNX_ADDONS=OFF
 RUN cmake -S native -B /build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DHOLOS_ORT_INCLUDE=/ort/include \
-    && cmake --build /build -j2 && cmake --install /build --prefix /artifact
+    -DHOLOS_ENABLE_CONTEXTUAL_STRESS="${HOLOS_BUILD_ONNX_ADDONS}" \
+    -DHOLOS_BUILD_OPERATOR_LOCAL_EMOTION="${HOLOS_BUILD_ONNX_ADDONS}" \
+    && cmake --build /build -j2 && cmake --install /build --prefix /artifact \
+    && if [ "${HOLOS_BUILD_ONNX_ADDONS}" = ON ]; then \
+      install -m 0755 /build/holos_reader_server_local_emotion /artifact/bin/holos-reader-server-local-emotion; \
+    fi
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libcurl4t64 libicu76 libssl3t64 libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=build /artifact/bin/holos-reader-server /usr/local/bin/
+COPY --from=build /artifact/bin/ /usr/local/bin/
 COPY --from=build /ort/lib/libonnxruntime.so /opt/onnxruntime/lib/
 COPY --from=build /ort/licenses /usr/share/doc/holos-reader/onnxruntime
 COPY LICENSE THIRD_PARTY.md native/LICENSE-*.txt /usr/share/doc/holos-reader/

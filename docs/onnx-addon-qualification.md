@@ -36,11 +36,11 @@ Authenticated private HTTPS capabilities returned the FP32 stress profile and IN
 
 ## Failure and recovery
 
-The isolated qualification used the same Docker base, add-on build flags, read-only production model files, loopback binding, and synthetic text. Each test container had its own disposable bearer token and no network attachment. Requests entered over that container's loopback interface. The live gateway and private HTTPS route were left running.
+The isolated qualification used candidate image `sha256:c4c3d361f3648c2c99499aa1ad7f0c5a966abda51e6735bb2a257802d6917a2c` with the same Docker base, add-on build flags, read-only production model files, loopback binding, and synthetic text. Each test container had its own disposable bearer token and no network attachment. Requests entered over that container's loopback interface. The live gateway and private HTTPS route were left running.
 
 | Isolated failure | Authenticated capabilities and ordinary PCM | Explicit request |
 | --- | --- | --- |
 | Missing Contextual Stress manifest | Only the stress profile disappeared. Default 24 kHz PCM worked and a real INT8 paragraph request returned 200. | Stress resolution returned `422 contextual_stress_unavailable`. |
 | Missing Dynamic Emotions asset directory | Only the emotion profile disappeared. Default 24 kHz PCM worked and a real stress resolution returned 200 with the expected projection receipt. | Paragraph pacing and Save both returned `422 emotion_unavailable`. |
 
-Restoring the Contextual Stress configuration restored both capability descriptors with their original recipes. Both real model requests returned 200. The server keeps an unavailable profile out of capabilities and returns stable errors for direct requests after authentication.
+After restoring each configuration individually, both capability descriptors returned with their original recipes. Both real model requests returned 200 in each recovery run. The server keeps an unavailable profile out of capabilities and returns stable errors for direct requests after authentication.

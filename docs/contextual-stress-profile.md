@@ -6,6 +6,21 @@ Build with `-DHOLOS_ENABLE_CONTEXTUAL_STRESS=ON`. Start the CPU Holos server on 
 
 The Docker build also supports this feature with `docker build --build-arg HOLOS_BUILD_ONNX_ADDONS=ON -t holos-reader-server:addons .`. Bind-mount the operator-reviewed manifest, graph, tokenizer and terms read-only. Use their paths inside the container in the manifest.
 
+For Docker deployments that keep HTTPS termination outside the gateway container, terminate HTTPS in a private upstream proxy. A TCP relay can share the gateway container's network namespace and forward its private bridge address to the gateway's loopback listener. Bind the relay only to that bridge address and keep the bridge internal. Point the HTTPS proxy to the relay. Keep gateway authentication enabled, publish only the HTTPS ingress, and leave the gateway itself bound to loopback.
+
+For example, after creating the gateway container with its read-only model and token mounts and `HOLOS_BIND=127.0.0.1`, use a relay image with a verified `socat` binary as its entry point.
+
+```sh
+docker run -d --name reader-contextual-relay \
+  --network container:reader-gateway --user 10001:10001 \
+  --cap-drop ALL --security-opt no-new-privileges --read-only \
+  reader-relay \
+  "TCP4-LISTEN:8787,bind=$READER_INTERNAL_BRIDGE_IP,reuseaddr,fork" \
+  TCP4:127.0.0.1:8787
+```
+
+Start the relay after the gateway container exists. Verify authenticated capabilities through the trusted HTTPS origin before enabling Contextual Stress in Reader. A HomePC private test deployment verified the pinned FP32 model and tokenizer, a digest-bound prepared analysis, both adaptive FlashSR voices, a 48 kHz WAV, and byte-identical keyed Retry through this layout.
+
 The manifest uses these fields. Every path must be an absolute canonical local file. Review the authoritative terms for the model and tokenizer before setting the attestation to true.
 
 ```json

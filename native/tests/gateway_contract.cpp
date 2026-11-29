@@ -263,7 +263,8 @@ public:
             std::unique_lock lock(mu);
             first_entered = true;
             cv.notify_all();
-            cv.wait(lock, [&] { return !hold_first || sink.cancelled(); });
+            if (!cv.wait_for(lock, 5s, [&] { return !hold_first || sink.cancelled(); }))
+                return holos::EngineResult::failed;
             if (sink.cancelled()) return holos::EngineResult::cancelled;
         }
         const auto ms = pre_pcm_ms.load();

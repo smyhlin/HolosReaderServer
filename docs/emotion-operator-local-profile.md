@@ -14,6 +14,8 @@ A profiled server verifies exact model and tokenizer content, loads ONNX locally
 
 Configure CMake with `-DHOLOS_BUILD_OPERATOR_LOCAL_EMOTION=ON` using the same ONNX Runtime headers as the ordinary server. Build the `holos_reader_server_local_emotion` target explicitly. Start that binary with the ordinary server arguments and `--local-emotion-manifest /absolute/path/manifest.json`. After providing the model and reviewing its exact terms, use Reader's connection check and then enable Emotion Pacing in server add-ons.
 
+Build the Docker image with `docker build --build-arg HOLOS_BUILD_ONNX_ADDONS=ON -t holos-reader-server:addons .` and select `--entrypoint /usr/local/bin/holos-reader-server-local-emotion` when starting the container. Mount the operator files read-only and use their in-container paths in the manifest. The runtime bounds above still apply.
+
 ## Local manifest contract
 
 Maximum 8 KiB, exact keys, duplicate keys rejected. All paths must already be absolute, canonical local regular files owned by root or the server user, not writable by group/others or underneath directories writable by other users (except sticky ancestors); prefer read-only mounts. Do not use symlinks. Entries below show the structure and real model pins, but **do not provide authorization or valid terms**.

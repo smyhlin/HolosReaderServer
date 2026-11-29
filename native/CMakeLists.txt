@@ -57,6 +57,7 @@ if(BUILD_TESTING)
   add_test(NAME frontend_reference COMMAND holos_frontend_test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ipa-reference.tsv")
   add_executable(holos_gateway_contract tests/gateway_contract.cpp)
+  target_include_directories(holos_gateway_contract SYSTEM PRIVATE vendor)
   target_link_libraries(holos_gateway_contract PRIVATE holos_gateway)
   add_test(NAME gateway_contract COMMAND holos_gateway_contract)
   add_executable(holos_voice_encoder_test tests/voice_encoder_test.cpp)

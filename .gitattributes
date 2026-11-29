@@ -1,0 +1,4 @@
+# Preserve pinned upstream vendor bytes and intentional whitespace fixtures.
+native/vendor/* whitespace=-blank-at-eol
+native/vendor/nlohmann/* whitespace=-blank-at-eol
+native/tests/fixtures/* whitespace=-blank-at-eol

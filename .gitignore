@@ -26,3 +26,12 @@ dist/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Local server credentials
+/server-token
+/sample.pcm
+
+/.local/
+/native/build/
+/triton-models/
+/triton-custom-models/

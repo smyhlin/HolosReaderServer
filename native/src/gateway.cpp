@@ -1,0 +1,1540 @@
+#include "holos/gateway.hpp"
+#include "holos/voice_enrollment.hpp"
+#ifdef HOLOS_CONTEXTUAL_STRESS
+#include "holos/contextual_stress.hpp"
+#endif
+
+#include "json.hpp"
+#include "jobs.hpp"
+#include "picohttpparser.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <arpa/inet.h>
+#include <netinet/tcp.h>
+#include <openssl/crypto.h>
+#include <openssl/sha.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace holos {
+namespace {
+using namespace std::chrono_literals;
+using clock_type = std::chrono::steady_clock;
+constexpr std::size_t max_header = 16384;
+constexpr std::size_t max_body = 16384;
+constexpr std::size_t max_text = 2000;
+constexpr std::size_t max_connections = 16;
+constexpr std::size_t max_samples = sample_rate * 8;
+constexpr auto io_timeout = 10s;
+constexpr auto connection_timeout = 120s;
+constexpr std::size_t auth_size = 7 + 256;
+using Auth = std::array<unsigned char, auth_size>;
+
+class Fd {
+public:
+    explicit Fd(int fd) noexcept : fd_(fd) {}
+    Fd(Fd&& other) noexcept : fd_(other.release()) {}
+    ~Fd() { if (fd_ >= 0) ::close(fd_); }
+    int get() const noexcept { return fd_; }
+    int release() noexcept { return std::exchange(fd_, -1); }
+private:
+    int fd_;
+};
+
+bool wait_for(int fd, short flags, clock_type::time_point limit) noexcept {
+    pollfd pfd{fd, flags, 0};
+    while (clock_type::now() < limit) {
+        const auto ms = std::chrono::ceil<std::chrono::milliseconds>(limit - clock_type::now()).count();
+        const auto result = ::poll(&pfd, 1, static_cast<int>(std::max<std::int64_t>(1, ms)));
+        if (result > 0) return (pfd.revents & flags) != 0;
+        if (result == 0 || errno != EINTR) return false;
+    }
+    return false;
+}
+
+bool iequals(std::string_view left, std::string_view right) {
+    auto lower = [](unsigned char ch) {
+        return static_cast<unsigned char>(ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch);
+    };
+    return left.size() == right.size()
+        && std::equal(left.begin(), left.end(), right.begin(),
+                      [&](unsigned char a, unsigned char b) { return lower(a) == lower(b); });
+}
+std::string_view trim_ascii(std::string_view text) {
+    const auto start = text.find_first_not_of(" \t");
+    if (start == std::string_view::npos) return {};
+    return text.substr(start, text.find_last_not_of(" \t") - start + 1);
+}
+
+bool decimal(std::string_view raw, unsigned& value, std::size_t limit) {
+    if (raw.empty() || raw.size() > limit ||
+        !std::all_of(raw.begin(), raw.end(), [](char x) { return x >= '0' && x <= '9'; })) return false;
+    auto result = std::from_chars(raw.data(), raw.data() + raw.size(), value);
+    return result.ec == std::errc{} && result.ptr == raw.data() + raw.size();
+}
+
+bool local_host(std::string_view host) {
+    const auto port_at = host.starts_with('[') ? host.find(':', host.find(']')) : host.find(':');
+    if (port_at != std::string_view::npos) {
+        unsigned port = 0;
+        if (!decimal(host.substr(port_at + 1), port, 5) || port > 65535) return false;
+        host = host.substr(0, port_at);
+    }
+    return iequals(host, "localhost") || host == "127.0.0.1" || host == "[::1]";
+}
+
+std::string_view reason(int status) {
+    switch (status) {
+        case 202: return "Accepted";
+        case 409: return "Conflict";
+        case 200: return "OK";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 408: return "Request Timeout";
+        case 413: return "Payload Too Large";
+        case 412: return "Precondition Failed";
+        case 415: return "Unsupported Media Type";
+        case 417: return "Expectation Failed";
+        case 422: return "Unprocessable Content";
+        case 431: return "Request Header Fields Too Large";
+        case 500: return "Internal Server Error";
+        case 503: return "Service Unavailable";
+        case 505: return "HTTP Version Not Supported";
+        default: return "Error";
+    }
+}
+
+class Connection {
+public:
+    explicit Connection(int fd) : fd(fd), deadline(clock_type::now() + connection_timeout) {}
+    bool cancelled() const {
+        if (clock_type::now() >= deadline) return true;
+        char scratch;
+        const auto rc = ::recv(fd, &scratch, 1, MSG_PEEK | MSG_DONTWAIT);
+        // Extra inbound bytes are unsupported pipelining; EOF/reset is also cancellation.
+        return rc >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+    }
+    bool write(std::string_view bytes) const {
+        const auto limit = std::min(deadline, clock_type::now() + io_timeout);
+        while (!bytes.empty() && clock_type::now() < limit) {
+            const auto n = ::send(fd, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (n > 0) {
+                bytes.remove_prefix(static_cast<std::size_t>(n));
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (!wait_for(fd, POLLOUT, limit)) return false;
+            } else {
+                return false;
+            }
+        }
+        return bytes.empty();
+    }
+
+    ssize_t read(char* destination, std::size_t length, clock_type::time_point limit) const {
+        while (wait_for(fd, POLLIN, limit)) {
+            const auto count = ::recv(fd, destination, length, MSG_DONTWAIT);
+            if (count >= 0) return count;
+            if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+        }
+        return -1;
+    }
+
+    void json(int status, std::string_view body, std::string_view extra = {}) const {
+        std::string response = "HTTP/1.1 " + std::to_string(status) + " ";
+        response += reason(status);
+        response += "\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: application/json\r\nContent-Length: ";
+        response += std::to_string(body.size()) + "\r\n";
+        response += extra;
+        response += "\r\n";
+        response += body;
+        write(response);
+    }
+    void error(int status, std::string_view name, std::string_view extra = {}) const {
+        json(status, "{\"error\":\"" + std::string(name) + "\"}", extra);
+    }
+
+private:
+    int fd;
+    clock_type::time_point deadline;
+};
+
+struct Request {
+    std::array<char, max_header> bytes;
+    std::array<phr_header, 32> headers{};
+    std::size_t used = 0, head_size = 0, header_count = 0;
+    std::string_view method, path;
+    int version = -1;
+
+    std::pair<unsigned, std::string_view> header(std::string_view name) const {
+        unsigned count = 0;
+        std::string_view found;
+        for (std::size_t i = 0; i < header_count; ++i) {
+            auto& header = headers[i];
+            if (header.name && iequals({header.name, header.name_len}, name)) {
+                ++count;
+                found = {header.value, header.value_len};
+            }
+        }
+        return {count, found};
+    }
+};
+
+bool headers_valid(Request& request, const Connection& wire) {
+    const auto deadline = clock_type::now() + io_timeout;
+    std::size_t previous = 0;
+    const char* method = nullptr;
+    const char* path = nullptr;
+    std::size_t method_len = 0, path_len = 0;
+    while (request.used < request.bytes.size()) {
+        const auto count = wire.read(request.bytes.data() + request.used, request.bytes.size() - request.used, deadline);
+        if (count <= 0) return false;
+        request.used += static_cast<std::size_t>(count);
+        request.header_count = request.headers.size();
+        const int parsed = phr_parse_request(
+            request.bytes.data(), request.used, &method, &method_len, &path, &path_len, &request.version,
+            request.headers.data(), &request.header_count, previous);
+        if (parsed == -2) {
+            previous = request.used;
+            continue;
+        }
+        if (parsed < 0) {
+            wire.error(400, "invalid_http_request");
+            return false;
+        }
+        request.head_size = static_cast<std::size_t>(parsed);
+        bool has_lf = false;
+        for (std::size_t i = 0; i < request.head_size; ++i) {
+            if (request.bytes[i] == '\n' && (i == 0 || request.bytes[i - 1] != '\r')) has_lf = true;
+        }
+        if (has_lf || request.bytes.front() == '\r' ||
+            std::any_of(request.headers.begin(), request.headers.begin() + request.header_count,
+                [](const auto& header) { return header.name == nullptr; })) {
+            wire.error(400, "invalid_http_request");
+            return false;
+        }
+        request.method = {method, method_len};
+        request.path = {path, path_len};
+        return true;
+    }
+    wire.error(431, "headers_too_large");
+    return false;
+}
+
+bool authorized(const Request& request, const Auth& expected) {
+    auto [count, supplied] = request.header("authorization");
+    if (count != 1 || supplied.size() > expected.size() || supplied.find('\0') != std::string_view::npos)
+        return false;
+    Auth padded{};
+    std::memcpy(padded.data(), supplied.data(), supplied.size());
+    return CRYPTO_memcmp(padded.data(), expected.data(), padded.size()) == 0;
+}
+
+struct InvalidPayload {};
+struct UnsupportedTextMode {};
+struct InvalidPreparedText {};
+struct UnsupportedAdaptiveVoice {};
+struct PrivateVoiceUnavailable {};
+struct UnsupportedAudioAddon {};
+struct StaleRecipe {};
+using VoiceCatalog = std::vector<std::shared_ptr<Engine>>;
+constexpr std::string_view voice_plan_prefix = "holos-adaptive-voice-plan-v1\n";
+
+bool valid_adaptive_id(std::string_view id) {
+    constexpr std::string_view allowed="abcdefghijklmnopqrstuvwxyz0123456789-_.";
+    return !id.empty() && id.size()<=96 && id.find_first_not_of(allowed)==id.npos;
+}
+
+std::string sha256(std::string_view bytes) {
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char*>(bytes.data()),bytes.size(),digest);
+    return hex_digest(digest);
+}
+
+VoiceCatalog make_voice_catalog(const std::shared_ptr<Engine>& primary, VoiceCatalog others) {
+    if (others.empty()) return {};
+    if (!primary || others.size()>47) throw std::invalid_argument("invalid adaptive voice catalog");
+    others.push_back(primary);
+    std::set<std::string_view> voices, recipes;
+    for (const auto& selected:others) {
+        if (!selected || selected->rate()<=0 || !selected->supports_prepared_text() ||
+            !valid_adaptive_id(selected->voice()) || !valid_adaptive_id(selected->recipe()) ||
+            !valid_adaptive_id(selected->model_id()) || !valid_adaptive_id(selected->backend()) ||
+            !voices.insert(selected->voice()).second ||
+            !recipes.insert(selected->recipe()).second)
+            throw std::invalid_argument("incompatible adaptive voice catalog");
+    }
+    std::sort(others.begin(),others.end(),[](const auto& a,const auto& b){return a->voice()<b->voice();});
+    return others;
+}
+
+std::string adaptive_recipe(const VoiceCatalog& catalog,bool flashsr=false) {
+    if (catalog.empty()) return {};
+    std::string bytes=flashsr ? "holos-adaptive-offline-catalog-flashsr-v1\n" :
+                               "holos-adaptive-offline-catalog-v1\n";
+    for (const auto& voice:catalog)
+        bytes+=std::string(voice->voice())+'\t'+std::string(voice->recipe())+'\t'+
+               std::string(voice->model_id())+'\t'+std::string(voice->backend())+'\t'+std::to_string(voice->rate())+"\t1\tpcm_s16le\n";
+    return "adaptive-v1-"+sha256(bytes);
+}
+
+void require_adaptive(const nlohmann::json& config,const VoiceCatalog& catalog) {
+    if (catalog.empty() || !config.at("adaptiveVoiceVersion").is_number_integer() ||
+        config.at("adaptiveVoiceVersion")!=1)
+        throw UnsupportedAdaptiveVoice{};
+    if (!config.contains("textMode") || config.at("textMode")!=prepared_text_mode)
+        throw UnsupportedTextMode{};
+}
+
+std::shared_ptr<Engine> select_voice(const nlohmann::json& config,const VoiceCatalog& catalog,
+                                    const VoiceCatalog& alternate={}, const VoiceCatalog& private_voices={}) {
+    const auto voice=config.at("voice").get<std::string_view>();
+    const auto recipe=config.at("recipe").get<std::string_view>();
+    if (!valid_adaptive_id(voice) || !valid_adaptive_id(recipe)) throw InvalidPayload{};
+    bool found_voice=false;
+    for (const auto* entries:{&catalog,&alternate,&private_voices}) {
+        for (const auto& selected:*entries) {
+            if (selected->voice()!=voice) continue;
+            found_voice=true;
+            if (selected->recipe()==recipe) return selected;
+        }
+    }
+    if (found_voice) throw StaleRecipe{};
+    if (voice.starts_with("holos-private-")) throw PrivateVoiceUnavailable{};
+    throw UnsupportedAdaptiveVoice{};
+}
+
+bool requests_addons(const nlohmann::json& config) {
+    return config.contains("audioAddonVersion") || config.contains("audioAddons");
+}
+using EngineHandle=std::shared_ptr<Engine>;
+
+// An alternate 48 kHz profile lets an adaptive plan switch between native
+// voice rates without reopening the Android AudioTrack or corrupting WAV offsets.
+class Pcm48Engine final : public Engine {
+    EngineHandle source_;
+    std::string recipe_;
+public:
+    explicit Pcm48Engine(EngineHandle source)
+        :source_(std::move(source)),recipe_(std::string(source_->recipe())+"-pcm48-r1") {}
+    std::string_view voice() const noexcept override { return source_->voice(); }
+    std::string_view recipe() const noexcept override { return recipe_; }
+    std::string_view model_id() const noexcept override { return source_->model_id(); }
+    std::string_view backend() const noexcept override { return source_->backend(); }
+    int rate() const noexcept override { return 48000; }
+    bool supports_prepared_text() const noexcept override { return source_->supports_prepared_text(); }
+    bool valid_prepared_text(std::string_view text) const override { return source_->valid_prepared_text(text); }
+    EngineResult synthesize(std::string_view,float,PcmSink&) override { return EngineResult::failed; }
+    EngineResult synthesize_prepared(std::string_view text,float speed,PcmSink& sink) override {
+        // Integer phase survives source chunk boundaries. Retain one previous
+        // sample so interpolation is identical for every source chunk size.
+        const auto source_rate=static_cast<std::uint64_t>(source_->rate());
+        const auto output_rate=static_cast<std::uint64_t>(rate());
+        std::uint64_t next=0, seen=0;
+        std::int64_t previous=0;
+        std::vector<std::int16_t> out;
+        out.reserve(2048);
+        const auto flush=[&] {
+            if (out.empty()) return true;
+            const bool accepted=sink.send(out);
+            out.clear();
+            return accepted;
+        };
+        auto sample=[&](std::int64_t value) {
+            out.push_back(static_cast<std::int16_t>(value));
+            next+=source_rate;
+            return out.size()<2048 || flush();
+        };
+        PcmSink input([&]{return sink.cancelled();},[&](std::span<const std::int16_t> pcm) {
+            for (const auto current:pcm) {
+                if (!seen) previous=current;
+                const auto end=seen*output_rate;
+                while (next<=end) {
+                    const auto weight=static_cast<std::int64_t>(end-next);
+                    const auto divisor=static_cast<std::int64_t>(output_rate);
+                    if (!sample((previous*weight+current*(divisor-weight))/divisor)) return false;
+                }
+                previous=current;
+                ++seen;
+            }
+            return flush();
+        });
+        const auto result=source_->synthesize_prepared(text,speed,input);
+        if (result!=EngineResult::completed) return result;
+        while (next<seen*output_rate) if (!sample(previous)) return EngineResult::cancelled;
+        return flush() ? EngineResult::completed : EngineResult::cancelled;
+    }
+};
+
+struct PrivateProfiles {
+    VoiceCatalog dry, flash, mixed, mixed_flash;
+};
+
+VoiceCatalog make_pcm48_catalog(const VoiceCatalog& dry,const VoiceCatalog& flash={}) {
+    VoiceCatalog result;
+    for (const auto& source:dry) {
+        const auto wet=std::find_if(flash.begin(),flash.end(),[&](const auto& entry) {
+            return entry->voice()==source->voice();
+        });
+        if (source->rate()>48000) throw std::invalid_argument("mixed voice exceeds output sample rate");
+        result.push_back(wet==flash.end() ? std::make_shared<Pcm48Engine>(source) : *wet);
+    }
+    return result;
+}
+
+void check_addon_catalog(const EngineHandle& primary,const EngineHandle& flash) {
+    if (!flash) return;
+    if (!primary || primary->rate()!=24000 || flash->rate()!=48000 ||
+        primary->voice()!=flash->voice() || primary->model_id()!=flash->model_id() ||
+        primary->backend()!=flash->backend() ||
+        primary->recipe()==flash->recipe() || !flash->supports_prepared_text() ||
+        !valid_adaptive_id(flash->voice()) || !valid_adaptive_id(flash->recipe()) ||
+        !valid_adaptive_id(flash->model_id()) || !valid_adaptive_id(flash->backend()))
+        throw std::invalid_argument("invalid flashsr catalog");
+}
+
+VoiceCatalog make_flash_adaptive(const VoiceCatalog& dry,const EngineHandle& flash_primary,VoiceCatalog others) {
+    if (!flash_primary || dry.empty()) {
+        if (!others.empty()) throw std::invalid_argument("flashsr adaptive catalog has no matching dry profiles");
+        return {};
+    }
+    auto enhanced=make_voice_catalog(flash_primary,std::move(others));
+    const auto dry_primary=std::find_if(dry.begin(),dry.end(),[&](const auto& voice) {
+        return voice->voice()==flash_primary->voice();
+    });
+    if (dry_primary==dry.end()) throw std::invalid_argument("flashsr primary has no matching dry profile");
+    const auto expected=std::count_if(dry.begin(),dry.end(),[&](const auto& voice) {
+        return voice->rate()==(*dry_primary)->rate() && voice->model_id()==(*dry_primary)->model_id() &&
+               voice->backend()==(*dry_primary)->backend();
+    });
+    if (enhanced.size()!=static_cast<std::size_t>(expected))
+        throw std::invalid_argument("flashsr adaptive catalog is incomplete");
+    std::set<std::string_view> dry_recipes;
+    for (const auto& e:dry) dry_recipes.insert(e->recipe());
+    for (const auto& voice:enhanced) {
+        const auto matching=std::find_if(dry.begin(),dry.end(),[&](const auto& entry) {
+            return entry->voice()==voice->voice();
+        });
+        check_addon_catalog(matching==dry.end() ? nullptr : *matching,voice);
+        if (dry_recipes.contains(voice->recipe()))
+            throw std::invalid_argument("flashsr adaptive recipe overlaps dry catalog");
+    }
+    return enhanced;
+}
+
+void require_flashsr(const nlohmann::json& config,const EngineHandle& profile) {
+    using Json=nlohmann::json;
+    if (!profile ||
+        !config.contains("audioAddonVersion") || !config.at("audioAddonVersion").is_number_integer() ||
+        config.at("audioAddonVersion")!=1 || !config.contains("audioAddons") ||
+        config.at("audioAddons")!=Json::array({flashsr_addon_id})) throw UnsupportedAudioAddon{};
+    if (!config.contains("textMode") || config.at("textMode")!=prepared_text_mode)
+        throw UnsupportedTextMode{};
+}
+
+std::string plan_digest(const std::vector<Chapter>& chapters) {
+    std::string bytes(voice_plan_prefix);
+    for (const auto& chapter:chapters)
+        for (const auto& block:chapter.blocks) {
+            const auto prefix=std::to_string(chapter.id)+'\t'+std::to_string(block.id)+'\t';
+            for (std::size_t i=0; i<block.segments.size(); ++i) {
+                const auto& engine=block.segments[i].engine;
+                bytes+=prefix+std::to_string(i)+'\t'+std::string(engine->voice())+'\t'+
+                       std::string(engine->recipe())+'\n';
+            }
+        }
+    return sha256(bytes);
+}
+
+struct Payload {
+    std::string text;
+    float speed;
+    bool prepared;
+    bool adaptive;
+    bool flashsr;
+    std::shared_ptr<Engine> engine;
+};
+
+bool unicode_space(unsigned code) {
+    return (code >= 9 && code <= 13) || (code >= 28 && code <= 32)
+        || code == 0x85 || code == 0xa0 || code == 0x1680
+        || (code >= 0x2000 && code <= 0x200a) || code == 0x2028 || code == 0x2029
+        || code == 0x202f || code == 0x205f || code == 0x3000;
+}
+
+std::string trim_validate_utf8(std::string text) {
+    std::size_t first = std::string::npos, last = 0, chars = 0, trailing_chars = 0;
+    bool interior_control = false, trailing_control = false;
+    for (std::size_t start = 0, pos = 0; pos < text.size(); start = pos) {
+        unsigned code = static_cast<unsigned char>(text[pos++]);
+        // JSON parser already checked canonical UTF-8 and escaped surrogates.
+        if (code >= 0xc0) {
+            unsigned tails = code < 0xe0 ? 1 : (code < 0xf0 ? 2 : 3);
+            code &= (0x7f >> (tails + 1));
+            if (tails > text.size() - pos) throw InvalidPayload{};
+            for (; tails != 0; --tails) code = (code << 6) | (static_cast<unsigned char>(text[pos++]) & 0x3f);
+        }
+        if (unicode_space(code)) {
+            if (first != std::string::npos) {
+                ++trailing_chars;
+                trailing_control |= code < 32 && code != '\n' && code != '\r' && code != '\t';
+            }
+        } else {
+            if (first == std::string::npos) first = start;
+            last = pos;
+            chars += trailing_chars + 1;
+            trailing_chars = 0;
+            interior_control |= trailing_control || code < 32;
+            trailing_control = false;
+        }
+    }
+    if (first == std::string::npos || chars > max_text || interior_control) throw InvalidPayload{};
+    return text.substr(first, last - first);
+}
+
+bool parse_text_mode(const nlohmann::json& config, const Engine& engine) {
+    if (!config.contains("textMode")) return false;
+    if (!config["textMode"].is_string() || config["textMode"] != prepared_text_mode ||
+        !engine.supports_prepared_text()) throw UnsupportedTextMode{};
+    return true;
+}
+
+std::string checked_text(std::string text, const Engine& engine, bool prepared) {
+    auto clean = trim_validate_utf8(std::move(text));
+    if (prepared && !engine.valid_prepared_text(clean)) throw InvalidPreparedText{};
+    return clean;
+}
+
+Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& primary, const VoiceCatalog& catalog,const EngineHandle& flash,
+                      const VoiceCatalog& adaptive_flash,const VoiceCatalog& mixed,const VoiceCatalog& mixed_flash,
+                      const PrivateProfiles& private_voices) {
+    using json = nlohmann::json;
+    std::set<std::string> keys;
+    auto object = json::parse(raw, [&](int depth, json::parse_event_t event, json& value) {
+        if (depth > 4) throw InvalidPayload{};
+        if (event == json::parse_event_t::key && !keys.insert(value.get<std::string>()).second)
+            throw InvalidPayload{};
+        return true;
+    });
+    if (!object.is_object() || !object.contains("text") || !object["text"].is_string())
+        throw InvalidPayload{};
+    for (const auto& item : object.items()) {
+        if (item.key()!="text" && item.key()!="voice" && item.key()!="speed" && item.key()!="textMode" &&
+            item.key()!="adaptiveVoiceVersion" && item.key()!="recipe" && item.key()!="audioAddonVersion" &&
+            item.key()!="audioAddons") throw InvalidPayload{};
+    }
+    double speed = 1.0;
+    if (object.contains("speed")) {
+        if (!object["speed"].is_number()) throw InvalidPayload{};
+        speed = object["speed"].get<double>();
+        if (!std::isfinite(speed) || speed < 0.5 || speed > 2.5) throw InvalidPayload{};
+    }
+    const auto adaptive=object.contains("adaptiveVoiceVersion");
+    const auto flashsr=requests_addons(object);
+    auto engine=primary;
+    if (flashsr) {
+        require_flashsr(object,flash);
+        if (adaptive) {
+            if (adaptive_flash.empty()) throw UnsupportedAudioAddon{};
+            require_adaptive(object,adaptive_flash);
+            engine=select_voice(object,adaptive_flash,mixed_flash,private_voices.flash);
+        } else {
+            const auto voice=object.at("voice").get<std::string_view>();
+            const auto recipe=object.at("recipe").get<std::string_view>();
+            if (!valid_adaptive_id(voice) || !valid_adaptive_id(recipe)) throw InvalidPayload{};
+            if (voice!=flash->voice()) throw UnsupportedAudioAddon{};
+            if (recipe!=flash->recipe()) throw StaleRecipe{};
+            engine=flash;
+        }
+    } else if (adaptive) {
+        require_adaptive(object,catalog);
+        auto eligible=private_voices.dry;
+        eligible.insert(eligible.end(),private_voices.mixed.begin(),private_voices.mixed.end());
+        engine=select_voice(object,catalog,mixed,eligible);
+    } else if (object.contains("recipe") ||
+        (object.contains("voice") &&
+         (!object["voice"].is_string() || object["voice"].get<std::string_view>()!=engine->voice()))) {
+        throw InvalidPayload{};
+    }
+    const auto prepared=parse_text_mode(object,*engine);
+    return {checked_text(object["text"].get<std::string>(),*engine,prepared),static_cast<float>(speed),
+            prepared,adaptive,flashsr,std::move(engine)};
+}
+
+constexpr std::string_view pcm_header =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: audio/pcm\r\nX-Holos-Audio-Format: pcm_s16le\r\n"
+    "X-Holos-Sample-Rate: 24000\r\nX-Holos-Channels: 1\r\n"
+    "Transfer-Encoding: chunked\r\nCache-Control: no-store\r\n"
+    "X-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+
+std::optional<std::string> read_body(const Request& request, const Connection& wire, size_t limit=max_body,
+                                     std::string_view required_media="application/json") {
+    const auto [media_count, media] = request.header("content-type");
+    if (media_count != 1 || !iequals(trim_ascii(media.substr(0, media.find(';'))), required_media)) {
+        wire.error(415, required_media=="audio/wav" ? "audio_wav_required" : "application_json_required");
+        return {};
+    }
+    if (request.header("transfer-encoding").first || request.header("content-encoding").first) {
+        wire.error(400, "unsupported_request_framing");
+        return {};
+    }
+    const auto [length_count, raw_length] = request.header("content-length");
+    unsigned length = 0;
+    if (length_count != 1 || !decimal(raw_length, length, 9)) {
+        wire.error(400, "invalid_content_length");
+        return {};
+    }
+    if (length == 0 || length > limit) {
+        wire.error(413, "body_size_out_of_range");
+        return {};
+    }
+    const auto received = request.used - request.head_size;
+    if (received > length) {
+        wire.error(400, "invalid_synthesis_request");
+        return {};
+    }
+    std::string body(length, '\0');
+    std::memcpy(body.data(), request.bytes.data() + request.head_size, received);
+    const auto deadline = clock_type::now() + io_timeout;
+    for (std::size_t offset = received; offset < length;) {
+        const auto count = wire.read(body.data() + offset, length - offset, deadline);
+        if (count <= 0) {
+            wire.error(400, "invalid_synthesis_request");
+            return {};
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+    return body;
+}
+} // namespace
+
+struct GatewayState {
+    std::shared_ptr<Engine> engine;
+    std::optional<Auth> auth;
+    std::unique_ptr<Jobs> jobs;
+    VoiceCatalog adaptive_live, adaptive_offline, legacy_adaptive_live, legacy_adaptive_offline;
+    VoiceCatalog mixed_live, mixed_offline, mixed_flash_live, mixed_flash_offline;
+    VoiceCatalog flash_adaptive_live, flash_adaptive_offline;
+    AudioAddonEngines addons;
+    std::string adaptive_offline_recipe, legacy_adaptive_offline_recipe, flash_adaptive_offline_recipe;
+    std::string mixed_offline_recipe, mixed_flash_offline_recipe;
+
+    PrivateProfiles private_profiles(const std::vector<PrivateVoice>& voices, bool offline) const {
+        PrivateProfiles profiles;
+        if (!addons.private_voice) return profiles;
+        for (const auto& voice:voices) {
+            auto dry=addons.private_voice(voice,offline,false);
+            if (dry) {
+                if (!mixed_offline.empty()) profiles.mixed.push_back(std::make_shared<Pcm48Engine>(dry));
+                profiles.dry.push_back(std::move(dry));
+            }
+            if (auto flash=addons.private_voice(voice,offline,true)) {
+                if (!mixed_flash_offline.empty()) profiles.mixed_flash.push_back(flash);
+                profiles.flash.push_back(std::move(flash));
+            }
+        }
+        return profiles;
+    }
+
+    std::vector<PrivateVoice> enrolled_voices() const {
+        return addons.voice_enrollment ? addons.voice_enrollment->list() : std::vector<PrivateVoice>{};
+    }
+
+    static nlohmann::json private_voice_descriptor(const PrivateVoice& voice) {
+        return {{"id",voice.id},{"model","holos-tts"}};
+    }
+
+    void private_voice_request(const Request& request, const Connection& wire) {
+        if (!auth || !addons.voice_enrollment) return wire.error(404,"not_found");
+        constexpr std::string_view enrollment_prefix="/v1/voice-enrollments/";
+        constexpr std::string_view voice_prefix="/v1/private-voices/";
+        if (request.method=="GET" && request.path=="/v1/private-voices") {
+            auto voices=nlohmann::json::array();
+            for (const auto& voice:enrolled_voices()) voices.push_back(private_voice_descriptor(voice));
+            return wire.json(200,nlohmann::json{{"voices",voices}}.dump());
+        }
+        try {
+            if (request.method=="PUT" && request.path.starts_with(enrollment_prefix)) {
+                const auto key=request.path.substr(enrollment_prefix.size());
+                if (key.size()!=32 || key.find_first_not_of("0123456789abcdef")!=key.npos)
+                    return wire.error(400,"invalid_voice_enrollment_key");
+                const auto wav=read_body(request,wire,voice_reference_max_bytes,"audio/wav");
+                if (!wav) return;
+                const auto voice=addons.voice_enrollment->enroll(key,sha256(*wav),*wav,
+                    [&]{return stopped.load(std::memory_order_acquire) || wire.cancelled();});
+                return wire.json(200,private_voice_descriptor(voice).dump());
+            }
+            if (request.method=="DELETE" && request.path.starts_with(voice_prefix)) {
+                if (!addons.voice_enrollment->erase(request.path.substr(voice_prefix.size())))
+                    return wire.error(404,"private_voice_unavailable");
+                return wire.json(200,R"({"deleted":true})");
+            }
+        } catch (const VoiceEnrollmentError& failure) {
+            return wire.error(failure.status,failure.what());
+        } catch (const InvalidVoiceReference& failure) {
+            return wire.error(422,failure.what());
+        } catch (...) {
+            return wire.error(500,"voice_enrollment_failed");
+        }
+        wire.error(404,"not_found");
+    }
+
+    static void add_job_options(nlohmann::json& receipt,const Jobs::Job& job) {
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+        if (job.paragraph_pacing) receipt["emotionPacingRecipe"]=research::paragraph_pacing_recipe;
+        if(job.pacing) job.pacing->identity(receipt);
+#endif
+        if (job.flashsr) {
+            receipt["audioAddonVersion"]=1;
+            receipt["audioAddons"]={flashsr_addon_id};
+            receipt["sampleRate"]=job.rate;
+        }
+    }
+
+    static nlohmann::json submit_receipt(std::string_view id,const Jobs::Job& job) {
+        nlohmann::json receipt{{"id",id},{"requestSha256",job.fingerprint},{"recipe",job.recipe}};
+        if (job.prepared) receipt["textMode"]=prepared_text_mode;
+        if (!job.voice_plan.empty()) {
+            receipt["adaptiveVoiceVersion"]=1;
+            receipt["voicePlanSha256"]=job.voice_plan;
+        }
+        add_job_options(receipt,job);
+        return receipt;
+    }
+
+    std::atomic_size_t downloads = 0;
+
+    void offline(const Request& req, const Connection& wire) {
+        using Json = nlohmann::json;
+        if (!auth || !jobs) return wire.error(404,"not_found");
+        constexpr std::string_view base = "/v1/jobs";
+        bool keyed = req.method == "PUT" && req.path.starts_with("/v1/jobs/");
+        if ((req.path == base && req.method == "POST") || keyed) {
+            std::string key;
+            if (keyed) {
+                key = req.path.substr(base.size()+1);
+                if (key.size()!=32 || key.find_first_not_of("0123456789abcdef")!=key.npos)
+                    return wire.error(400,"invalid_job_id");
+            }
+            auto raw = read_body(req, wire, 2*1024*1024);
+            if (!raw) return;
+            const auto fingerprint=sha256(*raw);
+            if (keyed) {
+                std::unique_lock lock(jobs->mutex);
+                if (const auto existing=jobs->lookup(key)) {
+                    lock.unlock();
+                    if (existing->fingerprint!=fingerprint) return wire.error(409,"job_id_conflict");
+                    return wire.json(202,submit_receipt(key,*existing).dump());
+                }
+            }
+            std::vector<Chapter> chapters;
+            bool book=false;
+            bool prepared=false;
+            bool adaptive=false, flashsr=false;
+            auto job_engine=jobs->engine_handle();
+            std::string recipe(job_engine->recipe()), voice_plan;
+            double speed=1.0;
+            EngineHandle selected_job_voice;
+            const VoiceCatalog* job_catalog=nullptr;
+            PrivateProfiles private_offline;
+            const VoiceCatalog* private_job_catalog=nullptr;
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+            std::shared_ptr<research::PacingJob> pacing;
+            std::shared_ptr<research::ParagraphPacing> paragraph_pacing;
+#endif
+            try {
+                std::vector<std::set<std::string>> keys;
+                auto j = Json::parse(*raw, [&](int depth, Json::parse_event_t event, Json& value){
+                    using E=Json::parse_event_t;
+                    if (depth > 8) throw InvalidPayload{};
+                    if (event==E::object_start) keys.emplace_back();
+                    if (event==E::key && !keys.back().insert(value.get<std::string>()).second) throw InvalidPayload{};
+                    if (event==E::object_end) keys.pop_back();
+                    return true;
+                });
+                if (!j.is_object() || j.size() != 1+static_cast<size_t>(j.contains("config"))) throw InvalidPayload{};
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                if(j.contains("config") && j.at("config").contains("emotionPreparedBlockVersion")) {
+                    if(!keyed || !addons.emotion) return wire.error(422,"emotion_unavailable");
+                    if(!addons.emotion->available()) return wire.error(503,"emotion_resource_unavailable","Retry-After: 1\r\n");
+                    pacing=research::parse_save(j,*raw,addons.emotion);
+                    book=true;prepared=true;recipe=pacing->recipe;
+                    for(const auto& b:pacing->blocks) {
+                        if(chapters.empty()||chapters.back().id!=static_cast<int>(b.chapter))
+                            chapters.push_back({static_cast<int>(b.chapter),{}});
+                        chapters.back().blocks.push_back({static_cast<int>(b.id),{}});
+                    }
+                } else {
+#endif
+                book=j.contains("chapters");
+                if (j.contains("config")) {
+                    const auto& config=j.at("config");
+                    adaptive=config.contains("adaptiveVoiceVersion");
+                    flashsr=requests_addons(config);
+                    if (flashsr) {
+                        if (!keyed || !book) throw InvalidPayload{};
+                        require_flashsr(config,addons.flash_offline);
+                        job_engine=addons.flash_offline;
+                        recipe=job_engine->recipe();
+                    }
+                    if (!config.is_object() || config.size()!=2+static_cast<size_t>(config.contains("textMode"))+
+                        static_cast<size_t>(adaptive)+2*static_cast<size_t>(flashsr)
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                        +static_cast<size_t>(config.contains("emotionPacingRecipe"))
+#endif
+                        || !config.at("recipe").is_string() || !config.at("speed").is_number())
+                        throw InvalidPayload{};
+                    if (adaptive) {
+                        if (!keyed || !book) throw InvalidPayload{};
+                        if (flashsr && flash_adaptive_offline.empty()) throw UnsupportedAudioAddon{};
+                        const auto requested=config.at("recipe").get<std::string_view>();
+                        const auto& mixed=flashsr ? mixed_flash_offline : mixed_offline;
+                        const auto& mixed_recipe=flashsr ? mixed_flash_offline_recipe : mixed_offline_recipe;
+                        if (!mixed.empty() && requested==mixed_recipe) {
+                            job_catalog=&mixed;
+                            recipe=mixed_recipe;
+                        } else if (!flashsr && !legacy_adaptive_offline.empty() && requested==legacy_adaptive_offline_recipe) {
+                            job_catalog=&legacy_adaptive_offline;
+                            recipe=legacy_adaptive_offline_recipe;
+                        } else {
+                            job_catalog=flashsr ? &flash_adaptive_offline : &adaptive_offline;
+                            recipe=flashsr ? flash_adaptive_offline_recipe : adaptive_offline_recipe;
+                        }
+                        require_adaptive(config,*job_catalog);
+                        private_offline=private_profiles(enrolled_voices(),true);
+                        if (job_catalog==&mixed_offline) private_job_catalog=&private_offline.mixed;
+                        else if (job_catalog==&mixed_flash_offline) private_job_catalog=&private_offline.mixed_flash;
+                        else if (job_catalog==&flash_adaptive_offline) private_job_catalog=&private_offline.flash;
+                        else if (job_catalog==&adaptive_offline) private_job_catalog=&private_offline.dry;
+                    }
+                    if (config.at("recipe").get<std::string_view>()!=recipe) throw StaleRecipe{};
+                    auto candidate=config.at("speed").get<double>();
+                    if (!std::isfinite(candidate) || candidate<.5 || candidate>2.5) throw InvalidPayload{};
+                    speed=candidate;
+                    prepared=parse_text_mode(config,*job_engine);
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                    if (config.contains("emotionPacingRecipe")) {
+                        if (!keyed || !book || !prepared) throw InvalidPayload{};
+                        if (!addons.paragraph_pacing) return wire.error(422,"emotion_unavailable");
+                        if (config.at("emotionPacingRecipe")!=research::paragraph_pacing_recipe)
+                            throw StaleRecipe{};
+                        paragraph_pacing=addons.paragraph_pacing;
+                    }
+#endif
+                }
+                auto parse_id=[](const Json& row) {
+                    if (!row.at("id").is_number_unsigned() || row.at("id").get<uint64_t>()>INT32_MAX)
+                        throw InvalidPayload{};
+                    return row.at("id").get<int>();
+                };
+                auto add_chapter=[&](int id,const Json& list) {
+                    if (!list.is_array() || list.empty() || list.size()>1024) throw InvalidPayload{};
+                    Chapter chapter{id,{}};
+                    for (const auto& row:list) {
+                        if (!row.is_object() || row.size()!=2) throw InvalidPayload{};
+                        auto block_id=parse_id(row);
+                        if (!chapter.blocks.empty() && block_id<=chapter.blocks.back().id) throw InvalidPayload{};
+                        Block block{block_id,{}};
+                        auto add_segment=[&](const Json& text,const std::shared_ptr<Engine>& selected) {
+                            if (adaptive) {
+                                if (!selected_job_voice) selected_job_voice=selected;
+                                if (selected->rate()!=selected_job_voice->rate() ||
+                                    (job_catalog!=&mixed_offline && job_catalog!=&mixed_flash_offline &&
+                                     selected->model_id()!=selected_job_voice->model_id()))
+                                    throw UnsupportedAdaptiveVoice{};
+                            }
+                            block.segments.push_back({checked_text(text.get<std::string>(),*selected,prepared),selected});
+                        };
+                        if (row.contains("text")) {
+                            if (adaptive) throw InvalidPayload{};
+                            add_segment(row.at("text"),job_engine);
+                        } else {
+                            const auto& segments=row.at("segments");
+                            if (!segments.is_array() || segments.empty() || segments.size()>16) throw InvalidPayload{};
+                            for (const auto& segment:segments) {
+                                if (adaptive) {
+                                    if (!segment.is_object() || segment.size()!=3) throw InvalidPayload{};
+                                    const auto selected=private_job_catalog
+                                        ? select_voice(segment,*job_catalog,{},*private_job_catalog)
+                                        : select_voice(segment,*job_catalog);
+                                    add_segment(segment.at("text"),selected);
+                                } else add_segment(segment,job_engine);
+                            }
+                        }
+                        chapter.blocks.push_back(std::move(block));
+                    }
+                    chapters.push_back(std::move(chapter));
+                };
+                if (book) {
+                    const auto& list=j.at("chapters");
+                    if (!list.is_array() || list.empty() || list.size()>256) throw InvalidPayload{};
+                    for (const auto& chapter:list) {
+                        if (!chapter.is_object() || chapter.size()!=2) throw InvalidPayload{};
+                        auto id=parse_id(chapter);
+                        if (!chapters.empty() && id<=chapters.back().id) throw InvalidPayload{};
+                        add_chapter(id,chapter.at("blocks"));
+                    }
+                } else {
+                    if (raw->size()>max_body || j.at("blocks").size()>64) throw InvalidPayload{};
+                    add_chapter(0,j.at("blocks"));
+                }
+                if (adaptive) voice_plan=plan_digest(chapters);
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                }
+#endif
+            } catch (const UnsupportedTextMode&) { return wire.error(422,"unsupported_text_mode"); }
+              catch (const UnsupportedAdaptiveVoice&) { return wire.error(422,"adaptive_voice_unavailable"); }
+              catch (const PrivateVoiceUnavailable&) { return wire.error(422,"private_voice_unavailable"); }
+              catch (const UnsupportedAudioAddon&) { return wire.error(422,"audio_addon_unavailable"); }
+              catch (const StaleRecipe&) { return wire.error(412,"recipe_changed"); }
+              catch (const InvalidPreparedText&) { return wire.error(422,"invalid_prepared_text"); }
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+              catch (const research::BlockError& e) {
+                auto code=std::string_view(e.what());
+                if(code=="emotion_recipe_changed") return wire.error(412,"recipe_changed");
+                return wire.error(422,code);
+              }
+#endif
+              catch (...) { return wire.error(400,"invalid_chapter"); }
+            std::string id;
+            Jobs::Handle job;
+            {
+                std::lock_guard lock(jobs->mutex);
+                job=jobs->lookup(key);
+                if (job) id=key;
+                else {
+                    id=jobs->create(std::move(chapters),book,speed,prepared,key,fingerprint,std::move(recipe),
+                                    std::move(voice_plan),(selected_job_voice ? selected_job_voice : job_engine)->rate(),flashsr
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                                    ,std::move(pacing),std::move(paragraph_pacing)
+#endif
+                                    );
+                    if (!id.empty()) job=jobs->lookup(id);
+                }
+            }
+            if (!job) return wire.error(503,"queue_full","Retry-After: 1\r\n");
+            if (job->fingerprint!=fingerprint) return wire.error(409,"job_id_conflict");
+            return wire.json(202,submit_receipt(id,*job).dump());
+        }
+        if (!req.path.starts_with("/v1/jobs/")) return wire.error(404,"not_found");
+        auto tail = req.path.substr(base.size()+1);
+        auto split = tail.find('/');
+        std::string id(tail.substr(0,split));
+        std::unique_lock lock(jobs->mutex);
+        auto job = jobs->lookup(id);
+        if (!job) { lock.unlock(); return wire.error(404,"not_found"); }
+        if (split == tail.npos && req.method == "DELETE") {
+            jobs->erase(id,job);
+            lock.unlock();
+            return wire.json(202,"{}");
+        }
+        if (split == tail.npos && req.method == "GET") {
+            Json result{{"state",job->state},{"completedBlocks",job->done},{"totalBlocks",job->total},
+                        {"requestSha256",job->fingerprint},{"recipe",job->recipe},{"speed",job->speed}};
+            if (job->prepared) result["textMode"]=prepared_text_mode;
+            if (!job->voice_plan.empty()) {
+                result["adaptiveVoiceVersion"]=1;
+                result["voicePlanSha256"]=job->voice_plan;
+            }
+            add_job_options(result,*job);
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+            if(job->pacing) {
+                result.erase("speed");
+                if(job->state=="ready") result.update(job->pacing->terminal);
+            }
+#endif
+            if (!job->failure.empty()) result["failureCode"]=job->failure;
+            if (job->book) {
+                result["chapters"]=Json::array();
+                for (size_t i=0;i<job->chapters.size();++i)
+                    result["chapters"].push_back({{"id",job->chapters[i].id},{"ready",i<job->completed_chapters
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                        && (!job->pacing || job->state=="ready")
+#endif
+                    }});
+            }
+            lock.unlock();
+            auto encoded=result.dump();
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+            if(job->pacing && encoded.size()>research::emotion_ready_max)
+                return wire.error(500,"emotion_receipt_byte_cap");
+#endif
+            return wire.json(200,encoded);
+        }
+        if (split == tail.npos || req.method != "GET") { lock.unlock(); return wire.error(404,"not_found"); }
+        auto name = tail.substr(split+1);
+        size_t index=0;
+        if (job->book) {
+            if (!name.starts_with("chapters/")) { lock.unlock(); return wire.error(404,"not_found"); }
+            name.remove_prefix(9);
+            auto slash=name.find('/');
+            unsigned chapter_id=0;
+            if (slash==name.npos || !decimal(name.substr(0,slash),chapter_id,10) || chapter_id>INT32_MAX) {
+                lock.unlock(); return wire.error(404,"not_found");
+            }
+            auto found=std::lower_bound(job->chapters.begin(),job->chapters.end(),static_cast<int>(chapter_id),
+                [](const Chapter& chapter,int id){return chapter.id<id;});
+            if (found==job->chapters.end() || found->id!=static_cast<int>(chapter_id)) {
+                lock.unlock(); return wire.error(404,"not_found");
+            }
+            index=static_cast<size_t>(found-job->chapters.begin());
+            name.remove_prefix(slash+1);
+        }
+        auto artifact=std::find(artifact_names.begin(),artifact_names.end(),name);
+        if (artifact==artifact_names.end()) { lock.unlock(); return wire.error(404,"not_found"); }
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+        if(job->pacing && job->state!="ready") {lock.unlock();return wire.error(409,"chapter_unavailable");}
+#endif
+        if (index>=job->completed_chapters) { lock.unlock(); return wire.error(409,"chapter_unavailable"); }
+        auto dir=job->dir / std::to_string(job->chapters[index].id);
+        auto receipt=job->chapters[index].artifacts[artifact-artifact_names.begin()];
+        lock.unlock();
+        if (downloads.fetch_add(1)>=2) {
+            downloads.fetch_sub(1);
+            return wire.error(503,"downloads_busy","Retry-After: 1\r\n");
+        }
+        struct ReleaseDownload {
+            std::atomic_size_t& counter;
+            ~ReleaseDownload() { counter.fetch_sub(1); }
+        } release{downloads};
+        auto path = dir / name;
+        std::ifstream file(path,std::ios::binary);
+        if (!file) return wire.error(500,"artifact_unavailable");
+        auto type = name=="chapter.wav" ? "audio/wav" : "text/plain";
+        if (!wire.write(std::string("HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: ")+type+
+            "\r\nContent-Length: "+std::to_string(receipt.bytes)+"\r\nX-Holos-Content-SHA256: "+receipt.sha256+"\r\n\r\n")) return;
+        std::array<char,32768> data;
+        while (file.read(data.data(),data.size()) || file.gcount())
+            if (!wire.write({data.data(),static_cast<size_t>(file.gcount())})) return;
+    }
+    std::atomic_bool stopped = false;
+    std::atomic_size_t connections = 0;
+    std::atomic_flag running = ATOMIC_FLAG_INIT;
+
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+    void estimate_paragraph(const Request& request,const Connection& wire) {
+        auto raw=read_body(request,wire,256*1024);
+        if (!raw) return;
+        double speed=1.;
+        std::vector<std::string> segments;
+        try {
+            const auto body=research::strict_parse(*raw);
+            research::shape(body,{"recipe","textMode","speed","segments"});
+            if (body.at("recipe")!=research::paragraph_pacing_recipe) throw StaleRecipe{};
+            if (body.at("textMode")!=prepared_text_mode || !body.at("speed").is_number()) throw InvalidPayload{};
+            speed=body.at("speed").get<double>();
+            const auto& list=body.at("segments");
+            if (!std::isfinite(speed) || speed<.5 || speed>2.5 || !list.is_array() || list.empty() || list.size()>16)
+                throw InvalidPayload{};
+            for (const auto& segment:list) segments.push_back(checked_text(segment.get<std::string>(),*engine,true));
+        } catch (const StaleRecipe&) {
+            return wire.error(412,"recipe_changed");
+        } catch (...) {
+            return wire.error(422,"invalid_prepared_pacing_input");
+        }
+        try {
+            std::vector<std::string_view> prepared(segments.begin(),segments.end());
+            const auto tempo=addons.paragraph_pacing->estimate(prepared,speed,research::Access::live,
+                [&]{return stopped.load(std::memory_order_acquire) || wire.cancelled();});
+            wire.json(200,nlohmann::json{{"recipe",research::paragraph_pacing_recipe},
+                {"speedMilli",tempo.speed_milli},{"pauseMs",tempo.pause_ms}}.dump());
+        } catch (const research::BlockError& error) {
+            const std::string_view reason=error.what();
+            if (wire.cancelled()) return;
+            if (reason=="emotion_busy" || reason=="emotion_deadline")
+                return wire.error(503,"emotion_busy","Retry-After: 1\r\n");
+            wire.error(500,"emotion_pacing_failed");
+        } catch (...) {
+            if (!wire.cancelled()) wire.error(500,"emotion_pacing_failed");
+        }
+    }
+
+    void emotion_live(const Request& request,const Connection& wire) {
+        using namespace research;
+        if(!addons.emotion->available()) return wire.error(503,"emotion_resource_unavailable","Retry-After: 1\r\n");
+        auto body=read_body(request,wire,emotion_http_max);
+        if(!body)return;
+        std::optional<research::Block> parsed;
+        try {parsed=parse_live(*body,addons.emotion->live);}
+        catch(const BlockError& e) {
+            auto code=std::string_view(e.what());
+            if(code=="emotion_recipe_changed")return wire.error(412,"recipe_changed");
+            return wire.error(422,code);
+        }
+        catch(...) {return wire.error(400,"emotion_invalid_payload");}
+        if(running.test_and_set(std::memory_order_acquire))
+            return wire.error(503,"synthesis_busy","Retry-After: 1\r\n");
+        struct Release {std::atomic_flag& f;~Release(){f.clear(std::memory_order_release);}} release{running};
+        const auto cancelled=[&]{return stopped.load(std::memory_order_acquire)||wire.cancelled();};
+        std::optional<Decision> decision;
+        try {decision=addons.emotion->live.plan(*parsed,Access::live,Clock::now()+std::chrono::seconds(2),cancelled);}
+        catch(const BlockError& e) {
+            if(cancelled())return;
+            const auto error=std::string_view(e.what());
+            if(error=="emotion_busy"||error=="emotion_deadline")
+                return wire.error(503,error,"Retry-After: 1\r\n");
+            return wire.error(500,"emotion_pacing_failed");
+        }
+        catch(...) {if(!cancelled())wire.error(500,"emotion_pacing_failed");return;}
+        if(!addons.emotion->available()) return wire.error(503,"emotion_resource_unavailable","Retry-After: 1\r\n");
+        bool started=false;
+        try {
+            const auto request_digest=research::sha256(*body);
+            addons.emotion->live.render(*parsed,*decision,cancelled,[&](auto samples) {
+                if(cancelled()||samples.empty()||samples.size()>max_samples)return false;
+                if(!started) {
+                    std::string header(pcm_header);
+                    header.insert(header.size()-2,wire_receipt_headers(*parsed,*decision,request_digest));
+                    started=true;
+                    if(!wire.write(header))return false;
+                }
+                std::array<char,32> length{};
+                auto end=std::to_chars(length.data(),length.data()+length.size(),samples.size_bytes(),16);
+                std::string packed(length.data(),end.ptr);
+                packed+="\r\n";
+                packed.reserve(packed.size()+samples.size_bytes()+2);
+                for(auto sample:samples) {
+                    auto value=static_cast<std::uint16_t>(sample);
+                    packed.push_back(static_cast<char>(value&255));
+                    packed.push_back(static_cast<char>(value>>8));
+                }
+                packed+="\r\n";
+                return wire.write(packed);
+            });
+        } catch(...) {
+            if(!started&&!cancelled())wire.error(500,"emotion_pacing_failed");
+            return;
+        }
+        if(!cancelled()) {
+            if(started)wire.write("0\r\n\r\n");
+            else wire.error(422,"no_speech");
+        }
+    }
+#endif
+#ifdef HOLOS_CONTEXTUAL_STRESS
+    void contextual(const Request& request, const Connection& wire) {
+        const auto body = read_body(request, wire, contextual_max_request);
+        if (!body) return;
+        const auto cancelled = [&] { return stopped.load(std::memory_order_acquire) || wire.cancelled(); };
+        try {
+            const auto resolution = addons.contextual_stress->resolve(*body, cancelled);
+            if (!cancelled()) wire.json(200, resolution,
+                "X-Holos-Stress-Recipe: " + std::string(addons.contextual_stress->recipe()) + "\r\n");
+        } catch (const ContextualPayload&) {
+            if (!cancelled()) wire.error(422, "contextual_invalid_projection");
+        } catch (const ContextualBusy&) {
+            if (!cancelled()) wire.error(503, "contextual_busy", "Retry-After: 1\r\n");
+        } catch (...) {
+            if (!cancelled()) wire.error(500, "contextual_inference_failed");
+        }
+    }
+#endif
+    void connection(int fd) {
+        Connection wire(fd);
+        Request request;
+        if (!headers_valid(request, wire)) return;
+        if (request.version != 1) return wire.error(505, "http_1_1_required");
+        if (request.header("expect").first) return wire.error(417, "expectation_not_supported");
+        if (request.header("origin").first) return wire.error(403, "browser_origin_not_supported");
+        const auto [host_count, host] = request.header("host");
+        if (host_count != 1 || host.empty()) return wire.error(400, "invalid_host");
+        if (!auth && !local_host(host)) return wire.error(403, "loopback_host_required");
+        if (request.path == "/healthz" && request.method == "GET") {
+            // Backend is a fixed implementation label, not request metadata.
+            return wire.json(200, nlohmann::json{{"status","ready"},{"backend",engine->backend()}}.dump());
+        }
+        if (auth && !authorized(request, *auth))
+            return wire.error(401, "unauthorized", "WWW-Authenticate: Bearer\r\n");
+        if (request.path == "/v1/emotion-pacing-prepared" && request.method == "POST") {
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+            if (addons.paragraph_pacing) return estimate_paragraph(request, wire);
+#endif
+            return wire.error(422, "emotion_unavailable");
+        }
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+        if(addons.emotion && request.path=="/v1/synthesize-prepared-block" && request.method=="POST")
+            return emotion_live(request,wire);
+        if(addons.emotion && !addons.emotion->local() && request.path=="/v1/experiments/emotion" && request.method=="GET") {
+            return wire.json(200,research::emotion_descriptor(addons.emotion->live.recipe(),false).dump());
+        }
+#endif
+        if (request.path == "/v1/contextual-stress-prepared" && request.method == "POST") {
+#ifdef HOLOS_CONTEXTUAL_STRESS
+            if (addons.contextual_stress) return contextual(request, wire);
+#endif
+            return wire.error(422, "contextual_stress_unavailable");
+        }
+        if (request.path=="/v1/private-voices" || request.path.starts_with("/v1/private-voices/") ||
+            request.path.starts_with("/v1/voice-enrollments/")) return private_voice_request(request,wire);
+        if (request.path == "/v1/jobs" || request.path.starts_with("/v1/jobs/")) return offline(request,wire);
+        if (request.path == "/v1/capabilities" && request.method == "GET") {
+            using Json=nlohmann::json;
+            auto describe=[](const Engine& selected) {
+                Json descriptor{{"voice",selected.voice()},{"recipe",selected.recipe()},{"sampleRate",selected.rate()},
+                            {"backend",selected.backend()},{"channels",1},{"format","pcm_s16le"}};
+                if (selected.supports_prepared_text()) descriptor["textModes"]={prepared_text_mode};
+                return descriptor;
+            };
+            Json result{{"apiVersion",1},{"maxTextCodePoints",max_text},{"live",describe(*engine)}};
+            result["offline"]=nullptr;
+            if (jobs) {
+                result["offline"]=describe(jobs->engine());
+                result["offline"].update(Json{{"cacheVersion",2},{"pauseMs",260},{"maxRequestBytes",2*1024*1024},
+                                             {"maxChapters",256},{"maxBlocksPerChapter",1024},{"maxSegmentsPerBlock",16}});
+            }
+#ifdef HOLOS_CONTEXTUAL_STRESS
+            if (addons.contextual_stress) {
+                result["contextualStressPrepared"] = {{"version",1},{"profile",contextual_profile},
+                    {"textMode",prepared_text_mode},{"recipe",addons.contextual_stress->recipe()}};
+            }
+#endif
+            const auto [voice_opt_count,voice_opt]=request.header("x-holos-voice-enrollment");
+            const bool enrollment=auth && addons.voice_enrollment && voice_opt_count==1 && voice_opt=="1";
+            const auto voices=enrollment ? enrolled_voices() : std::vector<PrivateVoice>{};
+            const auto private_live=private_profiles(voices,false);
+            const auto private_offline=private_profiles(voices,true);
+            if (enrollment) result["voiceEnrollment"] = {
+                {"version",1},{"ownerScope","deployment-owner-v1"},{"mediaType","audio/wav"},
+                {"encoding","pcm_s16le"},{"channels",1},{"maxBytes",voice_reference_max_bytes},
+                {"minSeconds",voice_reference_min_seconds},{"maxSeconds",voice_reference_max_seconds},
+                {"minSampleRate",voice_reference_min_rate},{"maxSampleRate",voice_reference_max_rate},
+                {"operations",{"enroll","list","delete"}}
+            };
+            if (!adaptive_live.empty() || !adaptive_offline.empty()) {
+                auto adaptive_descriptors=[&](const VoiceCatalog& catalog,const VoiceCatalog& private_entries={}) {
+                    Json result=Json::array();
+                    for (const auto* entries:{&catalog,&private_entries}) for (const auto& voice:*entries) {
+                        auto descriptor=describe(*voice);
+                        descriptor["model"]=voice->model_id();
+                        result.push_back(std::move(descriptor));
+                    }
+                    return result;
+                };
+                auto describe_catalog=[&](const VoiceCatalog& live,const VoiceCatalog& offline,const auto& recipe,
+                                           const VoiceCatalog& enrolled_live={},const VoiceCatalog& enrolled_offline={}) {
+                    Json descriptor{{"version",1},{"live",adaptive_descriptors(live,enrolled_live)},{"offline",adaptive_descriptors(offline,enrolled_offline)}};
+                    if (!recipe.empty()) descriptor["offlineRecipe"]=recipe;
+                    return descriptor;
+                };
+                const bool extended=!legacy_adaptive_live.empty();
+                result["adaptiveVoices"]=extended
+                    ? describe_catalog(legacy_adaptive_live,legacy_adaptive_offline,legacy_adaptive_offline_recipe)
+                    : describe_catalog(adaptive_live,adaptive_offline,adaptive_offline_recipe,private_live.dry,private_offline.dry);
+                if (extended)
+                    result["preparedVoiceCatalog"]=describe_catalog(adaptive_live,adaptive_offline,adaptive_offline_recipe,private_live.dry,private_offline.dry);
+                const auto [extension_count,extension]=request.header("x-holos-voice-catalog");
+                if (extension_count==1 && extension=="mixed-pcm-v1" && !mixed_offline.empty()) {
+                    result["mixedVoiceCatalog"]=describe_catalog(mixed_live,mixed_offline,mixed_offline_recipe,private_live.mixed,private_offline.mixed);
+                    if (!mixed_flash_offline.empty())
+                        result["mixedFlashVoiceCatalog"]=describe_catalog(mixed_flash_live,mixed_flash_offline,mixed_flash_offline_recipe,private_live.mixed_flash,private_offline.mixed_flash);
+                }
+                if (!flash_adaptive_live.empty() || !flash_adaptive_offline.empty()) {
+                    Json combined{{"addons",{flashsr_addon_id}},{"live",adaptive_descriptors(flash_adaptive_live,private_live.flash)},
+                                  {"offline",adaptive_descriptors(flash_adaptive_offline,private_offline.flash)}};
+                    if (!flash_adaptive_offline.empty()) combined["offlineRecipe"]=flash_adaptive_offline_recipe;
+                    result["adaptiveVoices"]["audioAddons"]=Json::array({std::move(combined)});
+                }
+            }
+            if (addons.flash_live || addons.flash_offline) {
+                auto addon_descriptors=[&](const EngineHandle& engine) {
+                    Json result=Json::array();
+                    if (engine) {
+                        auto descriptor=describe(*engine);
+                        descriptor["model"]=engine->model_id();
+                        descriptor["addons"]={flashsr_addon_id};
+                        result.push_back(std::move(descriptor));
+                    }
+                    return result;
+                };
+                result["audioAddons"]={{"version",1},{"live",addon_descriptors(addons.flash_live)},
+                    {"offline",addon_descriptors(addons.flash_offline)}};
+            }
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+            if (addons.paragraph_pacing)
+                result["emotionPacing"]={{"version",1},{"recipe",research::paragraph_pacing_recipe},
+                    {"textMode",prepared_text_mode},{"scope","paragraph"},{"precision","int8"}};
+            if(addons.emotion && addons.emotion->local() && addons.emotion->available())
+                result["emotionPreparedBlock"]=research::emotion_descriptor(addons.emotion->live.recipe(),true);
+#endif
+            return wire.json(200,result.dump());
+        }
+        if (request.path == "/v1/voices" && request.method == "GET") {
+            nlohmann::json voice{{"id",engine->voice()},{"language","uk-UA"},{"sample_rate",engine->rate()},
+                                 {"format","pcm_s16le"},{"channels",1}};
+            return wire.json(200,nlohmann::json{{"voices",{voice}}}.dump());
+        }
+        if (request.path != "/v1/synthesize" || request.method != "POST")
+            return wire.error(404, "not_found");
+        const auto body = read_body(request, wire);
+        if (!body) return;
+        std::optional<Payload> parsed;
+        try {
+            const auto profiles=private_profiles(enrolled_voices(),false);
+            parsed=parse_payload(*body,engine,adaptive_live,addons.flash_live,flash_adaptive_live,mixed_live,mixed_flash_live,profiles);
+        }
+        catch (const UnsupportedTextMode&) { return wire.error(422,"unsupported_text_mode"); }
+        catch (const UnsupportedAdaptiveVoice&) { return wire.error(422,"adaptive_voice_unavailable"); }
+        catch (const PrivateVoiceUnavailable&) { return wire.error(422,"private_voice_unavailable"); }
+        catch (const UnsupportedAudioAddon&) { return wire.error(422,"audio_addon_unavailable"); }
+        catch (const StaleRecipe&) { return wire.error(412,"recipe_changed"); }
+        catch (const InvalidPreparedText&) { return wire.error(422,"invalid_prepared_text"); }
+        catch (...) { return wire.error(400,"invalid_synthesis_request"); }
+        if (running.test_and_set(std::memory_order_acquire))
+            return wire.error(503, "synthesis_busy", "Retry-After: 1\r\n");
+        struct ReleaseSlot {
+            std::atomic_flag& flag;
+            ~ReleaseSlot() { flag.clear(std::memory_order_release); }
+        } release{running};
+        bool started = false, failed = false;
+        PcmSink sink([&] { return stopped.load(std::memory_order_acquire) || wire.cancelled(); },
+            [&](std::span<const std::int16_t> samples) {
+                if (failed || samples.empty() || samples.size() > max_samples) {
+                    failed = true;
+                    return false;
+                }
+                if (!started) {
+                    started = true;
+                    std::string header(pcm_header);
+                    header.replace(header.find("24000"),5,std::to_string(parsed->engine->rate()));
+                    header.insert(header.size()-2,"X-Holos-Recipe: "+std::string(parsed->engine->recipe())+"\r\n");
+                    if (parsed->adaptive || parsed->flashsr)
+                        header.insert(header.size()-2,"X-Holos-Voice: "+std::string(parsed->engine->voice())+"\r\n");
+                    if (parsed->flashsr)
+                        header.insert(header.size()-2,"X-Holos-Audio-Addons: "+std::string(flashsr_addon_id)+"\r\n");
+                    if (parsed->prepared)
+                        header.insert(header.size()-2,"X-Holos-Text-Mode: "+std::string(prepared_text_mode)+"\r\n");
+                    if (!wire.write(header)) { failed = true; return false; }
+                }
+                std::array<char, 32> length{};
+                const auto encoded = std::to_chars(length.data(), length.data() + length.size(),
+                                                   samples.size_bytes(), 16);
+                std::vector<char> chunk;
+                chunk.reserve((encoded.ptr - length.data()) + 4 + samples.size_bytes());
+                chunk.insert(chunk.end(), length.data(), encoded.ptr);
+                chunk.insert(chunk.end(), {'\r','\n'});
+                for (const auto sample : samples) {
+                    const auto word = static_cast<std::uint16_t>(sample);
+                    chunk.push_back(static_cast<char>(word & 255));
+                    chunk.push_back(static_cast<char>(word >> 8));
+                }
+                chunk.insert(chunk.end(), {'\r','\n'});
+                if (!wire.write({chunk.data(), chunk.size()})) failed = true;
+                return !failed;
+            });
+        EngineResult result = EngineResult::failed;
+        try {
+            if (!sink.cancelled()) {
+                result = parsed->prepared ? parsed->engine->synthesize_prepared(parsed->text,parsed->speed,sink)
+                                          : parsed->engine->synthesize(parsed->text,parsed->speed,sink);
+            }
+        } catch (...) {
+            // An adapter exception may contain book text; never log it.
+        }
+        if (sink.cancelled() || result == EngineResult::cancelled) return;
+        if (failed || result != EngineResult::completed) {
+            if (!started) wire.error(500, "synthesis_failed");
+        } else if (started) {
+            wire.write("0\r\n\r\n");
+        } else {
+            wire.error(422, "no_speech");
+        }
+    }
+};
+
+PcmSink::PcmSink(std::function<bool()> cancelled, std::function<bool(std::span<const std::int16_t>)> send)
+    : cancelled_(std::move(cancelled)), send_(std::move(send)) {}
+bool PcmSink::cancelled() const { return cancelled_(); }
+bool PcmSink::send(std::span<const std::int16_t> samples) {
+    return !cancelled() && send_(samples);
+}
+
+Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view token, std::shared_ptr<Engine> engine, std::shared_ptr<Engine> offline,
+                 AdaptiveEngines adaptive, AudioAddonEngines addons)
+    : state_(std::make_shared<GatewayState>()) {
+    if (!engine) throw std::invalid_argument("engine is required");
+    state_->adaptive_live=make_voice_catalog(engine,std::move(adaptive.live));
+    state_->adaptive_offline=make_voice_catalog(offline,std::move(adaptive.offline));
+    state_->adaptive_offline_recipe=adaptive_recipe(state_->adaptive_offline);
+    const auto legacy_catalog=[](const VoiceCatalog& catalog,const EngineHandle& primary) {
+        VoiceCatalog legacy;
+        if (primary) {
+            std::copy_if(catalog.begin(),catalog.end(),std::back_inserter(legacy),[&](const auto& voice) {
+                return voice->rate()==primary->rate() && voice->model_id()==primary->model_id();
+            });
+        }
+        return legacy;
+    };
+    if (const auto legacy=legacy_catalog(state_->adaptive_live,engine); legacy.size()!=state_->adaptive_live.size()) {
+        state_->legacy_adaptive_live=legacy;
+        state_->legacy_adaptive_offline=legacy_catalog(state_->adaptive_offline,offline);
+        state_->legacy_adaptive_offline_recipe=adaptive_recipe(state_->legacy_adaptive_offline);
+    }
+    check_addon_catalog(engine,addons.flash_live);
+    check_addon_catalog(offline,addons.flash_offline);
+    state_->flash_adaptive_live=make_flash_adaptive(state_->adaptive_live,addons.flash_live,std::move(addons.flash_adaptive.live));
+    state_->flash_adaptive_offline=make_flash_adaptive(state_->adaptive_offline,addons.flash_offline,std::move(addons.flash_adaptive.offline));
+    if (!state_->flash_adaptive_live.empty() && !state_->flash_adaptive_offline.empty()) {
+        const auto matches=[](const auto& live,const auto& saved) {
+            return live->voice()==saved->voice() && live->recipe()==saved->recipe() &&
+                   live->rate()==saved->rate() && live->model_id()==saved->model_id() &&
+                   live->backend()==saved->backend();
+        };
+        if (!std::equal(state_->flash_adaptive_live.begin(),state_->flash_adaptive_live.end(),
+                        state_->flash_adaptive_offline.begin(),state_->flash_adaptive_offline.end(),matches))
+            throw std::invalid_argument("flashsr adaptive live/offline profiles differ");
+    }
+    state_->flash_adaptive_offline_recipe=adaptive_recipe(state_->flash_adaptive_offline,true);
+    if (!state_->legacy_adaptive_live.empty() && !state_->adaptive_offline.empty()) {
+        state_->mixed_live=make_pcm48_catalog(state_->adaptive_live);
+        state_->mixed_offline=make_pcm48_catalog(state_->adaptive_offline);
+        state_->mixed_offline_recipe=adaptive_recipe(state_->mixed_offline);
+        if (!state_->flash_adaptive_live.empty() && !state_->flash_adaptive_offline.empty()) {
+            state_->mixed_flash_live=make_pcm48_catalog(state_->adaptive_live,state_->flash_adaptive_live);
+            state_->mixed_flash_offline=make_pcm48_catalog(state_->adaptive_offline,state_->flash_adaptive_offline);
+            state_->mixed_flash_offline_recipe=adaptive_recipe(state_->mixed_flash_offline,true);
+        }
+    }
+    state_->addons=std::move(addons);
+    state_->engine = std::move(engine);
+    if (bind.empty() || bind.find('\0') != std::string_view::npos) throw std::invalid_argument("numeric bind required");
+    const std::string literal(bind);
+    sockaddr_in ipv4{};
+    sockaddr_in6 ipv6{};
+    int family;
+    bool loopback;
+    if (inet_pton(AF_INET, literal.c_str(), &ipv4.sin_addr) == 1) {
+        family = AF_INET;
+        ipv4.sin_family = AF_INET;
+        ipv4.sin_port = htons(port);
+        loopback = (ntohl(ipv4.sin_addr.s_addr) & 0xff000000U) == 0x7f000000U;
+    } else if (inet_pton(AF_INET6, literal.c_str(), &ipv6.sin6_addr) == 1) {
+        family = AF_INET6;
+        ipv6.sin6_family = AF_INET6;
+        ipv6.sin6_port = htons(port);
+        loopback = IN6_IS_ADDR_LOOPBACK(&ipv6.sin6_addr);
+        // Restrict new IPv6 support to loopback or locally assigned ULA space.
+        // Unspecified, public, mapped IPv4 and scoped/link-local never bind here.
+        if (!loopback && ipv6.sin6_addr.s6_addr[0] != 0xfd)
+            throw std::invalid_argument("IPv6 bind requires loopback or locally assigned ULA");
+    } else throw std::invalid_argument("numeric bind required");
+    if (state_->addons.paragraph_pacing) {
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+        if (!loopback || token.empty() || !offline || !state_->engine->supports_prepared_text() ||
+            !offline->supports_prepared_text())
+            throw std::invalid_argument("paragraph pacing requires authenticated loopback prepared narration");
+#else
+        throw std::invalid_argument("paragraph pacing support is disabled");
+#endif
+    }
+    if (state_->addons.emotion) {
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+        if(!loopback || token.empty() || !offline)
+            throw std::invalid_argument("emotion research requires authenticated loopback jobs");
+#else
+        throw std::invalid_argument("emotion research requires the separate laboratory binary");
+#endif
+    }
+    if (state_->addons.contextual_stress) {
+#ifdef HOLOS_CONTEXTUAL_STRESS
+        if (!loopback || token.empty() || !offline || !state_->engine->supports_prepared_text() ||
+            !offline->supports_prepared_text())
+            throw std::invalid_argument("contextual stress requires authenticated loopback prepared narration");
+#else
+        throw std::invalid_argument("contextual stress support is disabled");
+#endif
+    }
+    if (!loopback && token.empty()) throw std::invalid_argument("non-loopback bind requires bearer token");
+    if (!token.empty()) {
+        if (token.size() < 32 || token.size() > 256 ||
+            !std::all_of(token.begin(), token.end(), [](unsigned char ch) { return ch >= 33 && ch <= 126; }))
+            throw std::invalid_argument("bearer token must be 32–256 visible ASCII characters");
+        auto& expected = state_->auth.emplace();
+        std::memcpy(expected.data(), "Bearer ", 7);
+        std::memcpy(expected.data() + 7, token.data(), token.size());
+    }
+    if (!state_->auth && (!state_->adaptive_offline.empty() || state_->addons.flash_offline))
+        throw std::invalid_argument("optional jobs require auth");
+    if (offline && state_->auth) state_->jobs = std::make_unique<Jobs>(std::move(offline));
+    Fd fd(::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    if (fd.get() < 0) throw std::system_error(errno, std::generic_category(), "socket setup failed");
+    int yes = 1;
+    ::setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    if (family == AF_INET6 && ::setsockopt(fd.get(), IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes)) != 0)
+        throw std::system_error(errno, std::generic_category(), "IPv6-only socket setup failed");
+    auto* address = family == AF_INET6 ? reinterpret_cast<sockaddr*>(&ipv6) : reinterpret_cast<sockaddr*>(&ipv4);
+    socklen_t address_size = family == AF_INET6 ? sizeof(ipv6) : sizeof(ipv4);
+    if (::bind(fd.get(), address, address_size) != 0 ||
+        ::listen(fd.get(), static_cast<int>(max_connections)) != 0 ||
+        ::getsockname(fd.get(), address, &address_size) != 0)
+        throw std::system_error(errno, std::generic_category(), "listener setup failed");
+    port_ = ntohs(family == AF_INET6 ? ipv6.sin6_port : ipv4.sin_port);
+    listener_ = fd.release();
+}
+
+Gateway::~Gateway() {
+    stop();
+    if (listener_ >= 0) ::close(listener_);
+}
+
+std::uint16_t Gateway::port() const noexcept { return port_; }
+void Gateway::stop() noexcept {
+    state_->stopped.store(true, std::memory_order_release);
+}
+
+void Gateway::serve() {
+    while (!state_->stopped.load(std::memory_order_acquire)) {
+        if (!wait_for(listener_, POLLIN, clock_type::now() + 250ms)) continue;
+        Fd socket(::accept4(listener_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
+        if (socket.get() < 0) continue;
+        const int fd = socket.get();
+        int yes = 1;
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+        if (state_->connections.fetch_add(1, std::memory_order_acq_rel) >= max_connections) {
+            state_->connections.fetch_sub(1, std::memory_order_acq_rel);
+            constexpr std::string_view unavailable =
+                "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\nRetry-After: 1\r\n\r\n";
+            ::send(fd, unavailable.data(), unavailable.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+            continue;
+        }
+        try {
+            std::thread([state = state_, socket = std::move(socket)]() mutable {
+                {
+                    Fd connection_socket(std::move(socket));
+                    try { state->connection(connection_socket.get()); } catch (...) { /* No content logging. */ }
+                }
+                state->connections.fetch_sub(1, std::memory_order_acq_rel);
+                state->connections.notify_one();
+            }).detach();
+        } catch (...) {
+            state_->connections.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+    // The executable must not exit while a connection is still unwinding.
+    auto remaining = state_->connections.load(std::memory_order_acquire);
+    while (remaining != 0) {
+        state_->connections.wait(remaining, std::memory_order_acquire);
+        remaining = state_->connections.load(std::memory_order_acquire);
+    }
+}
+
+} // namespace holos

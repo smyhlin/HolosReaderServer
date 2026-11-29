@@ -1,6 +1,7 @@
 #include "holos/supertonic.hpp"
 #include "holos/assets.hpp"
 #include "holos/runtime.hpp"
+#include "frontend.hpp"
 #include "json.hpp"
 #define ORT_API_MANUAL_INIT
 #include <onnxruntime_cxx_api.h>
@@ -62,13 +63,12 @@ std::string prepare(std::string_view raw) {
     return "<uk>"+result+"</uk>";
 }
 
-class Supertonic final : public Engine {
+class SupertonicModel {
     Ort::Env env_{ORT_LOGGING_LEVEL_FATAL,"supertonic"};
     Ort::MemoryInfo memory_ = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,OrtMemTypeDefault);
     std::vector<Ort::Session> graphs_;
-    std::string voice_, recipe_;
     I64 index_;
-    Style dp_, ttl_;
+
     template<class T>
     Ort::Value tensor(std::vector<T>& data, const I64& dims) {
         return Ort::Value::CreateTensor<T>(memory_,data.data(),data.size(),dims.data(),dims.size());
@@ -84,9 +84,8 @@ class Supertonic final : public Engine {
         return Ort::Value(value);
     }
 public:
-    Supertonic(const std::filesystem::path& root,unsigned threads,std::string voice,const Json& style)
-        : voice_("supertonic-3-"+voice), recipe_(voice_+"-uk-5step-r1"), index_(metadata(root,"onnx/unicode_indexer.json").get<I64>()),
-          dp_(style.at("style_dp")), ttl_(style.at("style_ttl")) {
+    SupertonicModel(const std::filesystem::path& root,unsigned threads)
+        : index_(metadata(root,"onnx/unicode_indexer.json").get<I64>()) {
         verify_asset(root,"LICENSE");
         verify_asset(root,"onnx/tts.json"); // fixed dimensions below belong to this asset digest
         env_.DisableTelemetryEvents();
@@ -100,11 +99,7 @@ public:
             graphs_.emplace_back(env_,(root/file).c_str(),options);
         }
     }
-    std::string_view backend() const noexcept override {return "supertonic-3-ort-cpu";}
-    std::string_view voice() const noexcept override {return voice_;}
-    std::string_view recipe() const noexcept override {return recipe_;}
-    int rate() const noexcept override {return 44100;}
-    EngineResult synthesize(std::string_view raw,float speed,PcmSink& sink) override {
+    EngineResult render(std::string_view raw,float speed,PcmSink& sink,Style& duration,Style& voice) {
         auto tagged=prepare(raw);
         if (tagged.empty()) return EngineResult::failed;
         auto text=icu::UnicodeString::fromUTF8(tagged);
@@ -118,12 +113,12 @@ public:
         int64_t n=ids.size();
         F32 mask(n,1.f);
         auto ti=tensor(ids,{1,n}), tm=tensor(mask,{1,1,n});
-        auto dp=tensor(dp_.values,dp_.shape), ttl=tensor(ttl_.values,ttl_.shape);
+        auto dp=tensor(duration.values,duration.shape), ttl=tensor(voice.values,voice.shape);
         if (sink.cancelled()) return EngineResult::cancelled;
         auto prediction=run(0,{"text_ids","style_dp","text_mask"},{ti,dp,tm});
         float seconds=prediction.GetTensorData<float>()[0]/speed;
         if (!std::isfinite(seconds)) return EngineResult::failed;
-        int64_t length=std::max<int64_t>(512,std::clamp(seconds,.15f,30.f)*rate());
+        int64_t length=std::max<int64_t>(512,std::clamp(seconds,.15f,30.f)*44100);
         int64_t frames=(length+3071)/3072;
         if (sink.cancelled()) return EngineResult::cancelled;
         auto emb=run(1,{"text_ids","style_ttl","text_mask"},{ti,ttl,tm});
@@ -158,12 +153,66 @@ public:
         return count ? EngineResult::completed : EngineResult::failed;
     }
 };
+
+class Supertonic final : public Engine {
+    std::shared_ptr<SupertonicModel> model_;
+    std::string voice_, recipe_;
+    Style duration_, style_;
+    bool prepared_;
+public:
+    Supertonic(std::shared_ptr<SupertonicModel> model,std::string voice,const Json& style,bool prepared=false)
+        : model_(std::move(model)), voice_("supertonic-3-"+voice),
+          recipe_(voice_+(prepared ? "-uk-5step-prepared-r1" : "-uk-5step-r1")),
+          duration_(style.at("style_dp")), style_(style.at("style_ttl")), prepared_(prepared) {}
+
+    std::string_view backend() const noexcept override { return "supertonic-3-ort-cpu"; }
+    std::string_view model_id() const noexcept override { return "supertonic-3"; }
+    std::string_view voice() const noexcept override { return voice_; }
+    std::string_view recipe() const noexcept override { return recipe_; }
+    int rate() const noexcept override { return 44100; }
+    bool supports_prepared_text() const noexcept override { return prepared_; }
+    bool valid_prepared_text(std::string_view text) const override {
+        return !frontend::has_literal_digits(text);
+    }
+    EngineResult synthesize(std::string_view text,float speed,PcmSink& sink) override {
+        return model_->render(text,speed,sink,duration_,style_);
+    }
+    EngineResult synthesize_prepared(std::string_view text,float speed,PcmSink& sink) override {
+        // Bound graph work while keeping clauses together. A slower speed needs a
+        // smaller window to stay within the model's duration and memory budget.
+        const auto limit=static_cast<std::size_t>(std::clamp(180.f*speed,90.f,240.f));
+        bool emitted=false;
+        for (const auto& span:frontend::speech_spans(text,limit,true)) {
+            if (sink.cancelled()) return EngineResult::cancelled;
+            const auto result=synthesize(span.first,speed,sink);
+            if (result!=EngineResult::completed) return result;
+            emitted=true;
+        }
+        return emitted ? EngineResult::completed : EngineResult::failed;
+    }
+};
 }
 std::shared_ptr<Engine> open_supertonic(const std::filesystem::path& assets,const std::filesystem::path& lib,
                                        unsigned threads,std::string voice) {
     if (voice.size()!=2 || (voice[0]!='F' && voice[0]!='M') || voice[1]<'1' || voice[1]>'5')
         throw RuntimeError("invalid_supertonic_voice");
     bind_api(lib);
-    return std::make_shared<Supertonic>(assets,threads,voice,metadata(assets,"voice_styles/"+voice+".json"));
+    return std::make_shared<Supertonic>(std::make_shared<SupertonicModel>(assets,threads),voice,
+                                        metadata(assets,"voice_styles/"+voice+".json"));
+}
+
+std::vector<std::shared_ptr<Engine>> open_supertonic_presets(const std::filesystem::path& assets,
+                                                           const std::filesystem::path& lib,unsigned threads) {
+    bind_api(lib);
+    auto model=std::make_shared<SupertonicModel>(assets,threads);
+    std::vector<std::shared_ptr<Engine>> voices;
+    for (char gender : {'F','M'}) {
+        for (char number='1';number<='5';++number) {
+            const std::string preset{gender,number};
+            const std::string id{gender=='F'?'f':'m',number};
+            voices.push_back(std::make_shared<Supertonic>(model,id,metadata(assets,"voice_styles/"+preset+".json"),true));
+        }
+    }
+    return voices;
 }
 }

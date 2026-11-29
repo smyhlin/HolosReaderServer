@@ -277,6 +277,21 @@ int main(int argc,char** argv) {
 #endif
         holos::AdaptiveEngines catalog;
         holos::AudioAddonEngines addons;
+#if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
+        const auto pacing_assets=env("HOLOS_EMOTION_ASSETS");
+        if (!pacing_assets.empty()) {
+            try {
+                if (tokenfile.empty() || token.empty() || private_lan_http ||
+                    (bind!="127.0.0.1" && bind!="::1") || !jobs || probe)
+                    throw holos::research::BlockError("paragraph_pacing_requires_loopback_and_auth");
+                addons.paragraph_pacing=std::make_shared<holos::research::ParagraphPacing>(pacing_assets,lib);
+            } catch (const holos::research::BlockError& error) {
+                std::cerr<<"Emotion Pacing unavailable: "<<error.what()<<"\n";
+            } catch (...) {
+                std::cerr<<"Emotion Pacing unavailable: classifier startup failed\n";
+            }
+        }
+#endif
         if (adaptive && (model!="holos" || backend!="cpu" || stress))
             throw holos::RuntimeError("adaptive_requires_holos_fp32_cpu_without_addons");
         if (flashsr && (model!="holos" || backend!="cpu" || stress))

@@ -58,7 +58,7 @@ public:
 class EmotionClassifier final : public PacingClassifier {
 public:
     EmotionClassifier(const std::filesystem::path& graph, const std::filesystem::path& tokenizer,
-                      const std::filesystem::path& ort);
+                      const std::filesystem::path& ort, bool quantized=false);
     ~EmotionClassifier() override;
     EmotionClassifier(const EmotionClassifier&)=delete;
     EmotionClassifier& operator=(const EmotionClassifier&)=delete;
@@ -67,6 +67,19 @@ public:
 private:
     struct State;
     std::unique_ptr<State> state_;
+};
+// The ordinary gateway can query the original Ukrainian classifier
+// independently of the models that synthesize the selected voices.
+struct ParagraphTempo { std::uint32_t speed_milli, pause_ms; };
+inline constexpr std::string_view paragraph_pacing_recipe=
+    "ukr-emotions-int8-paragraph-d20b9fa7-v1";
+class ParagraphPacing {
+public:
+    ParagraphPacing(const std::filesystem::path& assets,const std::filesystem::path& ort);
+    ParagraphTempo estimate(std::span<const std::string_view> prepared,double speed, Access access,
+                            const Stop& cancelled);
+private:
+    EmotionClassifier classifier_;
 };
 Digest sha256(std::string_view source);
 std::string profile_recipe(std::span<const Voice> allowlist);

@@ -76,6 +76,7 @@ public:
         bool flashsr = false;
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
         std::shared_ptr<research::PacingJob> pacing;
+        std::shared_ptr<research::ParagraphPacing> paragraph_pacing;
 #endif
         int rate = 0;
         double speed = 1.0;
@@ -171,6 +172,21 @@ private:
                         return true;
                     });
                     bool complete = true;
+                    auto speed=static_cast<float>(job->speed);
+                    unsigned pause_ms=260;
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                    if (job->paragraph_pacing) {
+                        failure="emotion_pacing_failed";
+                        std::vector<std::string_view> prepared;
+                        prepared.reserve(block.segments.size());
+                        for (const auto& segment:block.segments) prepared.push_back(segment.text);
+                        const auto tempo=job->paragraph_pacing->estimate(prepared,job->speed,research::Access::save,
+                                                                        [&]{return sink.cancelled();});
+                        speed=tempo.speed_milli/1000.f;
+                        pause_ms=tempo.pause_ms;
+                        failure="synthesis_failed";
+                    }
+#endif
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
                     if(job->pacing) {
                         failure="emotion_pacing_failed";
@@ -183,7 +199,6 @@ private:
                         if (!segment.engine || segment.engine->rate()!=job->rate)
                             throw std::logic_error("incompatible segment engine");
                         const auto before=job->pcm_bytes;
-                        const auto speed=static_cast<float>(job->speed);
                         const auto result = job->prepared ? segment.engine->synthesize_prepared(segment.text,speed,sink)
                                                           : segment.engine->synthesize(segment.text,speed,sink);
                         if (result != EngineResult::completed) {
@@ -202,12 +217,12 @@ private:
                         break;
                     }
                     failure = "artifact_write_failed";
-                    unsigned pause_bytes=job->rate*260/1000*2;
+                    unsigned pause_bytes=job->rate*pause_ms/1000*2;
                     if (pause_bytes > book_limit-job->pcm_bytes) {
                         failure = "output_limit";
                         throw std::runtime_error("book_limit");
                     }
-                    writer.finish_block();
+                    writer.finish_block(pause_ms);
                     job->pcm_bytes += pause_bytes;
                     ++rendered;
                     std::lock_guard guard(mutex);
@@ -284,7 +299,8 @@ public:
     std::string create(std::vector<Chapter> chapters, bool book, double speed, bool prepared, std::string id, std::string fingerprint,
                        std::string recipe, std::string voice_plan, int rate, bool flashsr
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
-                       ,std::shared_ptr<research::PacingJob> pacing={}
+                       ,std::shared_ptr<research::PacingJob> pacing={},
+                       std::shared_ptr<research::ParagraphPacing> paragraph_pacing={}
 #endif
                        ) {
         if (jobs_.size() >= 4) return {};
@@ -303,6 +319,7 @@ public:
         job->flashsr=flashsr;
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
         job->pacing=std::move(pacing);
+        job->paragraph_pacing=std::move(paragraph_pacing);
 #endif
         for (const auto& chapter:chapters) job->total+=chapter.blocks.size();
         job->chapters=std::move(chapters);

@@ -73,6 +73,8 @@ struct AudioAddonEngines {
     // Optional owner-only voice registry, with shared live and offline Holos engines.
     std::shared_ptr<VoiceEnrollment> voice_enrollment;
     std::function<std::shared_ptr<Engine>(const PrivateVoice&, bool offline, bool flash)> private_voice;
+    // Opt-in sanitized monotonic timing diagnostics (/v1/diagnostics/timings). Off by default.
+    bool timing_diagnostics = false;
 };
 
 class Gateway {

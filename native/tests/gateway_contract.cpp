@@ -1,4 +1,5 @@
 #include "holos/gateway.hpp"
+#include <nlohmann/json.hpp>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -245,6 +246,145 @@ void run_cancellation() {
         require(truncated.find("private snippet") == std::string::npos, "private late exception");
     }
 }
+
+class DelayedFake final : public holos::Engine {
+public:
+    std::atomic_int delay_ms = 80;
+    std::string_view backend() const noexcept override { return "onnx-test"; }
+    holos::EngineResult synthesize(std::string_view, float, holos::PcmSink& sink) override {
+        const auto ms = delay_ms.load();
+        for (int elapsed = 0; elapsed < ms; elapsed += 5) {
+            if (sink.cancelled()) return holos::EngineResult::cancelled;
+            std::this_thread::sleep_for(5ms);
+        }
+        if (!sink.send(std::array<std::int16_t, 4>{1, 2, 3, 4})) return holos::EngineResult::cancelled;
+        return holos::EngineResult::completed;
+    }
+};
+
+std::string json_body(const std::string& response) {
+    const auto sep = response.find("\r\n\r\n");
+    require(sep != std::string::npos, "http body separator");
+    return response.substr(sep + 4);
+}
+
+std::string delete_req(std::string_view path) {
+    return "DELETE " + std::string(path) + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " +
+           std::string(key) + "\r\nConnection: close\r\n\r\n";
+}
+
+void run_timing_diagnostics() {
+    // 1. Disabled by default: endpoint returns 404 and baseline behavior is preserved.
+    {
+        Server baseline;
+        auto disabled = Client(baseline.gateway.port(), req("/v1/diagnostics/timings")).rest();
+        status(disabled, 404);
+    }
+
+    // 2. Enabled: protected endpoint records Play, cancelled Play, Save, cancelled Save, and Save under load.
+    auto live = std::make_shared<Fake>();
+    auto offline = std::make_shared<DelayedFake>();
+    holos::AudioAddonEngines addons;
+    addons.timing_diagnostics = true;
+    holos::Gateway gateway("127.0.0.1", 0, key, live, offline, {}, std::move(addons));
+    std::thread worker([&] { gateway.serve(); });
+    struct Stop {
+        holos::Gateway& g;
+        std::thread& t;
+        ~Stop() { g.stop(); t.join(); }
+    } stop{gateway, worker};
+
+    // Auth protection check
+    auto unauth = Client(gateway.port(), req("/v1/diagnostics/timings", "", "")).rest();
+    status(unauth, 401);
+
+    // Successful Play
+    auto play_ok = Client(gateway.port(), req("/v1/synthesize", R"({"text":"SECRET_BOOK_TEXT_99"})")).rest();
+    status(play_ok, 200);
+
+    // Cancelled Play
+    live->mode = Fake::after;
+    {
+        Client c(gateway.port(), req("/v1/synthesize", R"({"text":"SECRET_CANCEL_TEXT"})"));
+        status(c.until("\r\n\r\n"), 200);
+        c.until(std::string_view("\xFE\xFF\r\n", 4));
+        counter(live->entered, 2);
+    }
+    counter(live->cancelled, 1);
+    std::this_thread::sleep_for(15ms);
+    live->mode = Fake::normal;
+
+    // Save under load: submit Job 1 (rendering ~80ms), Job 2 (queued behind Job 1), Job 3 (cancelled while queued)
+    const std::string save_payload = R"({"blocks":[{"id":1,"text":"SECRET_SAVE_TEXT"}]})";
+    auto s1 = Client(gateway.port(), req("/v1/jobs", save_payload)).rest();
+    status(s1, 202);
+    auto j1 = nlohmann::json::parse(json_body(s1)).at("id").get<std::string>();
+
+    auto s2 = Client(gateway.port(), req("/v1/jobs", save_payload)).rest();
+    status(s2, 202);
+    auto j2 = nlohmann::json::parse(json_body(s2)).at("id").get<std::string>();
+
+    auto s3 = Client(gateway.port(), req("/v1/jobs", save_payload)).rest();
+    status(s3, 202);
+    auto j3 = nlohmann::json::parse(json_body(s3)).at("id").get<std::string>();
+    auto del3 = Client(gateway.port(), delete_req("/v1/jobs/" + j3)).rest();
+    status(del3, 202);
+
+    // Wait for Job 2 to finish
+    for (int i = 0; i < 200; ++i) {
+        auto poll = Client(gateway.port(), req("/v1/jobs/" + j2)).rest();
+        status(poll, 200);
+        auto st = nlohmann::json::parse(json_body(poll)).at("state").get<std::string>();
+        if (st == "ready") break;
+        std::this_thread::sleep_for(10ms);
+    }
+
+    auto diag_resp = Client(gateway.port(), req("/v1/diagnostics/timings")).rest();
+    status(diag_resp, 200);
+    const auto raw_diag = json_body(diag_resp);
+    // Privacy/sanitization check: no request text, voice IDs, job IDs, or bearer token.
+    require(raw_diag.find("SECRET_BOOK_TEXT_99") == std::string::npos, "leaked play text");
+    require(raw_diag.find("SECRET_SAVE_TEXT") == std::string::npos, "leaked save text");
+    require(raw_diag.find(std::string(key)) == std::string::npos, "leaked token");
+    require(raw_diag.find(j1) == std::string::npos && raw_diag.find(j2) == std::string::npos, "leaked job id");
+
+    const auto diag = nlohmann::json::parse(raw_diag);
+    require(diag.at("version") == 1, "diag version");
+    require(diag.at("clock") == "monotonic_steady_ms", "diag clock");
+    require(diag.at("firstPcmScope") == "server_pcm_callback", "diag firstPcmScope");
+    const auto& events = diag.at("events");
+    require(events.size() == 5, "expected 5 timing events");
+
+    // Verify Play completed (explicitly unqueued)
+    require(events[0].at("operation") == "play", "event 0 op");
+    require(events[0].at("queued") == false, "play must be marked unqueued");
+    require(events[0].at("outcome") == "completed", "event 0 outcome");
+    require(events[0].at("queueWaitMs").get<double>() == 0.0, "play queueWaitMs");
+    require(!events[0].at("serverFirstPcmMs").is_null(), "play serverFirstPcmMs");
+    require(events[0].at("pcmFrames").get<std::uint64_t>() == 3, "play pcmFrames");
+
+    // Verify Play cancelled
+    require(events[1].at("operation") == "play" && events[1].at("outcome") == "cancelled", "event 1 play cancelled");
+
+    // Verify Save events: 1 cancelled, 2 completed, with second completed Save showing queueWaitMs > 40ms
+    int save_completed = 0, save_cancelled = 0;
+    double max_queue_wait = 0.0;
+    for (std::size_t i = 2; i < events.size(); ++i) {
+        require(events[i].at("operation") == "save", "save op");
+        require(events[i].at("queued") == true, "save queued flag");
+        const auto outcome = events[i].at("outcome").get<std::string>();
+        if (outcome == "cancelled") {
+            ++save_cancelled;
+        } else if (outcome == "completed") {
+            ++save_completed;
+            max_queue_wait = std::max(max_queue_wait, events[i].at("queueWaitMs").get<double>());
+            require(events[i].at("synthesisMs").get<double>() >= 50.0, "save synthesisMs");
+            require(!events[i].at("serverFirstPcmMs").is_null(), "save firstPcmMs");
+        }
+    }
+    require(save_completed == 2 && save_cancelled == 1, "save completed/cancelled counts");
+    require(max_queue_wait >= 40.0, "queued save under load must separate queueWaitMs from synthesisMs");
+}
 } // namespace
 
 int main() {
@@ -252,6 +392,7 @@ int main() {
         run_contract();
         run_cancellation();
         run_connection_admission();
+        run_timing_diagnostics();
         std::cout << "Gateway socket contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

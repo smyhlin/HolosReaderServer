@@ -20,6 +20,8 @@ If enabled, the additive [adaptive voice extension](adaptive-voice-parity.md) ad
 
 The initial HolosTTS configuration advertises `holos-uk`, 24,000 Hz and mono `pcm_s16le`. A server configured for Supertonic 3 advertises its selected preset such as `supertonic-3-F1` at 44,100 Hz. Use the advertised effective recipes in cache and session identity. They identify server model, assets, voice and relevant synthesis configuration. The reader also tracks speed, origin, book/chapter identity and its source-content fingerprint.
 
+The optional [private voice enrollment contract](private-voice-enrollment.md) defines the authenticated WAV, list and delete routes, and the per-operation voice recipes.
+
 ## HTTP framing and error handling
 
 The native gateway expects HTTP/1.1, a Host header, and one request per connection. Use UTF-8 JSON with `Content-Type: application/json` and a numeric `Content-Length` for submissions. Request streaming, request content encodings, pipelining, `Expect`, and browser `Origin` are unsupported. A proxy may accept newer HTTP versions from the client and use HTTP/1.1 upstream.

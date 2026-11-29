@@ -1,4 +1,5 @@
 #include "holos/gateway.hpp"
+#include <nlohmann/json.hpp>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -6,7 +7,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <iostream>
+#include <mutex>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -245,6 +248,215 @@ void run_cancellation() {
         require(truncated.find("private snippet") == std::string::npos, "private late exception");
     }
 }
+
+class DelayedFake final : public holos::Engine {
+public:
+    std::mutex mu;
+    std::condition_variable cv;
+    bool hold_first = false;
+    bool first_entered = false;
+    std::atomic_int pre_pcm_ms = 40;
+    std::string_view backend() const noexcept override { return "onnx-test"; }
+    holos::EngineResult synthesize(std::string_view text, float, holos::PcmSink& sink) override {
+        if (text == "FAIL_THIS_SAVE") return holos::EngineResult::failed;
+        if (text == "HOLD_FIRST_SAVE") {
+            std::unique_lock lock(mu);
+            first_entered = true;
+            cv.notify_all();
+            if (!cv.wait_for(lock, 5s, [&] { return !hold_first || sink.cancelled(); }))
+                return holos::EngineResult::failed;
+            if (sink.cancelled()) return holos::EngineResult::cancelled;
+        }
+        const auto ms = pre_pcm_ms.load();
+        for (int elapsed = 0; elapsed < ms; elapsed += 5) {
+            if (sink.cancelled()) return holos::EngineResult::cancelled;
+            std::this_thread::sleep_for(5ms);
+        }
+        if (!sink.send(std::array<std::int16_t, 4>{1, 2, 3, 4})) return holos::EngineResult::cancelled;
+        return holos::EngineResult::completed;
+    }
+};
+
+std::string json_body(const std::string& response) {
+    const auto sep = response.find("\r\n\r\n");
+    require(sep != std::string::npos, "http body separator");
+    return response.substr(sep + 4);
+}
+
+std::string delete_req(std::string_view path) {
+    return "DELETE " + std::string(path) + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " +
+           std::string(key) + "\r\nConnection: close\r\n\r\n";
+}
+
+void run_timing_diagnostics() {
+    // 1. Disabled by default: endpoint returns 404 and baseline behavior is preserved.
+    {
+        Server baseline;
+        auto disabled = Client(baseline.gateway.port(), req("/v1/diagnostics/timings")).rest();
+        status(disabled, 404);
+    }
+
+    // 2. Enabled: protected endpoint records Play, cancelled Play, Save, cancelled Save, and Save under load.
+    auto live = std::make_shared<Fake>();
+    auto offline = std::make_shared<DelayedFake>();
+    holos::AudioAddonEngines addons;
+    addons.timing_diagnostics = true;
+    holos::Gateway gateway("127.0.0.1", 0, key, live, offline, {}, std::move(addons));
+    std::thread worker([&] { gateway.serve(); });
+    struct Stop {
+        holos::Gateway& g;
+        std::thread& t;
+        ~Stop() { g.stop(); t.join(); }
+    } stop{gateway, worker};
+
+    // Auth protection check
+    auto unauth = Client(gateway.port(), req("/v1/diagnostics/timings", "", "")).rest();
+    status(unauth, 401);
+
+    // Successful Play
+    auto play_ok = Client(gateway.port(), req("/v1/synthesize", R"({"text":"SECRET_BOOK_TEXT_99"})")).rest();
+    status(play_ok, 200);
+
+    // Cancelled Play
+    live->mode = Fake::after;
+    {
+        Client c(gateway.port(), req("/v1/synthesize", R"({"text":"SECRET_CANCEL_TEXT"})"));
+        status(c.until("\r\n\r\n"), 200);
+        c.until(std::string_view("\xFE\xFF\r\n", 4));
+        counter(live->entered, 2);
+    }
+    counter(live->cancelled, 1);
+    std::this_thread::sleep_for(15ms);
+    live->mode = Fake::normal;
+
+    // 3. Lifetime regression: record a failed Save, delete the job (destroying Jobs::Job),
+    //    then read /v1/diagnostics/timings and verify the retained outcome is exact.
+    const std::string fail_payload = R"({"blocks":[{"id":1,"text":"FAIL_THIS_SAVE"}]})";
+    auto sf = Client(gateway.port(), req("/v1/jobs", fail_payload)).rest();
+    status(sf, 202);
+    auto jf = nlohmann::json::parse(json_body(sf)).at("id").get<std::string>();
+    for (int i = 0; i < 200; ++i) {
+        auto poll = Client(gateway.port(), req("/v1/jobs/" + jf)).rest();
+        status(poll, 200);
+        if (nlohmann::json::parse(json_body(poll)).at("state") == "failed") break;
+        std::this_thread::sleep_for(5ms);
+    }
+    status(Client(gateway.port(), delete_req("/v1/jobs/" + jf)).rest(), 202);
+    status(Client(gateway.port(), req("/v1/jobs/" + jf)).rest(), 404);
+    // Churn heap allocations to expose any dangling view into the deleted Job.
+    std::vector<std::string> churn(64, std::string(128, 'X'));
+    (void)churn;
+
+    // 4. Deterministic queued-job test: hold Job 1 in worker so Job 2 waits in queue >= 60ms,
+    //    and cancel Job 3 while queued (deleting it immediately).
+    {
+        std::lock_guard lock(offline->mu);
+        offline->hold_first = true;
+        offline->first_entered = false;
+    }
+    const std::string hold_payload = R"({"blocks":[{"id":1,"text":"HOLD_FIRST_SAVE"}]})";
+    const std::string save_payload = R"({"blocks":[{"id":1,"text":"SECRET_SAVE_TEXT"}]})";
+    auto s1 = Client(gateway.port(), req("/v1/jobs", hold_payload)).rest();
+    status(s1, 202);
+    auto j1 = nlohmann::json::parse(json_body(s1)).at("id").get<std::string>();
+    {
+        std::unique_lock lock(offline->mu);
+        require(offline->cv.wait_for(lock, 2s, [&] { return offline->first_entered; }), "job 1 entered worker");
+    }
+
+    auto s2 = Client(gateway.port(), req("/v1/jobs", save_payload)).rest();
+    status(s2, 202);
+    auto j2 = nlohmann::json::parse(json_body(s2)).at("id").get<std::string>();
+
+    auto s3 = Client(gateway.port(), req("/v1/jobs", save_payload)).rest();
+    status(s3, 202);
+    auto j3 = nlohmann::json::parse(json_body(s3)).at("id").get<std::string>();
+    status(Client(gateway.port(), delete_req("/v1/jobs/" + j3)).rest(), 202);
+    status(Client(gateway.port(), req("/v1/jobs/" + j3)).rest(), 404);
+
+    // Keep Job 2 deterministically queued for >= 60ms before releasing Job 1.
+    std::this_thread::sleep_for(65ms);
+    {
+        std::lock_guard lock(offline->mu);
+        offline->hold_first = false;
+    }
+    offline->cv.notify_all();
+
+    // Wait for Job 2 to finish, then delete both Job 1 and Job 2 before reading diagnostics.
+    for (int i = 0; i < 200; ++i) {
+        auto poll = Client(gateway.port(), req("/v1/jobs/" + j2)).rest();
+        status(poll, 200);
+        if (nlohmann::json::parse(json_body(poll)).at("state") == "ready") break;
+        std::this_thread::sleep_for(10ms);
+    }
+    status(Client(gateway.port(), delete_req("/v1/jobs/" + j1)).rest(), 202);
+    status(Client(gateway.port(), delete_req("/v1/jobs/" + j2)).rest(), 202);
+
+    auto diag_resp = Client(gateway.port(), req("/v1/diagnostics/timings")).rest();
+    status(diag_resp, 200);
+    const auto raw_diag = json_body(diag_resp);
+    // Privacy/sanitization check: no request text, voice IDs, job IDs, or bearer token.
+    require(raw_diag.find("SECRET_BOOK_TEXT_99") == std::string::npos, "leaked play text");
+    require(raw_diag.find("SECRET_SAVE_TEXT") == std::string::npos, "leaked save text");
+    require(raw_diag.find("FAIL_THIS_SAVE") == std::string::npos, "leaked failed save text");
+    require(raw_diag.find(std::string(key)) == std::string::npos, "leaked token");
+    require(raw_diag.find(jf) == std::string::npos && raw_diag.find(j1) == std::string::npos &&
+            raw_diag.find(j2) == std::string::npos && raw_diag.find(j3) == std::string::npos, "leaked job id");
+
+    const auto diag = nlohmann::json::parse(raw_diag);
+    require(diag.at("version") == 1, "diag version");
+    require(diag.at("clock") == "monotonic_steady_ms", "diag clock");
+    require(diag.at("firstPcmScope") == "server_pcm_callback_since_accept", "diag firstPcmScope");
+    require(diag.at("synthesisScope") == "play_engine_call_or_save_render_and_publish", "diag synthesisScope");
+    const auto& events = diag.at("events");
+    require(events.size() == 6, "expected 6 timing events");
+
+    // Event 0: Play completed (explicitly unqueued)
+    require(events[0].at("operation") == "play", "event 0 op");
+    require(events[0].at("queued") == false, "play must be marked unqueued");
+    require(events[0].at("outcome") == "completed", "event 0 outcome");
+    require(events[0].at("queueWaitMs").get<double>() == 0.0, "play queueWaitMs");
+    require(!events[0].at("serverFirstPcmMs").is_null(), "play serverFirstPcmMs");
+    require(events[0].at("pcmFrames").get<std::uint64_t>() == 3, "play pcmFrames");
+
+    // Event 1: Play cancelled
+    require(events[1].at("operation") == "play" && events[1].at("outcome") == "cancelled", "event 1 play cancelled");
+
+    // Event 2: Failed Save whose Jobs::Job was deleted before reading diagnostics
+    require(events[2].at("operation") == "save", "event 2 op");
+    require(events[2].at("queued") == true, "event 2 queued");
+    require(events[2].at("outcome") == "failed", "deleted failed save outcome must remain exact");
+    require(events[2].at("serverFirstPcmMs").is_null(), "failed save before PCM has null serverFirstPcmMs");
+
+    // Events 3..5: Cancelled queued Save + Job 1 + Job 2
+    int save_completed = 0, save_cancelled = 0;
+    std::vector<nlohmann::json> completed_saves;
+    for (std::size_t i = 3; i < events.size(); ++i) {
+        require(events[i].at("operation") == "save", "save op");
+        require(events[i].at("queued") == true, "save queued flag");
+        const auto outcome = events[i].at("outcome").get<std::string>();
+        if (outcome == "cancelled") {
+            ++save_cancelled;
+        } else if (outcome == "completed") {
+            ++save_completed;
+            completed_saves.push_back(events[i]);
+        }
+    }
+    require(save_completed == 2 && save_cancelled == 1, "save completed/cancelled counts");
+    const auto& job1_ev = completed_saves[0];
+    const auto& job2_ev = completed_saves[1];
+    // Job 1 entered worker immediately; Job 2 waited >= 60ms in queue behind Job 1, then ran >= 35ms synthesis.
+    require(job1_ev.at("queueWaitMs").get<double>() < job2_ev.at("queueWaitMs").get<double>(),
+            "queued job 2 must have larger queueWaitMs than job 1");
+    require(job2_ev.at("queueWaitMs").get<double>() >= 60.0, "deterministic queue wait >= 60ms");
+    require(job2_ev.at("synthesisMs").get<double>() >= 35.0, "job 2 synthesisMs >= 35ms");
+    // serverFirstPcmMs starts at job creation and includes queueWaitMs + pre-PCM synthesis delay.
+    require(job2_ev.at("serverFirstPcmMs").get<double>() >= job2_ev.at("queueWaitMs").get<double>() + 30.0,
+            "serverFirstPcmMs must include queueWaitMs plus pre-PCM synthesis");
+    require(job2_ev.at("totalMs").get<double>() >=
+            job2_ev.at("queueWaitMs").get<double>() + job2_ev.at("synthesisMs").get<double>() - 1.0,
+            "totalMs must cover queueWaitMs + synthesisMs");
+}
 } // namespace
 
 int main() {
@@ -252,6 +464,7 @@ int main() {
         run_contract();
         run_cancellation();
         run_connection_admission();
+        run_timing_diagnostics();
         std::cout << "Gateway socket contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

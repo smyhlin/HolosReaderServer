@@ -1,6 +1,7 @@
 #pragma once
 #include "chapter.hpp"
 #include "holos/gateway.hpp"
+#include "timing_diagnostics.hpp"
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
 #include "emotion_http.hpp"
 #endif
@@ -87,6 +88,13 @@ public:
         std::string state = "queued";
         std::string_view failure;
         size_t done = 0, total = 0;
+        Clock::time_point created_at{};
+        Clock::time_point enqueued_at{};
+        std::optional<Clock::time_point> first_pcm_at{};
+        Clock::duration queue_wait{};
+        Clock::duration synthesis_time{};
+        uint64_t timing_pcm_frames = 0;
+        bool timing_recorded = false;
         Clock::time_point ended{};
         ~Job() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
     };
@@ -94,6 +102,7 @@ public:
     std::mutex mutex;
 private:
     std::shared_ptr<Engine> engine_;
+    std::shared_ptr<TimingDiagnostics> timings_;
     std::filesystem::path root_;
     std::map<std::string, Handle> jobs_;
     std::deque<Handle> queue_;
@@ -101,6 +110,23 @@ private:
     bool stopping_ = false;
     uint64_t sequence_ = 0;
     std::thread worker_;
+    void record_job_timing(Job& job, TimingOutcome outcome, Clock::time_point ended) {
+        if (!timings_ || job.timing_recorded) return;
+        job.timing_recorded = true;
+        std::optional<double> first_pcm_ms;
+        if (job.first_pcm_at) first_pcm_ms = duration_ms(*job.first_pcm_at - job.created_at);
+        timings_->record(TimingEvent{
+            .operation = TimingOperation::save,
+            .queued = true,
+            .outcome = outcome,
+            .queue_wait_ms = duration_ms(job.queue_wait),
+            .server_first_pcm_ms = first_pcm_ms,
+            .synthesis_ms = duration_ms(job.synthesis_time),
+            .total_ms = duration_ms(ended - job.created_at),
+            .pcm_frames = job.timing_pcm_frames,
+            .sample_rate = job.rate,
+        });
+    }
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
     static void finish_pacing(Job& job) {
         using namespace research;
@@ -144,6 +170,8 @@ private:
             if (queue_.empty()) { cv_.wait_for(lock, std::chrono::minutes(1)); continue; }
             auto job = queue_.front();
             queue_.pop_front();
+            const auto chapter_started = timings_ ? Clock::now() : Clock::time_point{};
+            if (timings_) job->queue_wait += (chapter_started - job->enqueued_at);
             job->state = "rendering";
             lock.unlock();
             bool ok = false;
@@ -161,6 +189,10 @@ private:
                     const auto block_start = job->pcm_bytes;
                     failure = "synthesis_failed";
                     PcmSink sink([&]{ return job->cancel.load(); }, [&](auto pcm){
+                        if (timings_ && !pcm.empty()) {
+                            if (!job->first_pcm_at) job->first_pcm_at = Clock::now();
+                            job->timing_pcm_frames += pcm.size();
+                        }
                         if (pcm.size_bytes() > book_limit-job->pcm_bytes) {
                             failure = "output_limit";
                             throw std::runtime_error("book_limit");
@@ -236,7 +268,9 @@ private:
                     ok=true;
                 }
             } catch (...) {}
+            const auto chapter_ended = timings_ ? Clock::now() : Clock::time_point{};
             lock.lock();
+            if (timings_) job->synthesis_time += (chapter_ended - chapter_started);
             auto& chapter=job->chapters[job->completed_chapters];
             if (ok && !job->cancel) {
                 chapter.artifacts=std::move(artifacts);
@@ -244,6 +278,7 @@ private:
                 ++job->completed_chapters;
                 if (job->completed_chapters < job->chapters.size()) {
                     job->state="queued";
+                    if (timings_) job->enqueued_at = chapter_ended;
                     queue_.push_back(job);
                     continue;
                 }
@@ -277,10 +312,15 @@ private:
                 for (auto& pending:job->chapters) pending.blocks.clear();
             }
             job->ended = Clock::now();
+            const auto outcome = job->state == "ready"
+                ? TimingOutcome::completed
+                : (job->state == "cancelled" ? TimingOutcome::cancelled : TimingOutcome::failed);
+            record_job_timing(*job, outcome, job->ended);
         }
     }
 public:
-    explicit Jobs(std::shared_ptr<Engine> engine) : engine_(std::move(engine)) {
+    explicit Jobs(std::shared_ptr<Engine> engine, std::shared_ptr<TimingDiagnostics> timings = {})
+        : engine_(std::move(engine)), timings_(std::move(timings)) {
         auto pattern = (std::filesystem::temp_directory_path() / "holos-chapters-XXXXXX").string();
         if (!mkdtemp(pattern.data())) throw std::runtime_error("offline_storage");
         root_ = pattern;
@@ -323,6 +363,11 @@ public:
 #endif
         for (const auto& chapter:chapters) job->total+=chapter.blocks.size();
         job->chapters=std::move(chapters);
+        if (timings_) {
+            const auto now = Clock::now();
+            job->created_at = now;
+            job->enqueued_at = now;
+        }
         jobs_.emplace(id,job);
         queue_.push_back(job);
         cv_.notify_one();
@@ -332,9 +377,15 @@ public:
         auto it = jobs_.find(id);
         return it == jobs_.end() ? nullptr : it->second;
     }
+    size_t queue_depth() const noexcept { return queue_.size(); }
     void erase(const std::string& id, const Handle& job) {
         job->cancel = true;
         if (job->state == "rendering") return;
+        if (timings_ && job->state == "queued") {
+            const auto now = Clock::now();
+            job->queue_wait += (now - job->enqueued_at);
+            record_job_timing(*job, TimingOutcome::cancelled, now);
+        }
         std::erase(queue_,job);
         jobs_.erase(id);
     }

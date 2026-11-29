@@ -174,7 +174,8 @@ int main(int argc,char** argv) {
             port=env("HOLOS_PORT","8787"), backend=env("HOLOS_BACKEND","cpu"),
             threads=env("HOLOS_THREADS","4"), triton_url=env("HOLOS_TRITON_URL");
         bool probe=false, stress=env("HOLOS_STRESS","0")=="1", private_lan_http=false,
-             adaptive=env("HOLOS_ADAPTIVE_VOICES","0")=="1", flashsr=env("HOLOS_FLASHSR","0")=="1";
+             adaptive=env("HOLOS_ADAPTIVE_VOICES","0")=="1", flashsr=env("HOLOS_FLASHSR","0")=="1",
+             timing_diagnostics=env("HOLOS_TIMING_DIAGNOSTICS","0")=="1";
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
         std::string emotion_manifest;
 #endif
@@ -203,6 +204,7 @@ int main(int argc,char** argv) {
             if(arg=="--adaptive-voices") {adaptive=true;continue;}
             if(arg=="--stress") {stress=true;continue;}
             if(arg=="--allow-private-lan-http") {private_lan_http=true;continue;}
+            if(arg=="--timing-diagnostics") {timing_diagnostics=true;continue;}
             if(i+1>=argc) throw holos::RuntimeError("argument_requires_value");
             const std::string_view value=argv[++i];
             if(arg=="--assets") asset=value;
@@ -286,6 +288,7 @@ int main(int argc,char** argv) {
 #endif
         holos::AdaptiveEngines catalog;
         holos::AudioAddonEngines addons;
+        addons.timing_diagnostics = timing_diagnostics;
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
         const auto pacing_assets=env("HOLOS_EMOTION_ASSETS");
         if (!pacing_assets.empty()) {

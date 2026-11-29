@@ -631,6 +631,7 @@ std::optional<std::string> read_body(const Request& request, const Connection& w
 struct GatewayState {
     std::shared_ptr<Engine> engine;
     std::optional<Auth> auth;
+    std::shared_ptr<TimingDiagnostics> timings;
     std::unique_ptr<Jobs> jobs;
     VoiceCatalog adaptive_live, adaptive_offline, legacy_adaptive_live, legacy_adaptive_offline;
     VoiceCatalog mixed_live, mixed_offline, mixed_flash_live, mixed_flash_offline;
@@ -932,7 +933,22 @@ struct GatewayState {
                     if (!id.empty()) job=jobs->lookup(id);
                 }
             }
-            if (!job) return wire.error(503,"queue_full","Retry-After: 1\r\n");
+            if (!job) {
+                if (timings) {
+                    timings->record(TimingEvent{
+                        .operation = TimingOperation::save,
+                        .queued = true,
+                        .outcome = TimingOutcome::rejected_queue_full,
+                        .queue_wait_ms = 0.0,
+                        .server_first_pcm_ms = std::nullopt,
+                        .synthesis_ms = 0.0,
+                        .total_ms = 0.0,
+                        .pcm_frames = 0,
+                        .sample_rate = (selected_job_voice ? selected_job_voice : job_engine)->rate(),
+                    });
+                }
+                return wire.error(503,"queue_full","Retry-After: 1\r\n");
+            }
             if (job->fingerprint!=fingerprint) return wire.error(409,"job_id_conflict");
             return wire.json(202,submit_receipt(id,*job).dump());
         }
@@ -1278,6 +1294,16 @@ struct GatewayState {
 #endif
             return wire.json(200,result.dump());
         }
+        if (request.path == "/v1/diagnostics/timings" && request.method == "GET") {
+            if (!timings) return wire.error(404, "not_found");
+            std::size_t depth = 0;
+            if (jobs) {
+                std::lock_guard lock(jobs->mutex);
+                depth = jobs->queue_depth();
+            }
+            const int active_play = running.test(std::memory_order_relaxed) ? 1 : 0;
+            return wire.json(200, timings->snapshot(active_play, depth).dump());
+        }
         if (request.path == "/v1/voices" && request.method == "GET") {
             nlohmann::json voice{{"id",engine->voice()},{"language","uk-UA"},{"sample_rate",engine->rate()},
                                  {"format","pcm_s16le"},{"channels",1}};
@@ -1299,18 +1325,40 @@ struct GatewayState {
         catch (const StaleRecipe&) { return wire.error(412,"recipe_changed"); }
         catch (const InvalidPreparedText&) { return wire.error(422,"invalid_prepared_text"); }
         catch (...) { return wire.error(400,"invalid_synthesis_request"); }
-        if (running.test_and_set(std::memory_order_acquire))
+        const auto accepted_at = timings ? clock_type::now() : clock_type::time_point{};
+        if (running.test_and_set(std::memory_order_acquire)) {
+            if (timings) {
+                timings->record(TimingEvent{
+                    .operation = TimingOperation::play,
+                    .queued = false,
+                    .outcome = TimingOutcome::rejected_busy,
+                    .queue_wait_ms = 0.0,
+                    .server_first_pcm_ms = std::nullopt,
+                    .synthesis_ms = 0.0,
+                    .total_ms = duration_ms(clock_type::now() - accepted_at),
+                    .pcm_frames = 0,
+                    .sample_rate = parsed->engine->rate(),
+                });
+            }
             return wire.error(503, "synthesis_busy", "Retry-After: 1\r\n");
+        }
         struct ReleaseSlot {
             std::atomic_flag& flag;
             ~ReleaseSlot() { flag.clear(std::memory_order_release); }
         } release{running};
+        const auto synth_started_at = timings ? clock_type::now() : clock_type::time_point{};
+        std::optional<clock_type::time_point> first_pcm_at;
+        std::uint64_t pcm_frames = 0;
         bool started = false, failed = false;
         PcmSink sink([&] { return stopped.load(std::memory_order_acquire) || wire.cancelled(); },
             [&](std::span<const std::int16_t> samples) {
                 if (failed || samples.empty() || samples.size() > max_samples) {
                     failed = true;
                     return false;
+                }
+                if (timings) {
+                    if (!first_pcm_at) first_pcm_at = clock_type::now();
+                    pcm_frames += samples.size();
                 }
                 if (!started) {
                     started = true;
@@ -1350,12 +1398,35 @@ struct GatewayState {
         } catch (...) {
             // An adapter exception may contain book text; never log it.
         }
-        if (sink.cancelled() || result == EngineResult::cancelled) return;
+        const auto record_play = [&](TimingOutcome outcome) {
+            if (!timings) return;
+            const auto ended = clock_type::now();
+            std::optional<double> first_pcm_ms;
+            if (first_pcm_at) first_pcm_ms = duration_ms(*first_pcm_at - accepted_at);
+            timings->record(TimingEvent{
+                .operation = TimingOperation::play,
+                .queued = false,
+                .outcome = outcome,
+                .queue_wait_ms = 0.0,
+                .server_first_pcm_ms = first_pcm_ms,
+                .synthesis_ms = duration_ms(ended - synth_started_at),
+                .total_ms = duration_ms(ended - accepted_at),
+                .pcm_frames = pcm_frames,
+                .sample_rate = parsed->engine->rate(),
+            });
+        };
+        if (sink.cancelled() || result == EngineResult::cancelled) {
+            record_play(TimingOutcome::cancelled);
+            return;
+        }
         if (failed || result != EngineResult::completed) {
+            record_play(TimingOutcome::failed);
             if (!started) wire.error(500, "synthesis_failed");
         } else if (started) {
+            record_play(TimingOutcome::completed);
             wire.write("0\r\n\r\n");
         } else {
+            record_play(TimingOutcome::no_speech);
             wire.error(422, "no_speech");
         }
     }
@@ -1474,7 +1545,8 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
     }
     if (!state_->auth && (!state_->adaptive_offline.empty() || state_->addons.flash_offline))
         throw std::invalid_argument("optional jobs require auth");
-    if (offline && state_->auth) state_->jobs = std::make_unique<Jobs>(std::move(offline));
+    if (state_->addons.timing_diagnostics) state_->timings = std::make_shared<TimingDiagnostics>();
+    if (offline && state_->auth) state_->jobs = std::make_unique<Jobs>(std::move(offline), state_->timings);
     Fd fd(::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     if (fd.get() < 0) throw std::system_error(errno, std::generic_category(), "socket setup failed");
     int yes = 1;

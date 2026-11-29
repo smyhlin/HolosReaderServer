@@ -7,9 +7,11 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <deque>
 #include <unordered_map>
 #include <mutex>
 #include <optional>
+#include <numeric>
 
 namespace holos {
 namespace {
@@ -55,20 +57,26 @@ std::vector<Tensor> run(Runtime& r,Stage s,const Inputs& inputs,
     return result;
 }
 }
+std::span<const HolosPreset> holos_presets() {
+    static constexpr HolosPreset presets[]{HolosPreset{0}, HolosPreset{1}, HolosPreset{3}, HolosPreset{11}, HolosPreset{12}, HolosPreset{16}, HolosPreset{17}, HolosPreset{18}, HolosPreset{21}, HolosPreset{24}, HolosPreset{26}, HolosPreset{29}, HolosPreset{30}, HolosPreset{34}, HolosPreset{35}, HolosPreset{36}, HolosPreset{37}, HolosPreset{42}, HolosPreset::speaker43, HolosPreset{53}, HolosPreset{56}, HolosPreset{59}, HolosPreset{67}, HolosPreset{69}, HolosPreset{78}, HolosPreset::speaker84, HolosPreset::haska};
+    return presets;
+}
+
 struct SpeechModel::State {
     std::mutex lock;
     std::unique_ptr<Runtime> runtime;
     std::unordered_map<char32_t,std::int64_t> ids;
-    Tensor voice;
-    std::optional<Tensor> alternate;
+    std::unordered_map<HolosPreset,Tensor> voices;
     std::unique_ptr<frontend::StressDictionary> stress;
     bool fixed_width=false;
+    bool prepared_phrases=false;
 };
 SpeechModel::SpeechModel(const std::filesystem::path& assets,std::unique_ptr<Runtime> runtime,
-                         bool fixed_width,bool use_stress,bool load_adaptive)
+                         bool fixed_width,bool use_stress,bool load_adaptive,bool load_all)
 :state_(std::make_unique<State>()) {
     state_->runtime=std::move(runtime);
     state_->fixed_width=fixed_width;
+    state_->prepared_phrases=load_all;
     const auto manifest=checked_asset(assets,"holos_onnx.json");
     const auto m=nlohmann::json::parse(manifest,nullptr,false);
     if(m.is_discarded()||m.at("format")!="holos-onnx"||m.at("format_version")!=2
@@ -93,8 +101,11 @@ SpeechModel::SpeechModel(const std::filesystem::path& assets,std::unique_ptr<Run
         }
         return Tensor{{1,256},std::move(voice)};
     };
-    state_->voice=load_voice("speaker-84.f32le");
-    if(load_adaptive) state_->alternate=load_voice("speaker-43.f32le");
+    for (const auto preset : holos_presets()) {
+        if (load_all || preset==HolosPreset::speaker84 || (load_adaptive && preset==HolosPreset::speaker43)) {
+            state_->voices.emplace(preset,load_voice("speaker-"+std::to_string(static_cast<int>(preset))+".f32le"));
+        }
+    }
     if(use_stress) {
         verify_asset(assets,"stress.native.tsv");
         state_->stress=std::make_unique<frontend::StressDictionary>(assets/"stress.native.tsv");
@@ -135,17 +146,42 @@ void SpeechModel::render_float_impl(std::string_view text,float speed,const Canc
     auto& state=*state_;
     std::lock_guard lock(state.lock); // Triton and ORT sessions are reused per instance
     auto& r=*state.runtime;
-    if (preset!=HolosPreset::speaker84 && !state.alternate)
-        throw RuntimeError("voice_not_loaded");
-    const auto& voice=preset==HolosPreset::speaker84 ? state.voice : *state.alternate;
+    const auto selected=state.voices.find(preset);
+    if (selected==state.voices.end()) throw RuntimeError("voice_not_loaded");
+    const auto& voice=selected->second;
     bool emitted=false;
-    for(const auto& [span,gap]:frontend::speech_spans(prepared ? std::string(text) : frontend::spell_literal_digits(text))) {
+    const bool long_phrases=prepared && state.prepared_phrases;
+    const auto limit=long_phrases
+        ? static_cast<std::size_t>(std::clamp(static_cast<int>(180.f*std::clamp(speed,.6f,1.5f)),90,220))
+        : std::size_t{100};
+    auto spans=frontend::speech_spans(prepared ? std::string(text) : frontend::spell_literal_digits(text),limit,long_phrases);
+    struct Phrase { std::string text; bool gap; std::size_t limit; };
+    std::deque<Phrase> pending;
+    for (auto& [text,gap]:spans) pending.push_back({std::move(text),gap,limit});
+    while (!pending.empty()) {
+        auto [span,gap,bound]=std::move(pending.front());
+        pending.pop_front();
+        const auto shorten=[&] {
+            if (!long_phrases || bound<=50) return false;
+            const auto smaller=std::max(std::size_t{50},bound/2);
+            auto pieces=frontend::speech_spans(span,smaller,true);
+            if (pieces.size()==1) {
+                pending.push_front({std::move(pieces.front().first),gap,smaller});
+            } else {
+                for (auto it=pieces.rbegin();it!=pieces.rend();++it)
+                    pending.push_front({std::move(it->first),it->second||gap,smaller});
+            }
+            return !pieces.empty();
+        };
         if(stop()) return;
         if(!frontend::contains_ukrainian(span)) continue;
         const auto stressed = state.stress ? state.stress->apply(span) : span;
         auto tokens=frontend::encode_with_boundaries(frontend::ipa(stressed),state.ids);
         if(tokens.size()<=2) continue;
-        if(tokens.size()>MAX_TOKENS) throw RuntimeError("too_many_model_tokens");
+        if(tokens.size()>MAX_TOKENS) {
+            if (shorten()) continue;
+            throw RuntimeError("too_many_model_tokens");
+        }
         const auto length=static_cast<std::int64_t>(tokens.size());
         const auto enc=run(r,Stage::encoder,
              {{"tokens",{{1,length},std::move(tokens)}},{"voice",voice},{"speed",{{1},F32{speed}}}},
@@ -155,6 +191,8 @@ void SpeechModel::render_float_impl(std::string_view text,float speed,const Canc
         const auto* durations=std::get_if<I64>(&enc[2].values);
         if(!durations||enc[2].shape!=I64{1,length}||durations->size()!=static_cast<std::size_t>(length))
             throw RuntimeError("invalid_model_durations");
+        if (long_phrases && std::accumulate(durations->begin(),durations->end(),std::int64_t{0})>MAX_FRAMES && shorten())
+            continue;
         const auto align=alignment(*durations);
         const auto frames=static_cast<int>(align.size());
         auto skip=std::max(0,static_cast<int>((*durations)[0])*STEP-MARGIN);

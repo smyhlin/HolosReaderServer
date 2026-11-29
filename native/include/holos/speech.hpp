@@ -4,14 +4,15 @@
 #include <functional>
 #include <memory>
 namespace holos {
-enum class HolosPreset { speaker84, speaker43 };
+enum class HolosPreset : int { speaker84=84, speaker43=43, haska=100 };
+std::span<const HolosPreset> holos_presets();
 class SpeechModel {
 public:
     using Cancel = std::function<bool()>;
     using FloatEmit = std::function<bool(std::span<const float>)>;
     using Emit = std::function<bool(std::span<const std::int16_t>)>;
     SpeechModel(const std::filesystem::path& assets,std::unique_ptr<Runtime> runtime,
-                bool fixed_width,bool use_stress,bool load_adaptive=false);
+                bool fixed_width,bool use_stress,bool load_adaptive=false,bool load_all=false);
     ~SpeechModel();
     SpeechModel(const SpeechModel&)=delete;
     void render(std::string_view text,float speed,const Cancel&,const Emit&,bool prepared=false,

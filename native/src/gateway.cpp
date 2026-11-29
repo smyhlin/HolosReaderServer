@@ -270,7 +270,7 @@ std::string sha256(std::string_view bytes) {
 
 VoiceCatalog make_voice_catalog(const std::shared_ptr<Engine>& primary, VoiceCatalog others) {
     if (others.empty()) return {};
-    if (!primary || others.size()>15) throw std::invalid_argument("invalid adaptive voice catalog");
+    if (!primary || others.size()>31) throw std::invalid_argument("invalid adaptive voice catalog");
     others.push_back(primary);
     std::set<std::string_view> voices, recipes;
     for (const auto& selected:others) {

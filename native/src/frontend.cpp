@@ -26,7 +26,6 @@ using std::string_view;
 #include "ipa_rules.inc"
 
 constexpr std::size_t max_input_bytes = 64 * 1024;
-constexpr std::size_t max_span = 100;
 constexpr std::uintmax_t max_dictionary = 160 * 1024 * 1024;
 constexpr UChar32 acute = 0x0301;
 constexpr std::u32string_view uk_vowels = U"аеєиіїоуюяАЕЄИІЇОУЮЯ";
@@ -292,7 +291,7 @@ bool contains_ukrainian(string_view text) {
     return found;
 }
 
-std::vector<std::pair<std::string, bool>> speech_spans(string_view text) {
+std::vector<std::pair<std::string, bool>> speech_spans(string_view text, std::size_t limit, bool prepared) {
     auto unicode = from_utf8(text);
     unicode.findAndReplace(UnicodeString(u"\r\n"), UnicodeString(u"\n"));
     unicode.findAndReplace(UnicodeString(u"\r"), UnicodeString(u"\n"));
@@ -307,6 +306,7 @@ std::vector<std::pair<std::string, bool>> speech_spans(string_view text) {
         }
     };
     for (int32_t idx = 0; idx < unicode.length();) {
+        const auto word_start = idx;
         decltype(idx) word_end = idx;
         while (word_end < unicode.length() && !whitespace(unicode.char32At(word_end))) {
             word_end += U16_LENGTH(unicode.char32At(word_end));
@@ -315,12 +315,12 @@ std::vector<std::pair<std::string, bool>> speech_spans(string_view text) {
         while (idx < word_end) {
             auto piece_start = idx;
             size_t piece_points = 0;
-            while (idx < word_end && piece_points < max_span) {
+            while (idx < word_end && piece_points < limit) {
                 last = unicode.char32At(idx);
                 idx += U16_LENGTH(last);
                 ++piece_points;
             }
-            if (line_points + (line_points != 0) + piece_points > max_span) {
+            if (line_points + (line_points != 0) + piece_points > limit) {
                 flush();
             }
             if (line_points != 0) {
@@ -330,9 +330,23 @@ std::vector<std::pair<std::string, bool>> speech_spans(string_view text) {
             line.append(unicode, piece_start, idx - piece_start);
             line_points += piece_points;
         }
-        if (end_sentence(last)) {
-            flush();
+        if (prepared) {
+            auto terminal = word_end;
+            while (terminal > word_start) {
+                const auto ch=unicode.char32At(terminal-1);
+                if (ch!=U'»' && ch!=U'”' && ch!=U')' && ch!=U']' && ch!=U'"') break;
+                --terminal;
+            }
+            if (terminal > word_start) last=unicode.char32At(terminal-1);
+            // A single-letter initial and common abbreviations stay with the next word.
+            if (last==U'.' && terminal>word_start) {
+                auto token=unicode.tempSubStringBetween(word_start,terminal-1);
+                token.toLower();
+                if (token.countChar32()==1 || token==UnicodeString(u"ім") || token==UnicodeString(u"вул")
+                    || token==UnicodeString(u"рис") || token==UnicodeString(u"ст")) last=0;
+            }
         }
+        if (end_sentence(last)) flush();
         for (; idx < unicode.length() && whitespace(unicode.char32At(idx));) {
             if (unicode.charAt(idx) == u'\n' && unicode.charAt(idx + 1) == u'\n') {
                 flush();

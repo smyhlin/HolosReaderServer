@@ -71,6 +71,13 @@ int main(int argc, char** argv) {
         for (int n = 0; n < 220; ++n) {
             long_word += "а";
         }
+        const auto contextual = speech_spans("Пані Г. сказала: «Місто прокинулося!» Мандрівники пішли далі.",180,true);
+        require(contextual.size()==2 && contextual.front().first.find("сказала")!=std::string::npos,
+                "Prepared span split a Ukrainian initial or joined two complete sentences");
+        const auto phrase = std::string("Вона довго дивилася в темне вікно і думала про теплий вечір, ") +
+                            "а потім повернулася до великого столу, щоб продовжити розмову.";
+        require(speech_spans(phrase).size()>1 && speech_spans(phrase,180,true).size()==1,
+                "Prepared contextual phrase was split at the legacy length");
         const auto long_spans = speech_spans(long_word);
         require(long_spans.size() == 3 && long_spans[0].first.size() == 200
                     && long_spans[2].first.size() == 40, "scalar limit not honored");

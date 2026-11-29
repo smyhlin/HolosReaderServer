@@ -250,6 +250,9 @@ int main(int argc,char** argv) {
         bool jobs=env("HOLOS_OFFLINE","0")=="1";
         if(jobs && token.empty()) throw holos::RuntimeError("offline_token_required");
         auto model=env("HOLOS_MODEL","holos");
+        const auto supertonic_assets=env("HOLOS_SUPERTONIC_ASSETS");
+        if (!supertonic_assets.empty() && (model!="holos" || !adaptive || !jobs))
+            throw holos::RuntimeError("supertonic_catalog_requires_adaptive_holos_with_jobs");
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
         std::optional<holos::research::LocalEmotionManifest> local_emotion;
         std::optional<holos::research::LocalEmotionResources> emotion_resources;
@@ -321,6 +324,12 @@ int main(int argc,char** argv) {
                 }
             };
             add_voices(live_model,catalog.live);
+            auto register_supertonic=[&](auto& voices,unsigned threads) {
+                if (supertonic_assets.empty()) return;
+                auto presets=holos::open_supertonic_presets(supertonic_assets,lib,threads);
+                voices.insert(voices.end(),presets.begin(),presets.end());
+            };
+            register_supertonic(catalog.live,thread_count);
             auto make_flash=[&](const std::shared_ptr<holos::SpeechModel>& model, auto& flash_catalog) {
                 auto processor=std::make_shared<holos::FlashSr>(asset,lib);
                 auto up=std::make_shared<HolosEngine>(model,holos::HolosPreset::speaker84,false,false,processor,all_voices);
@@ -336,6 +345,7 @@ int main(int argc,char** argv) {
                 auto primary=std::make_shared<HolosEngine>(jobs_model,holos::HolosPreset::speaker84,false,stress,nullptr,all_voices);
                 if (adaptive) primary->probe(false);
                 add_voices(jobs_model,catalog.offline);
+                register_supertonic(catalog.offline,1);
                 if (flashsr) addons.flash_offline=make_flash(jobs_model,addons.flash_adaptive.offline);
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
                 if(local_emotion) {

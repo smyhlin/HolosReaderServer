@@ -145,3 +145,9 @@ The image listens on all interfaces inside the container. The example limits hos
 ## Optional Emotion Pacing
 
 The [operator-local profile](emotion-operator-local-profile.md) can expose the same prepared-block classifier for live and saved narration when the operator provisions the pinned model and tokenizer with reviewed terms. The configuration is off by default. A failed optional profile leaves ordinary synthesis available and excludes Emotion from capabilities.
+
+### Serve Holos and Supertonic from the same endpoint
+
+Stage all ten pinned Supertonic styles, `F1`–`F5` and `M1`–`M5`, in the Supertonic bundle. With Holos adaptive narration and offline jobs enabled, set `HOLOS_SUPERTONIC_ASSETS` to that separate directory. For containers, mount it read-only and use its in-container path for the variable. Each operation shares its Supertonic model sessions across the ten styles.
+
+Holos uses 24 kHz PCM and supports a 48 kHz FlashSR profile. Supertonic uses its original 44.1 kHz PCM. The app negotiates one compatible family for a narration plan and all segments of a saved job. Existing clients can continue to use the Holos catalog and its original job recipe. Clients that understand `preparedVoiceCatalog` can also select Supertonic for Play and Save Audio.

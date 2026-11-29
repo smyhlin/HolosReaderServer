@@ -270,12 +270,11 @@ std::string sha256(std::string_view bytes) {
 
 VoiceCatalog make_voice_catalog(const std::shared_ptr<Engine>& primary, VoiceCatalog others) {
     if (others.empty()) return {};
-    if (!primary || others.size()>31) throw std::invalid_argument("invalid adaptive voice catalog");
+    if (!primary || others.size()>47) throw std::invalid_argument("invalid adaptive voice catalog");
     others.push_back(primary);
     std::set<std::string_view> voices, recipes;
     for (const auto& selected:others) {
-        if (!selected || selected->rate()<=0 || selected->rate()!=primary->rate() ||
-            selected->model_id()!=primary->model_id() || !selected->supports_prepared_text() ||
+        if (!selected || selected->rate()<=0 || !selected->supports_prepared_text() ||
             !valid_adaptive_id(selected->voice()) || !valid_adaptive_id(selected->recipe()) ||
             !valid_adaptive_id(selected->model_id()) || !valid_adaptive_id(selected->backend()) ||
             !voices.insert(selected->voice()).second ||
@@ -336,12 +335,24 @@ VoiceCatalog make_flash_adaptive(const VoiceCatalog& dry,const EngineHandle& fla
         return {};
     }
     auto enhanced=make_voice_catalog(flash_primary,std::move(others));
-    if (enhanced.size()!=dry.size()) throw std::invalid_argument("flashsr adaptive catalog is incomplete");
+    const auto dry_primary=std::find_if(dry.begin(),dry.end(),[&](const auto& voice) {
+        return voice->voice()==flash_primary->voice();
+    });
+    if (dry_primary==dry.end()) throw std::invalid_argument("flashsr primary has no matching dry profile");
+    const auto expected=std::count_if(dry.begin(),dry.end(),[&](const auto& voice) {
+        return voice->rate()==(*dry_primary)->rate() && voice->model_id()==(*dry_primary)->model_id() &&
+               voice->backend()==(*dry_primary)->backend();
+    });
+    if (enhanced.size()!=static_cast<std::size_t>(expected))
+        throw std::invalid_argument("flashsr adaptive catalog is incomplete");
     std::set<std::string_view> dry_recipes;
     for (const auto& e:dry) dry_recipes.insert(e->recipe());
-    for (std::size_t i=0;i<enhanced.size();++i) {
-        check_addon_catalog(dry[i],enhanced[i]);
-        if (dry_recipes.contains(enhanced[i]->recipe()))
+    for (const auto& voice:enhanced) {
+        const auto matching=std::find_if(dry.begin(),dry.end(),[&](const auto& entry) {
+            return entry->voice()==voice->voice();
+        });
+        check_addon_catalog(matching==dry.end() ? nullptr : *matching,voice);
+        if (dry_recipes.contains(voice->recipe()))
             throw std::invalid_argument("flashsr adaptive recipe overlaps dry catalog");
     }
     return enhanced;
@@ -534,9 +545,10 @@ struct GatewayState {
     std::shared_ptr<Engine> engine;
     std::optional<Auth> auth;
     std::unique_ptr<Jobs> jobs;
-    VoiceCatalog adaptive_live, adaptive_offline, flash_adaptive_live, flash_adaptive_offline;
+    VoiceCatalog adaptive_live, adaptive_offline, legacy_adaptive_live, legacy_adaptive_offline;
+    VoiceCatalog flash_adaptive_live, flash_adaptive_offline;
     AudioAddonEngines addons;
-    std::string adaptive_offline_recipe, flash_adaptive_offline_recipe;
+    std::string adaptive_offline_recipe, legacy_adaptive_offline_recipe, flash_adaptive_offline_recipe;
 
     static void add_job_options(nlohmann::json& receipt,const Jobs::Job& job) {
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
@@ -592,6 +604,8 @@ struct GatewayState {
             auto job_engine=jobs->engine_handle();
             std::string recipe(job_engine->recipe()), voice_plan;
             double speed=1.0;
+            EngineHandle selected_job_voice;
+            const VoiceCatalog* job_catalog=nullptr;
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
             std::shared_ptr<research::PacingJob> pacing;
 #endif
@@ -636,8 +650,11 @@ struct GatewayState {
                     if (adaptive) {
                         if (!keyed || !book) throw InvalidPayload{};
                         if (flashsr && flash_adaptive_offline.empty()) throw UnsupportedAudioAddon{};
-                        require_adaptive(config,flashsr ? flash_adaptive_offline : adaptive_offline);
-                        recipe=flashsr ? flash_adaptive_offline_recipe : adaptive_offline_recipe;
+                        const bool legacy=!flashsr && !legacy_adaptive_offline.empty() &&
+                            config.at("recipe")==legacy_adaptive_offline_recipe;
+                        job_catalog=flashsr ? &flash_adaptive_offline : legacy ? &legacy_adaptive_offline : &adaptive_offline;
+                        require_adaptive(config,*job_catalog);
+                        recipe=flashsr ? flash_adaptive_offline_recipe : legacy ? legacy_adaptive_offline_recipe : adaptive_offline_recipe;
                     }
                     if (config.at("recipe").get<std::string_view>()!=recipe) throw StaleRecipe{};
                     auto candidate=config.at("speed").get<double>();
@@ -659,6 +676,12 @@ struct GatewayState {
                         if (!chapter.blocks.empty() && block_id<=chapter.blocks.back().id) throw InvalidPayload{};
                         Block block{block_id,{}};
                         auto add_segment=[&](const Json& text,const std::shared_ptr<Engine>& selected) {
+                            if (adaptive) {
+                                if (!selected_job_voice) selected_job_voice=selected;
+                                if (selected->rate()!=selected_job_voice->rate() ||
+                                    selected->model_id()!=selected_job_voice->model_id())
+                                    throw UnsupportedAdaptiveVoice{};
+                            }
                             block.segments.push_back({checked_text(text.get<std::string>(),*selected,prepared),selected});
                         };
                         if (row.contains("text")) {
@@ -670,7 +693,7 @@ struct GatewayState {
                             for (const auto& segment:segments) {
                                 if (adaptive) {
                                     if (!segment.is_object() || segment.size()!=3) throw InvalidPayload{};
-                                    add_segment(segment.at("text"),select_voice(segment,flashsr ? flash_adaptive_offline : adaptive_offline));
+                                    add_segment(segment.at("text"),select_voice(segment,*job_catalog));
                                 } else add_segment(segment,job_engine);
                             }
                         }
@@ -716,7 +739,7 @@ struct GatewayState {
                 if (job) id=key;
                 else {
                     id=jobs->create(std::move(chapters),book,speed,prepared,key,fingerprint,std::move(recipe),
-                                    std::move(voice_plan),job_engine->rate(),flashsr
+                                    std::move(voice_plan),(selected_job_voice ? selected_job_voice : job_engine)->rate(),flashsr
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
                                     ,std::move(pacing)
 #endif
@@ -963,9 +986,17 @@ struct GatewayState {
                     }
                     return result;
                 };
-                result["adaptiveVoices"]={{"version",1},{"live",adaptive_descriptors(adaptive_live)},
-                    {"offline",adaptive_descriptors(adaptive_offline)}};
-                if (!adaptive_offline.empty()) result["adaptiveVoices"]["offlineRecipe"]=adaptive_offline_recipe;
+                auto describe_catalog=[&](const VoiceCatalog& live,const VoiceCatalog& offline,const auto& recipe) {
+                    Json descriptor{{"version",1},{"live",adaptive_descriptors(live)},{"offline",adaptive_descriptors(offline)}};
+                    if (!recipe.empty()) descriptor["offlineRecipe"]=recipe;
+                    return descriptor;
+                };
+                const bool extended=!legacy_adaptive_live.empty();
+                result["adaptiveVoices"]=extended
+                    ? describe_catalog(legacy_adaptive_live,legacy_adaptive_offline,legacy_adaptive_offline_recipe)
+                    : describe_catalog(adaptive_live,adaptive_offline,adaptive_offline_recipe);
+                if (extended)
+                    result["preparedVoiceCatalog"]=describe_catalog(adaptive_live,adaptive_offline,adaptive_offline_recipe);
                 if (!flash_adaptive_live.empty() || !flash_adaptive_offline.empty()) {
                     Json combined{{"addons",{flashsr_addon_id}},{"live",adaptive_descriptors(flash_adaptive_live)},
                                   {"offline",adaptive_descriptors(flash_adaptive_offline)}};
@@ -1086,6 +1117,20 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
     state_->adaptive_live=make_voice_catalog(engine,std::move(adaptive.live));
     state_->adaptive_offline=make_voice_catalog(offline,std::move(adaptive.offline));
     state_->adaptive_offline_recipe=adaptive_recipe(state_->adaptive_offline);
+    const auto legacy_catalog=[](const VoiceCatalog& catalog,const EngineHandle& primary) {
+        VoiceCatalog legacy;
+        if (primary) {
+            std::copy_if(catalog.begin(),catalog.end(),std::back_inserter(legacy),[&](const auto& voice) {
+                return voice->rate()==primary->rate() && voice->model_id()==primary->model_id();
+            });
+        }
+        return legacy;
+    };
+    if (const auto legacy=legacy_catalog(state_->adaptive_live,engine); legacy.size()!=state_->adaptive_live.size()) {
+        state_->legacy_adaptive_live=legacy;
+        state_->legacy_adaptive_offline=legacy_catalog(state_->adaptive_offline,offline);
+        state_->legacy_adaptive_offline_recipe=adaptive_recipe(state_->legacy_adaptive_offline);
+    }
     check_addon_catalog(engine,addons.flash_live);
     check_addon_catalog(offline,addons.flash_offline);
     state_->flash_adaptive_live=make_flash_adaptive(state_->adaptive_live,addons.flash_live,std::move(addons.flash_adaptive.live));

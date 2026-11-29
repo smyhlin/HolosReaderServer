@@ -1,0 +1,192 @@
+// MIT port of patriotyk/HolosTTS ONNX streaming; see LICENSE-HolosTTS.txt.
+#include "holos/speech.hpp"
+#include "holos/assets.hpp"
+#include "frontend.hpp"
+#include <nlohmann/json.hpp>
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <limits>
+#include <unordered_map>
+#include <mutex>
+#include <optional>
+
+namespace holos {
+namespace {
+constexpr int SAMPLE_RATE = 24000, STEP = 600, MAX_FRAMES = 1000, MAX_TOKENS = 512;
+constexpr int CHUNK = 40, CONTEXT = 20, MARGIN = SAMPLE_RATE/100, FADE = SAMPLE_RATE/200;
+static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float)==4);
+std::optional<char32_t> symbol(std::string_view text) {
+    if(text.empty()) return std::nullopt;
+    const auto k=static_cast<unsigned char>(text[0]);
+    const std::size_t n = k<0x80 ? 1 : k<0xe0 ? 2 : k<0xf0 ? 3 : 4;
+    if(text.size()!=n) return std::nullopt;
+    char32_t cp = k & (n==1 ? 127 : (1u<<(7-n))-1);
+    for(std::size_t i=1;i<n;++i) cp=(cp<<6) | (static_cast<unsigned char>(text[i])&63);
+    return cp; // String is decoded by the JSON library and digest-pinned.
+}
+const F32& float_data(const Tensor& x, const I64& shape) {
+    const auto* f=std::get_if<F32>(&x.values);
+    std::size_t n=1;
+    for(auto d:shape) n*=static_cast<std::size_t>(d); // established bounds
+    if(!f||x.shape!=shape||f->size()!=n||
+       !std::ranges::all_of(*f,[](float v){return std::isfinite(v);}))
+        throw RuntimeError("invalid_model_tensor");
+    return *f;
+}
+I64 alignment(const I64& durations) {
+    I64 result;
+    for(std::size_t i=0;i<durations.size();++i) {
+        const auto d=durations[i];
+        if(d<0||d>MAX_FRAMES-static_cast<std::int64_t>(result.size()))
+            throw RuntimeError("invalid_model_duration");
+        result.resize(result.size()+static_cast<std::size_t>(d),static_cast<std::int64_t>(i));
+    }
+    if(result.empty()) throw RuntimeError("empty_model_duration");
+    return result;
+}
+template<typename T> std::vector<T> slice(const std::vector<T>& v,int a,int b) {
+    return {v.begin()+a,v.begin()+b};
+}
+std::vector<Tensor> run(Runtime& r,Stage s,const Inputs& inputs,
+                        std::initializer_list<std::string_view> outputs) {
+    auto result=r.infer(s,inputs,{outputs.begin(),outputs.size()});
+    if(result.size()!=outputs.size()) throw RuntimeError("missing_model_output");
+    return result;
+}
+}
+struct SpeechModel::State {
+    std::mutex lock;
+    std::unique_ptr<Runtime> runtime;
+    std::unordered_map<char32_t,std::int64_t> ids;
+    Tensor voice;
+    std::optional<Tensor> alternate;
+    std::unique_ptr<frontend::StressDictionary> stress;
+    bool fixed_width=false;
+};
+SpeechModel::SpeechModel(const std::filesystem::path& assets,std::unique_ptr<Runtime> runtime,
+                         bool fixed_width,bool use_stress,bool load_adaptive)
+:state_(std::make_unique<State>()) {
+    state_->runtime=std::move(runtime);
+    state_->fixed_width=fixed_width;
+    const auto manifest=checked_asset(assets,"holos_onnx.json");
+    const auto m=nlohmann::json::parse(manifest,nullptr,false);
+    if(m.is_discarded()||m.at("format")!="holos-onnx"||m.at("format_version")!=2
+       ||m.at("sample_rate")!=SAMPLE_RATE||m.at("samples_per_frame")!=STEP
+       ||m.at("max_frames")!=MAX_FRAMES||m.at("streaming").at("chunk_frames")!=CHUNK
+       ||m.at("streaming").at("context_frames")!=CONTEXT||m.at("vocab").at(0)!="$")
+        throw RuntimeError("incompatible_holos_manifest");
+    std::int64_t idx=0;
+    for(const auto& value:m.at("vocab")) {
+        if(const auto ch=symbol(value.get_ref<const std::string&>())) state_->ids[*ch]=idx;
+        ++idx;
+    }
+    const auto load_voice=[&](std::string_view asset) {
+        const auto bytes=checked_asset(assets,asset);
+        F32 voice;
+        for(std::size_t i=0;i<bytes.size();i+=4) {
+            std::uint32_t v=0;
+            for(unsigned j=0;j<4;++j) v |= std::uint32_t{bytes[i+j]}<<(8*j);
+            const auto f=std::bit_cast<float>(v);
+            if(!std::isfinite(f)) throw RuntimeError("invalid_voice_data");
+            voice.push_back(f);
+        }
+        return Tensor{{1,256},std::move(voice)};
+    };
+    state_->voice=load_voice("speaker-84.f32le");
+    if(load_adaptive) state_->alternate=load_voice("speaker-43.f32le");
+    if(use_stress) {
+        verify_asset(assets,"stress.native.tsv");
+        state_->stress=std::make_unique<frontend::StressDictionary>(assets/"stress.native.tsv");
+    }
+}
+SpeechModel::~SpeechModel()=default;
+
+void SpeechModel::render(std::string_view text,float speed,const Cancel& stop,const Emit& emit,bool prepared,HolosPreset preset) {
+    render_float(text,speed,stop,[&](auto normalized) {
+        std::vector<std::int16_t> pcm;
+        pcm.reserve(normalized.size());
+        for (float sample:normalized)
+            pcm.push_back(static_cast<std::int16_t>(std::nearbyint(32767.0f*sample)));
+        return emit(pcm);
+    },prepared,preset);
+}
+
+void SpeechModel::render_float(std::string_view text,float speed,const Cancel& stop,const FloatEmit& emit,
+                               bool prepared,HolosPreset preset) {
+    if(!std::isfinite(speed) || speed<0.5f || speed>2.5f)
+        throw RuntimeError("invalid_speed");
+    auto& state=*state_;
+    std::lock_guard lock(state.lock); // Triton and ORT sessions are reused per instance
+    auto& r=*state.runtime;
+    if (preset!=HolosPreset::speaker84 && !state.alternate)
+        throw RuntimeError("voice_not_loaded");
+    const auto& voice=preset==HolosPreset::speaker84 ? state.voice : *state.alternate;
+    bool emitted=false;
+    for(const auto& [span,gap]:frontend::speech_spans(prepared ? std::string(text) : frontend::spell_literal_digits(text))) {
+        if(stop()) return;
+        if(!frontend::contains_ukrainian(span)) continue;
+        const auto stressed = state.stress ? state.stress->apply(span) : span;
+        auto tokens=frontend::encode_with_boundaries(frontend::ipa(stressed),state.ids);
+        if(tokens.size()<=2) continue;
+        if(tokens.size()>MAX_TOKENS) throw RuntimeError("too_many_model_tokens");
+        const auto length=static_cast<std::int64_t>(tokens.size());
+        const auto enc=run(r,Stage::encoder,
+             {{"tokens",{{1,length},std::move(tokens)}},{"voice",voice},{"speed",{{1},F32{speed}}}},
+             {"acoustic_tokens","prosodic_tokens","durations"});
+        if(stop()) return;
+        float_data(enc[0],{1,512,length}); float_data(enc[1],{1,length,512});
+        const auto* durations=std::get_if<I64>(&enc[2].values);
+        if(!durations||enc[2].shape!=I64{1,length}||durations->size()!=static_cast<std::size_t>(length))
+            throw RuntimeError("invalid_model_durations");
+        const auto align=alignment(*durations);
+        const auto frames=static_cast<int>(align.size());
+        auto skip=std::max(0,static_cast<int>((*durations)[0])*STEP-MARGIN);
+        int faded=skip ? 0 : FADE;
+        const auto pros=run(r,Stage::prosody,
+             {{"prosodic_tokens",enc[1]},{"frame_to_token",{{frames},align}},{"voice",voice}},
+             {"f0","energy"});
+        if(stop()) return;
+        const auto& f0=float_data(pros[0],{1,2*frames});
+        const auto& energy=float_data(pros[1],{1,2*frames});
+        const auto src=run(r,Stage::source,{{"f0",pros[0]}},{"source"});
+        const auto& source=float_data(src[0],{1,STEP*frames});
+        bool first=true;
+        for(int a=0;a<frames;a+=CHUNK) {
+            if(stop()) return;
+            const int b=std::min(a+CHUNK,frames), padding=CHUNK+2*CONTEXT;
+            int lo=std::max(a-CONTEXT,0), hi=std::min(frames,b+CONTEXT);
+            if(state.fixed_width) {
+                lo=std::min(lo,std::max(0,frames-padding));
+                hi=std::min(frames,lo+padding);
+            }
+            const auto w=hi-lo;
+            const auto dec=run(r,Stage::decoder,
+                {{"acoustic_tokens",enc[0]},{"frame_to_token",{{w},slice(align,lo,hi)}},
+                 {"f0",{{1,w*2},slice(f0,lo*2,hi*2)}},{"energy",{{1,w*2},slice(energy,lo*2,hi*2)}},
+                 {"source",{{1,w*STEP},slice(source,lo*STEP,hi*STEP)}},{"voice",voice}},
+                 {"audio"});
+            if(stop()) return;
+            const auto& audio=float_data(dec[0],{1,w*STEP});
+            auto start=(a-lo)*STEP;
+            const auto end=(b-lo)*STEP, drop=std::min(skip,end-start);
+            skip-=drop;
+            start+=drop;
+            F32 pcm;
+            pcm.reserve(end-start);
+            for(int i=start;i<end;++i) {
+                const float gain = faded<FADE ? static_cast<float>(++faded)/FADE : 1.0f;
+                pcm.push_back(std::clamp(audio[i]*gain,-1.0f,1.0f));
+            }
+            if(pcm.empty()) continue;
+            if(first&&emitted&&gap) {
+                static constexpr float pause[SAMPLE_RATE/10]{};
+                if(!emit(pause)) return;
+            }
+            if(!emit(pcm)) return;
+            first=false;
+            emitted=true;
+        }
+    }
+}
+}

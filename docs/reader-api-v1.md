@@ -1,0 +1,112 @@
+# Reader API v1
+
+This is the server contract for [HolosReader #142](https://github.com/smyhlin/HolosReader/issues/142). The Android Audit owns the implementation of Remote TTS and Save Audio and their device acceptance.
+
+## Transport and endpoint setup
+
+The reader takes a user-entered HTTPS origin with a domain or IP and optional port. The same certificate and hostname validation applies over LAN, VPN and the Internet. An IP literal needs a matching IP subject alternative name and a chain trusted by the app. A DNS name that resolves privately can use a certificate for that name. Keep cleartext blocked by default. Ordinary deployments use plain HTTP only for local tests and the proxy-to-gateway hop on loopback.
+
+See [IP-only HTTPS and opt-in LAN discovery](ip-and-lan.md) for the numeric TLS origin, DNS-SD metadata, and the separately acknowledged private-LAN HTTP exception. Never treat HTTP as a fallback for a failed HTTPS check.
+
+Show the exact destination and obtain consent before transmitting selected book text. Store the token privately and separately from the URL. Compare scheme, host and effective port when determining whether an endpoint changed. Disable authenticated redirects, including same-origin redirects. Never forward the token or text to a changed origin or downgrade to HTTP. The server emits no redirects.
+
+Authenticated endpoints take `Authorization: Bearer TOKEN`. Remote Reader deployments should always configure a token. An operator can start the native gateway without a token for loopback development. Save Audio requires both a token and `HOLOS_OFFLINE=1`. The connection test calls only `GET /v1/capabilities` and sends zero book text. Treat `401` as authentication failure and a missing route or unsupported integer `apiVersion` as incompatibility. Surface certificate failures separately from transport or server failures.
+
+## Capability discovery
+
+`GET /v1/capabilities` returns `apiVersion=1`, `maxTextCodePoints=2000`, and `live` and `offline` descriptors. Each descriptor has `voice`, `recipe`, `backend`, `sampleRate`, `channels` and `format`. A null `offline` disables the remote Save Audio action for that origin. Otherwise its descriptor also gives `cacheVersion`, `pauseMs`, `maxRequestBytes`, `maxChapters` and `maxBlocksPerChapter` and `maxSegmentsPerBlock`. Live and offline recipes can differ because the offline worker has a separate CPU engine.
+
+If enabled, the additive [adaptive voice extension](adaptive-voice-parity.md) advertises separately verified prepared live and offline voice catalogs. Absence is not permission to downgrade an explicitly requested adaptive plan. A separately negotiated [FlashSR profile](flashsr-profile.md) can provide 48 kHz on the verified primary voice; the optional paired catalog uses the same two qualified HolosTTS presets with distinct effective 48 kHz recipes. Neither changes the default descriptors.
+
+The initial HolosTTS configuration advertises `holos-uk`, 24,000 Hz and mono `pcm_s16le`. A server configured for Supertonic 3 advertises its selected preset such as `supertonic-3-F1` at 44,100 Hz. Use the advertised effective recipes in cache and session identity. They identify server model, assets, voice and relevant synthesis configuration. The reader also tracks speed, origin, book/chapter identity and its source-content fingerprint.
+
+## HTTP framing and error handling
+
+The native gateway expects HTTP/1.1, a Host header, and one request per connection. Use UTF-8 JSON with `Content-Type: application/json` and a numeric `Content-Length` for submissions. Request streaming, request content encodings, pipelining, `Expect`, and browser `Origin` are unsupported. A proxy may accept newer HTTP versions from the client and use HTTP/1.1 upstream.
+
+`GET /healthz` is an unauthenticated readiness check. `GET /v1/voices` lists the configured live voice and PCM format. Use capabilities for protocol negotiation. JSON errors carry an `error` string. Handle 400 for malformed input, 401 for authentication, 403 for a rejected origin or host, 404 for a missing route or job, 409 for a conflict or an unfinished artifact, 412 for a changed recipe, 413 for a size limit, 415 for a wrong media type, 422 for empty synthesis, 500 for internal failure, and 503 for capacity. Keep transport failure distinct from a clean audio stream end.
+
+## Remote TTS
+
+`POST /v1/synthesize` takes UTF-8 JSON with `text`, optional `voice` from the active live descriptor, and optional numeric `speed` from 0.5 to 2.5. Defaults are the current advertised voice and speed 1. The request limit is 16,384 bytes. Send one ordered passage or block at a time. Preserve chapter ID, block ID and playback generation in the client request context. A long block can use bounded consecutive requests associated with the same reader block. Keep the original ID for highlighting even when splitting the text.
+
+A 200 response has `Content-Type: audio/pcm`, `X-Holos-Audio-Format: pcm_s16le`, `X-Holos-Sample-Rate`, `X-Holos-Channels` and `X-Holos-Recipe`. Compare those headers to the selected configuration. Decode the ordered binary stream as signed PCM16 little-endian. The gateway uses HTTP/1.1 chunked transfer. Transport chunk boundaries carry no application metadata and can be changed by the HTTPS proxy. Buffer an odd trailing byte until the next read. A clean completion needs successful HTTP EOF and complete sample alignment. A disconnect, partial PCM response or superseded generation cannot signal natural passage completion.
+
+Close or cancel the request on stop, seek or generation replacement. The server checks for disconnect between inference stages or windows. Once audio has started, synthesis failure ends the stream without a successful chunk terminator. Drop pending audio and callbacks from stale generations. Reconnect from the last confirmed position using the same source coordinates. Busy responses use status 503 and `Retry-After`. Respect cancellation when waiting to retry.
+
+Reader clients apply their Ukrainian linguistic normalization once before splitting both live text and offline blocks. For direct inputs, HolosTTS speaks remaining literal digits individually as a fallback. Send fully verbalized Ukrainian text for context-sensitive numbers, dates and units. See [frontend parity](frontend-native.md#reader-parity-and-literal-digits).
+
+## Prepared Reader segments
+
+An engine can opt into the `reader-prepared-v1` contract by listing it in `textModes` on the relevant capability descriptor. Negotiate live and offline independently. For live send `"textMode":"reader-prepared-v1"` alongside `text`. For Save Audio send it once inside `config`, covering every block and segment. Live replies echo the mode in `X-Holos-Text-Mode`. Job submission and status echo it as `textMode`. Verify it alongside the recipe and existing request digest. Include the mode and the Reader preprocessing revision in cache identity.
+
+Reader owns semantic normalization and must send only the already-prepared segments on initial and retried calls. Keep the exact prepared job payload on idempotent retry. If discovery or a reply lacks the negotiated mode, report the mode as unavailable and never retry with raw book text. HolosTTS prepared input bypasses legacy digit spell-out and rejects remaining Unicode decimal digits before synthesis or queue admission. The server still applies model segmentation, phonemization, tokenization, synthesis and explicitly configured processing. An omitted mode preserves the legacy behavior. A requested unsupported mode returns `422 unsupported_text_mode`. An invalid prepared segment returns `422 invalid_prepared_text`. No prepared capability is advertised for Supertonic 3 at this checkpoint.
+
+## Save Audio
+
+Submit a batch with `PUT /v1/jobs/{key}`. Generate a fresh random 32-character lowercase hex key for each render. Keep the exact UTF-8 JSON bytes for safe retry and verify the server's `requestSha256` against them. Use a new key to retry failed work after preserving chapters that were already downloaded and validated.
+
+```json
+{
+  "config": {"recipe": "holos-fp32-speaker84-r2", "speed": 1},
+  "chapters": [
+    {"id": 3, "blocks": [{"id": 2, "text": "Привіт!"}, {"id": 7, "text": "Другий абзац."}]},
+    {"id": 19, "blocks": [{"id": 4, "text": "Останній абзац."}]}
+  ]
+}
+```
+
+Send original nonnegative 32-bit IDs in strictly increasing order within each chapter and across the submitted chapters. Include every speakable block. The current job limit is 2 MiB of JSON, 256 chapters, 1,024 blocks per chapter and 2,000 code points per synthesis input. A long block may supply an ordered `segments` array of up to 16 inputs instead of `text`. All of its segments form one indexed speech span, followed by one pause. Split large books into ordered batches, using one key per batch. A single chapter above a chapter limit needs further protocol work. The older one-chapter form uses `blocks` at the root, up to 64 blocks and 16,384 request bytes.
+
+The server returns 202 with `id`, `requestSha256` and `recipe`. Retransmitting the same bytes with an existing key returns the same generation. A different body at that key returns 409. A changed server recipe returns 412. Rediscover capabilities and ask the user before generating a replacement with a different recipe. A 503 response means capacity is unavailable.
+
+`GET /v1/jobs/{id}` returns the state, `completedBlocks`, `totalBlocks`, `requestSha256`, `recipe` and the validated requested `speed`. Earlier gateways can serialize the speed after float32 inference rounding; do not confuse a backward-compatible speed check with the exact request digest check. For a batch it also returns `chapters`, an ordered array of `{id,ready}` entries. Check request identity and recipe before acting on status. Chapters become downloadable one at a time, even while the next chapter is rendering. A worker rotates jobs at chapter boundaries. Terminal states are `ready`, `failed` and `cancelled`.
+
+Download `chapter.wav`, `chapter.wav.idx` and `chapter.wav.ready` from `/v1/jobs/{id}/chapters/{chapterId}/`. The older one-chapter form serves these files directly under the job ID. Each reply carries `Content-Length` and lowercase hex `X-Holos-Content-SHA256` for its exact bytes. Read these from the same authenticated origin. Stage the triplet privately and verify each length and digest before parsing it. Reject recipe, request identity, sample rate, or block-coverage mismatches. Retry interrupted downloads from byte zero and defer publication until all files pass. Earlier valid local generations remain usable during retry.
+
+The WAV is canonical mono PCM16. The tab-separated index records original block ID, start sample and speech sample count. The 260 ms zero pause follows each block and is excluded from speech sample counts. Validate the staged triplet with `OfflineAudioCache.validate(file, expectedIds)`, hold the reader cache lease during publication, and publish the v2 ready marker last. Resolve the local chapter cache before any network request or local TTS bootstrap during playback. Seek and highlighting use the original IDs and offsets.
+
+`DELETE /v1/jobs/{id}` requests cancellation when running and releases a queued or terminal job. Poll after requesting cancellation of a rendering job. Earlier completed chapters remain readable until job release or expiry. A 404 after cancellation or release means the job is gone. Terminal jobs expire 15 minutes after finishing. Restart discards the job catalog and needs resubmission of outstanding chapters. The default worker renders one chapter at a time with one ORT CPU thread. The gateway retains four jobs and allows two concurrent artifact downloads. The limits are 256 MiB PCM per chapter and 1 GiB PCM per book generation. Plan up to 172.8 MB/hour at 24 kHz or 317.52 MB/hour at 44.1 kHz, plus local staging.
+
+## Self-hosted HTTPS
+
+Run the C++ gateway unprivileged on `127.0.0.1:8787` with a protected `HOLOS_TOKEN_FILE`. Bind the HTTPS proxy to the intended interface. Give the reader the HTTPS origin used in the certificate. Host and firewall settings determine LAN, VPN or remote reachability. Keep Triton, its administration and its metrics on private interfaces. The HTTPS proxy should only forward the reader API and should avoid logging authorization, book content or identifiers.
+
+The following NGINX server block forwards only v1 to the local native server. Set the certificate paths and host before use. On a VPN-only or LAN-only installation, use the matching restricted interface in the listen directive.
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name reader.example.net;
+    ssl_certificate     /etc/holos/tls/fullchain.pem;
+    ssl_certificate_key /etc/holos/tls/privkey.pem;
+    access_log off;
+    error_log /var/log/nginx/holos-error.log crit;
+    client_max_body_size 2m;
+    client_body_buffer_size 2m;
+    location /v1/ {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header Connection close;
+        proxy_buffering off;
+        proxy_read_timeout 125s;
+        proxy_next_upstream off;
+        gzip off;
+    }
+    location / { return 404; }
+}
+```
+
+[NGINX HTTP proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)
+
+## Acceptance handoff
+
+Run `native/tests/offline_http.py SERVER ASSET_DIR ORT_LIBRARY OUTPUT_DIR` with `HOLOS_TEST_HTTPS=1` for the trusted loopback fixture. It generates a local test CA and covers discovery, auth failures, bad CA, hostname mismatch, recipe mismatch, idempotent submission, ordered chapter availability, digest and length checks, queue saturation, cancellation and cache downloads. For prepared HolosTTS it exercises the Reader's keyed `PUT` and chapter-scoped download routes: repeat identical prepared bytes with the same key, reject changing the speed or omitting the mode for that key, and check original block IDs and silent pause frames in the downloaded WAV. It uses Linux seccomp to block outbound server connections before loading ORT. The deterministic 24 kHz fixture is exercised by the `chapter_fixture` CTest and preserves IDs 2 and 7, start sample 30,240 for block 7 and PCM data length 96,960 bytes.
+
+Android acceptance remains tracked in #142. It includes the normal Remote TTS and Save Audio UI on a real trusted HTTPS LAN/VPN connection, cancellation and stale audio on seek, interrupted publication, and offline seek/highlighting with both the server and local models unavailable. Windows host and NVIDIA/Triton measurements remain server work.
+
+Run the same trusted gateway test with `HOLOS_TEST_HTTPS=ip` to exercise a literal IPv4 origin, explicit test CA, same-CA wrong IPv4 SAN, and unknown CA. The test does not change system or emulator trust.
+
+See [Save Audio diagnostics](save-audio-diagnostics.md) for optional terminal failure codes and Reader-side troubleshooting.

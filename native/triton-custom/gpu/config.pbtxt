@@ -1,0 +1,15 @@
+name: "holos_tts_cpp"
+backend: "tts_cpp"
+max_batch_size: 0
+version_policy { specific { versions: [1] } }
+model_transaction_policy { decoupled: true }
+instance_group [{ count: 1 kind: KIND_GPU gpus: [0] }]
+input [
+  { name: "text" data_type: TYPE_STRING dims: [1] },
+  { name: "voice" data_type: TYPE_STRING dims: [1] optional: true },
+  { name: "speed" data_type: TYPE_FP32 dims: [1] optional: true }
+]
+output [
+  { name: "audio" data_type: TYPE_INT16 dims: [-1] },
+  { name: "sample_rate" data_type: TYPE_INT32 dims: [1] }
+]

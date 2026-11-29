@@ -1,0 +1,86 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace holos {
+inline constexpr std::string_view voice_id = "holos-uk";
+inline constexpr int sample_rate = 24000;
+
+inline constexpr std::string_view prepared_text_mode = "reader-prepared-v1";
+inline constexpr std::string_view flashsr_addon_id = "flashsr";
+
+enum class EngineResult { completed, cancelled, failed };
+struct GatewayState;
+
+class PcmSink {
+public:
+    PcmSink(std::function<bool()> cancelled, std::function<bool(std::span<const std::int16_t>)> send);
+    bool cancelled() const;
+    // Submit one nonempty PCM frame, up to 8 seconds, in native int16_t.
+    // Call cancelled() between native windows; false from send() ends the job.
+    bool send(std::span<const std::int16_t> samples);
+    PcmSink(const PcmSink&) = delete;
+    PcmSink& operator=(const PcmSink&) = delete;
+private:
+    friend struct GatewayState;
+    friend class Jobs;
+    std::function<bool()> cancelled_;
+    std::function<bool(std::span<const std::int16_t>)> send_;
+};
+
+class Engine {
+public:
+    virtual std::string_view voice() const noexcept { return voice_id; }
+    virtual std::string_view recipe() const noexcept { return "holos-fp32-speaker84-r2"; }
+    virtual std::string_view model_id() const noexcept { return {}; }
+    virtual int rate() const noexcept { return sample_rate; }
+    virtual ~Engine() = default;
+    // Return a fixed, non-sensitive provider label. Do not log input or derived data.
+    virtual std::string_view backend() const noexcept = 0;
+    // A successful run without output returns HTTP 422.
+    virtual bool supports_prepared_text() const noexcept { return false; }
+    virtual bool valid_prepared_text(std::string_view) const { return false; }
+    virtual EngineResult synthesize_prepared(std::string_view, float, PcmSink&) { return EngineResult::failed; }
+    virtual EngineResult synthesize(std::string_view text, float speed, PcmSink& sink) = 0;
+};
+
+// Alternate presets are opt-in and immutable for a running gateway. The
+// existing default engine is added to each eligible prepared voice catalog.
+struct AdaptiveEngines {
+    std::vector<std::shared_ptr<Engine>> live;
+    std::vector<std::shared_ptr<Engine>> offline;
+};
+
+struct AudioAddonEngines {
+    // Optional verified single-voice FlashSR profile for each operation.
+    std::shared_ptr<Engine> flash_live;
+    std::shared_ptr<Engine> flash_offline;
+    // Alternate profiles paired to exactly the existing adaptive preset IDs.
+    AdaptiveEngines flash_adaptive;
+};
+
+class Gateway {
+public:
+    Gateway(std::string_view bind, std::uint16_t port, std::string_view token,
+            std::shared_ptr<Engine> engine, std::shared_ptr<Engine> offline = {},
+            AdaptiveEngines adaptive = {}, AudioAddonEngines addons = {});
+    ~Gateway();
+    Gateway(const Gateway&) = delete;
+    Gateway& operator=(const Gateway&) = delete;
+    std::uint16_t port() const noexcept;
+    void serve();
+    // Thread-safe; not async-signal-safe. The caller must join the serving
+    // thread before destroying the Gateway.
+    void stop() noexcept;
+private:
+    int listener_ = -1;
+    std::uint16_t port_ = 0;
+    std::shared_ptr<GatewayState> state_;
+};
+
+} // namespace holos

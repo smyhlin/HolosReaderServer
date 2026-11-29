@@ -1,0 +1,9 @@
+*
+!Dockerfile
+!LICENSE
+!THIRD_PARTY.md
+!native/
+!native/**
+native/build/
+native/tests/
+native/tools/__pycache__/

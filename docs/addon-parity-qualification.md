@@ -1,6 +1,6 @@
 # Server ONNX add-on qualification for #142
 
-The isolated [FlashSR C++ profile](flashsr-profile.md) has native live/offline qualification. No remote Contextual Stress or Emotion Pacing profile is advertised. The existing optional static Holos stress dictionary is not Contextual Stress. The qualified [adaptive FlashSR pair](flashsr-profile.md#adaptive-48-khz-pair) is separately negotiated and limited to the same two HolosTTS presets.
+The isolated [FlashSR C++ profile](flashsr-profile.md) has native live/offline qualification. The ordinary server advertises FlashSR when provisioned. The separate [operator-local Emotion profile](emotion-operator-local-profile.md) requires an explicit manifest and startup readiness. Remote Contextual Stress remains unavailable. The existing optional static Holos stress dictionary is not Contextual Stress. The qualified [adaptive FlashSR pair](flashsr-profile.md#adaptive-48-khz-pair) is separately negotiated and limited to the same two HolosTTS presets.
 
 | Option | Verified source and compatibility | Remaining qualification before advertising |
 | --- | --- | --- |
@@ -15,6 +15,26 @@ The official encoder snapshot is `d2795e0c32154ba284248729f35362de135b0d72`; its
 Two separate no-egress runs kept the Reader wrapper's model computation unchanged, but used fully locked wheels, a verified local source, no remote code, strict loading, CPU Torch 2.8.0, legacy serialization explicitly selected, and ONNX opset 17. They yielded **byte-identical** 440,469,851-byte graphs, SHA-256 `d7a803503e7db3964872f1b3acf9297318a149e05c708ce7f248ab62b077b80c`. ONNX's checker accepted them; the graph contains 201 FLOAT initializers and no quantization or external weights. Under the exact installed native ORT 1.32.0 library (API/ABI 22), logits matched ORT 1.22.0 reference within 9.21e-6. Torch and ONNX also matched within the predeclared 2e-4 tolerance. This proves reproducible asset and runtime compatibility in the locked tested environment, not release readiness or general model accuracy.
 
 The four `замок` contrast controls chose vowel ordinals `[1,1,0,1]` instead of `[0,1,0,1]`. The sentence “Старий замок стоїть на високому пагорбі.” wrongly selected the lock rather than castle reading, with a candidate-logit gap of about 4.24. The same choice was present before export and after native inference. Do not advertise this add-on based on numerical parity alone. Next: verify a representative, labeled homograph set with the same tokenizer/window/normalization used by Reader and an agreed abstention policy; agree on prepared-span ownership that preserves explicit/custom stress before exposing an option.
+
+### Blind lexical-stress benchmark pilot
+
+Freeze the public [lang-uk lexical-stress dataset](https://github.com/lang-uk/ukrainian-tts-preprocessing/tree/f090a78a2a03fe94840013baafd6073a25dffa47/lexical_stress_benchmark) (1,026 rows, SHA-256 `1c5915bed703a68d326d1a62b4c3d8f962764e95f8df9526ad662cdfc96524d6`) and use Reader's runtime dictionary, not gold, to define distinct-vowel-ordinal ambiguity. Separately hold gold for scoring. The pilot takes the first 64 eligible single-gold occurrences per source (custom, plug, wiki) matching the fixed hash sort `SHA-256("holos142-lexical-v1:<1-based row>:<zero-based token index>")`. Out-of-candidate gold remains in the denominator. The inference runner used the Reader Kotlin Unigram tokenizer, Reader's exact UTF-16 window and word-mask construction (±280 characters, max 158 body tokens) and native ORT 1.32.0 on the pinned FP32 export.
+
+| Strategy | Correct | Wrong | Unmarked |
+| --- | ---: | ---: | ---: |
+| Reader incumbent, including bundled neural accentor | 96 | 96 | 0 |
+| Reader dictionary-only control | 111 | 81 | 0 |
+| Native FP32, all eligible candidates | 147 | 45 | 0 |
+| Native FP32, upstream coverage counts ≥80 | 81 | 15 | 96 |
+| Coverage-gated native, otherwise Reader incumbent | 134 | 58 | 0 |
+
+There is genuine aggregate signal, but not an unqualified win: in custom prose raw FP32 tied the incumbent (35/64, 14 fixes and 14 regressions). The separate high-confidence castle error was not part of the pilot, and upstream coverage still accepts it (seen count 140). Flour has seen count 27 and is rejected by coverage. This is a diagnostic pilot of naturally occurring ambiguity, not a release test or a model update; the classifier predicted ordinals only and no text was rewritten. The known castle/lock error is an upstream model limitation. Product integration still needs the compatible pinned tokenizer, real model loading, and the protected prepared-span transport. Keep the static stress dictionary and synthetic projection fixture separate from that capability.
+
+## Isolated Emotion Pacing precision and scope proof
+
+The original F16 Safetensors (all 393 tensors, SHA-256 `9bdb08fa9d8701a5c959756b43df4361a9361015c7e9608d305d337121f6a16b`) exported twice with an isolated, no-egress SHA-locked toolchain to byte-identical 1,120,224,008-byte genuine F16 ONNX, SHA-256 `c8084d3707bf08163156d05759d63fea37d92aed199f0f3b41b9d3cbefcf5e43`. The graph has 393 F16 initializers, no quantization or external weights, FLOAT16 output and finite logits on exact native ORT 1.32.0 ABI 22 CPU. Maximum native-vs-Torch genuine F16 logit difference was 0.00390625; all 18 synthetic decisions matched. This tests graph storage/output and resulting decisions, not per-op arithmetic precision. No original FP32 source was found.
+
+The separately pinned publisher dynamic 8-bit graph was actually executed under the same native ABI. It has UINT8 weights and FLOAT initializers and is not all signed INT8. It agreed with the F16 source on 18/18 synthetic label/tempo/pause decisions (max logit drift about 0.315841). The actual Reader tokenizer loaded against the pinned vocabulary gave the same control token IDs as both pinned Hugging Face tokenizer files. Only five of seven decisions occurred in this corpus; this is not an accuracy guarantee. Both precisions differed between the original block and at least one role in 4/6 of the synthetic logical blocks. That is a policy difference, not a precision problem. The [prepared-block prototype specification](emotion-pacing-block-proposal.md) defines candidate ownership, receipts, one-decision policy and resource measurements. No public profile is advertised.
 
 ## Qualification rule for additional combinations
 

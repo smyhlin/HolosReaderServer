@@ -16,6 +16,7 @@ inline constexpr std::string_view flashsr_addon_id = "flashsr";
 
 enum class EngineResult { completed, cancelled, failed };
 struct GatewayState;
+namespace research { struct EmotionExperiment; }
 
 class PcmSink {
 public:
@@ -62,6 +63,7 @@ struct AudioAddonEngines {
     std::shared_ptr<Engine> flash_offline;
     // Alternate profiles paired to exactly the existing adaptive preset IDs.
     AdaptiveEngines flash_adaptive;
+    std::shared_ptr<research::EmotionExperiment> emotion; // Experimental binary only; otherwise rejected.
 };
 
 class Gateway {

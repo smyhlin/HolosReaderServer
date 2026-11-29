@@ -141,3 +141,7 @@ The image listens on all interfaces inside the container. The example limits hos
 | The reader reports a TLS error | Verify the certificate chain, SAN for the selected host or IP, expiry, and proxy chain. |
 | Live audio stalls or ends early behind the proxy | Turn response buffering off, preserve stream errors, and propagate client disconnects. Check the proxy’s timeouts. |
 | A finished chapter is absent after restart | Resubmit outstanding chapters using their source IDs. Published local cache entries can be used offline. |
+
+## Optional Emotion Pacing
+
+The [operator-local profile](emotion-operator-local-profile.md) can expose the same prepared-block classifier for live and saved narration when the operator provisions the pinned model and tokenizer with reviewed terms. The configuration is off by default. A failed optional profile leaves ordinary synthesis available and excludes Emotion from capabilities.

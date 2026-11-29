@@ -1,5 +1,8 @@
 #include "frontend.hpp"
 #include "holos/gateway.hpp"
+#ifdef HOLOS_CONTEXTUAL_STRESS
+#include "holos/contextual_stress.hpp"
+#endif
 #include "holos/flashsr.hpp"
 #include "holos/ort_cpu.hpp"
 #include "holos/speech.hpp"
@@ -162,6 +165,9 @@ int main(int argc,char** argv) {
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
         std::string emotion_manifest;
 #endif
+#ifdef HOLOS_CONTEXTUAL_STRESS
+        std::string contextual_manifest;
+#endif
         for(int i=1;i<argc;++i) {
             const std::string_view arg=argv[i];
             if(arg=="--help") {
@@ -171,6 +177,9 @@ int main(int argc,char** argv) {
                          <<" [--allow-private-lan-http] [--adaptive-voices] [--flashsr]\n";
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
                 std::cout<<"Operator-local bounded profile (off by default): --local-emotion-manifest absolute_path\n";
+#endif
+#ifdef HOLOS_CONTEXTUAL_STRESS
+                std::cout<<"Optional Contextual Stress: --contextual-stress-manifest absolute_path\n";
 #endif
                 return 0;
             }
@@ -193,6 +202,13 @@ int main(int argc,char** argv) {
             else if(arg=="--local-emotion-manifest") {
                 if(!emotion_manifest.empty()||value.empty()) throw holos::RuntimeError("invalid_emotion_local_manifest_argument");
                 emotion_manifest=value;
+            }
+#endif
+#ifdef HOLOS_CONTEXTUAL_STRESS
+            else if (arg=="--contextual-stress-manifest") {
+                if (!contextual_manifest.empty() || value.empty())
+                    throw holos::RuntimeError("contextual_manifest_argument_invalid");
+                contextual_manifest=value;
             }
 #endif
             else throw holos::RuntimeError("unknown_argument");
@@ -334,6 +350,18 @@ int main(int argc,char** argv) {
                 offline=std::move(primary);
             }
         } else throw holos::RuntimeError("invalid_model");
+#ifdef HOLOS_CONTEXTUAL_STRESS
+        if (!contextual_manifest.empty()) {
+            try {
+                if (tokenfile.empty() || token.empty() || private_lan_http || (bind!="127.0.0.1" && bind!="::1") ||
+                    model!="holos" || backend!="cpu" || stress || !offline)
+                    throw holos::RuntimeError("contextual_requires_authenticated_prepared_holos");
+                addons.contextual_stress=std::make_shared<holos::ContextualStress>(contextual_manifest,lib);
+            } catch (...) {
+                std::cerr<<"Contextual Stress unavailable: verify loopback configuration, local terms and pinned model files.\n";
+            }
+        }
+#endif
         holos::Gateway gateway(bind,listen_port,token,engine,offline,std::move(catalog),std::move(addons));
         if (private_lan_http) std::cerr<<"WARNING: private LAN HTTP sends tokens and content without encryption.\n";
         std::cout<<"Holos Reader Server "<<engine->backend()<<" listening on "<<(bind.find(':') == std::string::npos ? bind : "[" + bind + "]")<<':'<<gateway.port()<<std::endl;

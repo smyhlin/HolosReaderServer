@@ -8,6 +8,8 @@
 #include <vector>
 
 namespace holos {
+
+class ContextualStress;
 inline constexpr std::string_view voice_id = "holos-uk";
 inline constexpr int sample_rate = 24000;
 
@@ -64,6 +66,7 @@ struct AudioAddonEngines {
     // Alternate profiles paired to exactly the existing adaptive preset IDs.
     AdaptiveEngines flash_adaptive;
     std::shared_ptr<research::EmotionExperiment> emotion; // Experimental binary only; otherwise rejected.
+    std::shared_ptr<ContextualStress> contextual_stress;
 };
 
 class Gateway {

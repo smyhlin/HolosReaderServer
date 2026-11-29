@@ -1195,13 +1195,23 @@ void Gateway::serve() {
             continue;
         }
         try {
-            std::thread([state = state_, socket = std::move(socket)]() {
-                try { state->connection(socket.get()); } catch (...) { /* No content logging. */ }
+            std::thread([state = state_, socket = std::move(socket)]() mutable {
+                {
+                    Fd connection_socket(std::move(socket));
+                    try { state->connection(connection_socket.get()); } catch (...) { /* No content logging. */ }
+                }
                 state->connections.fetch_sub(1, std::memory_order_acq_rel);
+                state->connections.notify_one();
             }).detach();
         } catch (...) {
             state_->connections.fetch_sub(1, std::memory_order_acq_rel);
         }
+    }
+    // The executable must not exit while a connection is still unwinding.
+    auto remaining = state_->connections.load(std::memory_order_acquire);
+    while (remaining != 0) {
+        state_->connections.wait(remaining, std::memory_order_acquire);
+        remaining = state_->connections.load(std::memory_order_acquire);
     }
 }
 

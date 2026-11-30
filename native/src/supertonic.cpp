@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <random>
+#include <cctype>
 
 namespace holos {
 void bind_api(const std::filesystem::path&);
@@ -63,6 +64,46 @@ std::string prepare(std::string_view raw, bool ensure_terminal = true) {
     return "<uk>"+result+"</uk>";
 }
 
+std::pair<std::string_view, std::string_view> split_over_budget(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
+    if (text.size() < 2) return {{}, {}};
+    const size_t mid = text.size() / 2;
+    auto best_at = [&](auto pred) -> size_t {
+        size_t best = std::string_view::npos;
+        size_t best_dist = text.size();
+        for (size_t i = 1; i + 1 < text.size(); ++i) {
+            if (!std::isspace(static_cast<unsigned char>(text[i]))) continue;
+            if (!pred(i)) continue;
+            const size_t d = i > mid ? i - mid : mid - i;
+            if (d < best_dist) { best_dist = d; best = i; }
+        }
+        return best;
+    };
+    auto is_sentence_before = [&](size_t i) {
+        char p = text[i - 1];
+        if (p == '.' || p == '!' || p == '?') return true;
+        if (i >= 3 && static_cast<unsigned char>(text[i-3]) == 0xE2 &&
+            static_cast<unsigned char>(text[i-2]) == 0x80 && static_cast<unsigned char>(text[i-1]) == 0xA6) return true;
+        return false;
+    };
+    auto is_clause_before = [&](size_t i) {
+        char p = text[i - 1];
+        return p == ';' || p == ':' || p == ',' || p == '-';
+    };
+    size_t pos = best_at(is_sentence_before);
+    if (pos == std::string_view::npos) pos = best_at(is_clause_before);
+    if (pos == std::string_view::npos) pos = best_at([&](size_t) { return true; });
+    if (pos == std::string_view::npos) return {{}, {}};
+    auto left = text.substr(0, pos);
+    auto right = text.substr(pos);
+    while (!left.empty() && std::isspace(static_cast<unsigned char>(left.back()))) left.remove_suffix(1);
+    while (!right.empty() && std::isspace(static_cast<unsigned char>(right.front()))) right.remove_prefix(1);
+    if (left.empty() || right.empty()) return {{}, {}};
+    return {left, right};
+}
+
+
 class SupertonicModel {
     Ort::Env env_{ORT_LOGGING_LEVEL_FATAL,"supertonic"};
     Ort::MemoryInfo memory_ = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,OrtMemTypeDefault);
@@ -99,7 +140,8 @@ public:
             graphs_.emplace_back(env_,(root/file).c_str(),options);
         }
     }
-    EngineResult render(std::string_view raw,float speed,PcmSink& sink,Style& duration,Style& voice,bool ensure_terminal=true) {
+    EngineResult render(std::string_view raw,float speed,PcmSink& sink,Style& duration,Style& voice,
+                        bool ensure_terminal=true,int depth=0) {
         auto tagged=prepare(raw, ensure_terminal);
         if (tagged.empty()) return EngineResult::failed;
         auto text=icu::UnicodeString::fromUTF8(tagged);
@@ -109,7 +151,17 @@ public:
             if (c<index_.size() && index_[c]>=0) ids.push_back(index_[c]);
             else if (u_isUWhiteSpace(c)) ids.push_back(std::max<int64_t>(0,index_[' ']));
         }
-        if (ids.empty() || ids.size()>2048) return EngineResult::failed;
+        if (ids.empty()) return EngineResult::failed;
+        auto split_and_render = [&]() -> EngineResult {
+            if (depth >= 6) return EngineResult::failed;
+            auto [left, right] = split_over_budget(raw);
+            if (left.empty() || right.empty()) return EngineResult::failed;
+            auto r1 = render(left, speed, sink, duration, voice, false, depth + 1);
+            if (r1 != EngineResult::completed) return r1;
+            if (sink.cancelled()) return EngineResult::cancelled;
+            return render(right, speed, sink, duration, voice, ensure_terminal, depth + 1);
+        };
+        if (ids.size() > 2048) return split_and_render();
         int64_t n=ids.size();
         F32 mask(n,1.f);
         auto ti=tensor(ids,{1,n}), tm=tensor(mask,{1,1,n});
@@ -118,6 +170,7 @@ public:
         auto prediction=run(0,{"text_ids","style_dp","text_mask"},{ti,dp,tm});
         float seconds=prediction.GetTensorData<float>()[0]/speed;
         if (!std::isfinite(seconds)) return EngineResult::failed;
+        if (seconds > 29.0f) return split_and_render();
         int64_t length=std::max<int64_t>(512,std::clamp(seconds,.15f,30.f)*44100);
         int64_t frames=(length+3071)/3072;
         if (sink.cancelled()) return EngineResult::cancelled;
@@ -162,7 +215,7 @@ class Supertonic final : public Engine {
 public:
     Supertonic(std::shared_ptr<SupertonicModel> model,std::string voice,const Json& style,bool prepared=false)
         : model_(std::move(model)), voice_("supertonic-3-"+voice),
-          recipe_(voice_+(prepared ? "-uk-5step-prepared-r2" : "-uk-5step-r1")),
+          recipe_(voice_+(prepared ? "-uk-5step-prepared-r2" : "-uk-5step-r2")),
           duration_(style.at("style_dp")), style_(style.at("style_ttl")), prepared_(prepared) {}
 
     std::string_view backend() const noexcept override { return "supertonic-3-ort-cpu"; }

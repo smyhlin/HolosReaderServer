@@ -2,7 +2,7 @@
 
 This optional native profile runs the real FP32 Ukrainian homograph model using the pinned tokenizer and protected prepared-text positions. It is off by default. The upstream model can choose the wrong meaning for «за́мок / замо́к». Reader keeps author and user accents outside the eligible positions and verifies the complete returned batch before applying any changes.
 
-Build with `-DHOLOS_ENABLE_CONTEXTUAL_STRESS=ON`. Start the CPU Holos server on loopback with prepared Play and offline rendering enabled, a bearer token file, and `--contextual-stress-manifest /absolute/path/contextual.json`. Use a separately configured trusted HTTPS ingress for Reader. The optional profile is omitted if configuration or model initialization fails, allowing ordinary narration to continue. It is separate from the legacy static stress dictionary.
+Build with `-DHOLOS_ENABLE_CONTEXTUAL_STRESS=ON`. Start the Holos server with the CPU or `triton-cuda` backend on loopback with prepared Play and offline rendering enabled, a bearer token file, and `--contextual-stress-manifest /absolute/path/contextual.json`. Use a separately configured trusted HTTPS ingress for Reader. The optional profile is omitted if configuration or model initialization fails, allowing ordinary narration to continue. It is separate from the legacy static stress dictionary.
 
 The Docker build also supports this feature with `docker build --build-arg HOLOS_BUILD_ONNX_ADDONS=ON -t holos-reader-server:addons .`. Bind-mount the operator-reviewed manifest, graph, tokenizer and terms read-only. Use their paths inside the container in the manifest.
 

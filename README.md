@@ -84,11 +84,11 @@ For a reader on another device, keep the gateway on loopback and serve it throug
 | Build a client or work on the Android integration | [Reader API v1](docs/reader-api-v1.md) and [HolosReader #142](https://github.com/smyhlin/HolosReader/issues/142) |
 | Verify WAV/index compatibility and CPU measurements | [Offline chapters](docs/offline-chapters.md) |
 | Work on the Ukrainian frontend or optional stress dictionary | [Native frontend](docs/frontend-native.md) |
-| Evaluate a private inference worker | [Stock Triton](docs/triton-native.md), [experimental custom backend](docs/triton-custom.md) and [measurement plan](docs/serving-and-export.md) |
+| Accelerate Holos Play and Save on NVIDIA | [Stock Triton and CUDA batching](docs/triton-native.md), [experimental custom backend](docs/triton-custom.md) and [measurement plan](docs/serving-and-export.md) |
 | Contribute code or documentation | [AGENTS.md](AGENTS.md) |
 
 ## Verification status
 
-The production gateway has passed loopback HTTP and trusted HTTPS integration fixtures with the pinned CPU models. The reader’s cache validator has accepted their downloaded chapters. The Linux container recipe, Windows hosting, physical Android journeys and real NVIDIA/Triton execution still need verification. The Triton wire and custom-backend tests use controlled peers or an ABI mock.
+The production gateway has passed loopback HTTP and trusted HTTPS integration fixtures with the pinned CPU models. The reader’s cache validator has accepted their downloaded chapters. The [NVIDIA CUDA qualification](docs/triton-cuda-qualification.md) records the GPU, worker image and exact Play / Save test scope. Windows hosting and device acceptance are tracked independently. The Triton wire and custom-backend tests use controlled peers or an ABI mock.
 
 The source is [MIT licensed](LICENSE). See [third-party components](THIRD_PARTY.md) for model, voice and dependency terms.

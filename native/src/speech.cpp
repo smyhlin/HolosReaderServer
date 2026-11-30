@@ -48,9 +48,6 @@ I64 alignment(const I64& durations) {
     if(result.empty()) throw RuntimeError("empty_model_duration");
     return result;
 }
-template<typename T> std::vector<T> slice(const std::vector<T>& v,int a,int b) {
-    return {v.begin()+a,v.begin()+b};
-}
 std::vector<Tensor> run(Runtime& r,Stage s,const Inputs& inputs,
                         std::initializer_list<std::string_view> outputs) {
     auto result=r.infer(s,inputs,{outputs.begin(),outputs.size()});
@@ -208,54 +205,72 @@ void SpeechModel::render_float_impl(std::string_view text,float speed,const Canc
         const auto src=run(r,Stage::source,{{"f0",pros[0]}},{"source"});
         const auto& source=float_data(src[0],{1,STEP*frames});
         bool first=true;
-        for(int a=0;a<frames;a+=CHUNK) {
+        struct WindowBounds { int begin, end, lo, width; };
+        const auto window_limit=std::clamp(r.decoder_window_limit(),1U,8U);
+        std::vector<WindowBounds> bounds;
+        std::vector<DecoderWindow> windows;
+        bounds.reserve(window_limit);
+        windows.reserve(window_limit);
+        for (int next=0; next<frames;) {
             if(stop()) return;
-            const int b=std::min(a+CHUNK,frames), padding=CHUNK+2*CONTEXT;
-            int lo=std::max(a-CONTEXT,0), hi=std::min(frames,b+CONTEXT);
-            if(state.fixed_width) {
-                lo=std::min(lo,std::max(0,frames-padding));
-                hi=std::min(frames,lo+padding);
+            bounds.clear();
+            windows.clear();
+            while (next<frames && windows.size()<window_limit) {
+                const int end=std::min(next+CHUNK,frames), padding=CHUNK+2*CONTEXT;
+                int lo=std::max(next-CONTEXT,0), hi=std::min(frames,end+CONTEXT);
+                if(state.fixed_width) {
+                    lo=std::min(lo,std::max(0,frames-padding));
+                    hi=std::min(frames,lo+padding);
+                }
+                const auto width=hi-lo;
+                if (!bounds.empty() && bounds.front().width!=width) break;
+                bounds.push_back({next,end,lo,width});
+                windows.push_back({
+                    enc[0],std::span(align).subspan(lo,width),
+                    std::span(f0).subspan(lo*2,width*2),std::span(energy).subspan(lo*2,width*2),
+                    std::span(source).subspan(lo*STEP,width*STEP),voice,
+                });
+                next+=CHUNK;
             }
-            const auto w=hi-lo;
-            const auto dec=run(r,Stage::decoder,
-                {{"acoustic_tokens",enc[0]},{"frame_to_token",{{w},slice(align,lo,hi)}},
-                 {"f0",{{1,w*2},slice(f0,lo*2,hi*2)}},{"energy",{{1,w*2},slice(energy,lo*2,hi*2)}},
-                 {"source",{{1,w*STEP},slice(source,lo*STEP,hi*STEP)}},{"voice",voice}},
-                 {"audio"});
-            if(stop()) return;
-            const auto& audio=float_data(dec[0],{1,w*STEP});
-            auto start=(a-lo)*STEP;
-            const auto end=(b-lo)*STEP, drop=std::min(skip,end-start);
-            skip-=drop;
-            start+=drop;
-            F32 pcm;
-            pcm.reserve(end-start);
-            for(int i=start;i<end;++i) {
-                const float gain = faded<FADE ? static_cast<float>(++faded)/FADE : 1.0f;
-                pcm.push_back(std::clamp(audio[i]*gain,-0.98f,0.98f));
-            }
-            if(pcm.empty()) continue;
-            if(b==frames) {
-                const int tf = std::min<int>(TAIL_FADE, static_cast<int>(pcm.size()));
-                if (tf > 1) {
-                    const int base = static_cast<int>(pcm.size()) - tf;
-                    for (int t = 0; t < tf; ++t) {
-                        pcm[base + t] *= static_cast<float>(tf - 1 - t) / static_cast<float>(tf);
+            auto decoded=r.decode_windows(windows);
+            if(decoded.size()!=windows.size()) throw RuntimeError("missing_model_output");
+            for (std::size_t wi=0; wi<decoded.size(); ++wi) {
+                if(stop()) return;
+                const auto [a,b,lo,w]=bounds[wi];
+                const auto& audio=float_data(decoded[wi],{1,w*STEP});
+                auto start=(a-lo)*STEP;
+                const auto end=(b-lo)*STEP, drop=std::min(skip,end-start);
+                skip-=drop;
+                start+=drop;
+                F32 pcm;
+                pcm.reserve(end-start);
+                for(int i=start;i<end;++i) {
+                    const float gain = faded<FADE ? static_cast<float>(++faded)/FADE : 1.0f;
+                    pcm.push_back(std::clamp(audio[i]*gain,-0.98f,0.98f));
+                }
+                if(pcm.empty()) continue;
+                if(b==frames) {
+                    const int tf = std::min<int>(TAIL_FADE, static_cast<int>(pcm.size()));
+                    if (tf > 1) {
+                        const int base = static_cast<int>(pcm.size()) - tf;
+                        for (int t = 0; t < tf; ++t) {
+                            pcm[base + t] *= static_cast<float>(tf - 1 - t) / static_cast<float>(tf);
+                        }
                     }
                 }
-            }
-            if(implicit_pauses&&first&&emitted) {
-                if (brk == frontend::SpanBreak::Sentence) {
-                    static constexpr float pause[SAMPLE_RATE/10]{};
-                    if(!emit(pause)) return;
-                } else if (brk == frontend::SpanBreak::Clause) {
-                    static constexpr float clause_pause[(SAMPLE_RATE * 35) / 1000]{};
-                    if(!emit(clause_pause)) return;
+                if(implicit_pauses&&first&&emitted) {
+                    if (brk == frontend::SpanBreak::Sentence) {
+                        static constexpr float pause[SAMPLE_RATE/10]{};
+                        if(!emit(pause)) return;
+                    } else if (brk == frontend::SpanBreak::Clause) {
+                        static constexpr float clause_pause[(SAMPLE_RATE * 35) / 1000]{};
+                        if(!emit(clause_pause)) return;
+                    }
                 }
+                if(!emit(pcm)) return;
+                first=false;
+                emitted=true;
             }
-            if(!emit(pcm)) return;
-            first=false;
-            emitted=true;
         }
     }
 }

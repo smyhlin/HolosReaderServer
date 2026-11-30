@@ -24,6 +24,16 @@ class Peer(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.history.append(self.path)
+        if self.path.endswith("/config"):
+            name = self.path.split("/")[3]
+            config = {"name": name, "backend": "onnxruntime",
+                      "instance_group": [{"kind": "KIND_CPU" if self.server.mode == "cpu" else "KIND_GPU"}]}
+            if name == "holos_decoder_batch":
+                config["max_batch_size"] = 2 if self.server.mode == "wrong_batch" else 4
+                if self.server.mode != "no_scheduler":
+                    config["dynamic_batching"] = {}
+            self.reply(200, json.dumps(config).encode())
+            return
         self.reply(200, b"test_metric 1\n" if self.path == "/metrics" else b"")
 
     def do_POST(self):
@@ -34,6 +44,14 @@ class Peer(BaseHTTPRequestHandler):
         self.server.wire_data = body[n_header:]
         if self.server.mode == "refused":
             self.reply(503, b"Sensitive upstream message not for the gateway")
+            return
+        if self.path == "/v2/models/holos_decoder_batch/versions/1/infer":
+            shape = [2, 1200] if self.server.mode != "bad_batch_shape" else [1, 2400]
+            raw = struct.pack("<2400f", *([0.25] * 1200 + [0.5] * 1200))
+            hdr = json.dumps({"model_name": "holos_decoder_batch", "model_version": "1",
+                              "outputs": [{"name": "audio", "datatype": "FP32", "shape": shape,
+                                           "parameters": {"binary_data_size": len(raw)}}]}).encode()
+            self.reply(200, hdr + raw, len(hdr))
             return
         outputs = [
             {"name": "durations", "datatype": "INT64", "shape": [1, 1],
@@ -93,6 +111,43 @@ class TransportTests(unittest.TestCase):
             "/v2/models/holos_prosody/versions/1/ready",
             "/v2/models/holos_source/versions/1/ready",
             "/v2/models/holos_decoder_window/versions/1/ready", "/metrics"])
+
+    def test_requires_gpu_instances_and_matching_batch_scheduler(self):
+        result = self.run_client("gpu")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.history, ["/v2/health/ready"] + [
+            f"/v2/models/{name}/versions/1/{op}"
+            for name in ("holos_encoder", "holos_prosody", "holos_source", "holos_decoder_batch")
+            for op in ("ready", "config")])
+        for mode in ("cpu", "wrong_batch", "no_scheduler"):
+            self.server.mode = mode
+            result = self.run_client("gpu")
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip(), "triton_incompatible_gpu_config")
+
+    def test_aligns_each_decoder_window_and_unpacks_rows_in_order(self):
+        result = self.run_client("batch")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.history, ["/v2/models/holos_decoder_batch/versions/1/infer"])
+        inputs = self.server.wire_message["inputs"]
+        self.assertEqual([(item["name"], item["shape"]) for item in inputs],
+                         [("window_tokens", [2, 512, 2]), ("f0", [2, 4]), ("energy", [2, 4]),
+                          ("source", [2, 1200]), ("voice", [2, 256])])
+        values = [3 * channel + offset for offsets in ((2, 0), (1, 2))
+                  for channel in range(512) for offset in offsets]
+        values += [1] * 4 + [2] * 4 + [3] * 4 + [4] * 4
+        values += [5] * 1200 + [6] * 1200 + [17] * 256 + [18] * 256
+        self.assertEqual(self.server.wire_data, struct.pack(f"<{len(values)}f", *values))
+
+    def test_rejects_bad_alignment_and_bad_batch_shape(self):
+        result = self.run_client("bad_alignment")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.strip(), "triton_invalid_tensor")
+        self.assertEqual(self.server.history, [])
+        self.server.mode = "bad_batch_shape"
+        result = self.run_client("batch")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.strip(), "triton_invalid_response")
 
     def test_disallows_redirect_destinations_and_credentials_in_config(self):
         for base in (self.base + "/path", self.base + "/?query",

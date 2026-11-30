@@ -1,6 +1,6 @@
 # Private Holos voice enrollment v1
 
-Enrollment is opt-in and disabled until the server is configured with both `HOLOS_VOICE_ENCODER_ASSETS` and `HOLOS_PRIVATE_VOICE_STORE`. Use CPU Holos with prepared adaptive voices, offline jobs, a bearer-token file, and a loopback listener behind trusted private HTTPS. Private LAN HTTP is ineligible. Use a read-only model mount and an existing writable 0700 state directory owned by the server UID. The state directory must be dedicated to this installation and mounted persistently if it runs in a container.
+Enrollment is opt-in and disabled until the server is configured with both `HOLOS_VOICE_ENCODER_ASSETS` and `HOLOS_PRIVATE_VOICE_STORE`. Use Holos with the CPU or `triton-cuda` backend, prepared adaptive voices, offline jobs, a bearer-token file, and a loopback listener behind trusted private HTTPS. Private LAN HTTP is ineligible. Use a read-only model mount and an existing writable 0700 state directory owned by the server UID. The state directory must be dedicated to this installation and mounted persistently if it runs in a container.
 
 The installation and its shared bearer credential form one owner. All devices sharing that credential can list, use, and delete the same voices. Deploy separate installations and storage for separate owners. An operator credential rotation grants the new bearer credential access to the same installation. Reader resets its verified selection and sample transfer when its saved endpoint or credential changes.
 

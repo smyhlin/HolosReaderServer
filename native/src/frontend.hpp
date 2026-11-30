@@ -14,7 +14,17 @@ namespace holos::frontend {
 [[nodiscard]] std::string spell_literal_digits(std::string_view text);
 [[nodiscard]] std::string ipa(std::string_view text);
 [[nodiscard]] bool contains_ukrainian(std::string_view text);
-[[nodiscard]] std::vector<std::pair<std::string, bool>> speech_spans(std::string_view text, std::size_t limit=100, bool prepared=false);
+enum class SpanBreak { None, Forced, Clause, Sentence };
+
+struct SpeechSpan {
+    std::string text;
+    SpanBreak break_before{SpanBreak::None};
+};
+
+[[nodiscard]] std::vector<SpeechSpan> plan_speech_spans(
+    std::string_view text, std::size_t limit = 100, bool prepared = false);
+[[nodiscard]] std::vector<std::pair<std::string, bool>> speech_spans(
+    std::string_view text, std::size_t limit = 100, bool prepared = false);
 [[nodiscard]] std::vector<std::int64_t> encode_with_boundaries(
     std::string_view phonemes, const std::unordered_map<char32_t, std::int64_t>& ids);
 

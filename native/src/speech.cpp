@@ -17,7 +17,7 @@
 namespace holos {
 namespace {
 constexpr int SAMPLE_RATE = 24000, STEP = 600, MAX_FRAMES = 1000, MAX_TOKENS = 512;
-constexpr int CHUNK = 40, CONTEXT = 20, MARGIN = SAMPLE_RATE/100, FADE = SAMPLE_RATE/200;
+constexpr int CHUNK = 40, CONTEXT = 20, MARGIN = (SAMPLE_RATE * 3) / 100, FADE = 160, TAIL_FADE = 72;
 static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float)==4);
 std::optional<char32_t> symbol(std::string_view text) {
     if(text.empty()) return std::nullopt;
@@ -77,7 +77,7 @@ SpeechModel::SpeechModel(const std::filesystem::path& assets,std::unique_ptr<Run
 :state_(std::make_unique<State>()) {
     state_->runtime=std::move(runtime);
     state_->fixed_width=fixed_width;
-    state_->prepared_phrases=load_all;
+    state_->prepared_phrases=true;
     const auto manifest=checked_asset(assets,"holos_onnx.json");
     const auto m=nlohmann::json::parse(manifest,nullptr,false);
     if(m.is_discarded()||m.at("format")!="holos-onnx"||m.at("format_version")!=2
@@ -153,28 +153,27 @@ void SpeechModel::render_float_impl(std::string_view text,float speed,const Canc
     if (!speaker && selected==state.voices.end()) throw RuntimeError("voice_not_loaded");
     const auto& voice=speaker ? speaker->tensor_ : selected->second;
     bool emitted=false;
-    const bool long_phrases=prepared && state.prepared_phrases;
+    const bool long_phrases=prepared;
     const auto limit=long_phrases
         ? static_cast<std::size_t>(std::clamp(static_cast<int>(180.f*std::clamp(speed,.6f,1.5f)),90,220))
         : std::size_t{100};
-    auto spans=frontend::speech_spans(prepared ? std::string(text) : frontend::spell_literal_digits(text),limit,long_phrases);
-    struct Phrase { std::string text; bool gap; std::size_t limit; };
+    auto spans=frontend::plan_speech_spans(prepared ? std::string(text) : frontend::spell_literal_digits(text),limit,long_phrases);
+    struct Phrase { std::string text; frontend::SpanBreak brk; std::size_t limit; };
     std::deque<Phrase> pending;
-    for (auto& [text,gap]:spans) pending.push_back({std::move(text),gap,limit});
+    for (auto& item : spans) pending.push_back({std::move(item.text),item.break_before,limit});
     while (!pending.empty()) {
-        auto [span,gap,bound]=std::move(pending.front());
+        auto [span,brk,bound]=std::move(pending.front());
         pending.pop_front();
         const auto shorten=[&] {
             if (!long_phrases || bound<=50) return false;
             const auto smaller=std::max(std::size_t{50},bound/2);
-            auto pieces=frontend::speech_spans(span,smaller,true);
-            if (pieces.size()==1) {
-                pending.push_front({std::move(pieces.front().first),gap,smaller});
-            } else {
-                for (auto it=pieces.rbegin();it!=pieces.rend();++it)
-                    pending.push_front({std::move(it->first),it->second||gap,smaller});
+            auto pieces=frontend::plan_speech_spans(span,smaller,true);
+            if (pieces.size()<=1) return false;
+            for (size_t idx = pieces.size(); idx-- > 0;) {
+                const auto piece_brk = (idx == 0) ? brk : pieces[idx].break_before;
+                pending.push_front({std::move(pieces[idx].text), piece_brk, smaller});
             }
-            return !pieces.empty();
+            return true;
         };
         if(stop()) return;
         if(!frontend::contains_ukrainian(span)) continue;
@@ -233,12 +232,26 @@ void SpeechModel::render_float_impl(std::string_view text,float speed,const Canc
             pcm.reserve(end-start);
             for(int i=start;i<end;++i) {
                 const float gain = faded<FADE ? static_cast<float>(++faded)/FADE : 1.0f;
-                pcm.push_back(std::clamp(audio[i]*gain,-1.0f,1.0f));
+                pcm.push_back(std::clamp(audio[i]*gain,-0.98f,0.98f));
             }
             if(pcm.empty()) continue;
-            if(implicit_pauses&&first&&emitted&&gap) {
-                static constexpr float pause[SAMPLE_RATE/10]{};
-                if(!emit(pause)) return;
+            if(b==frames) {
+                const int tf = std::min<int>(TAIL_FADE, static_cast<int>(pcm.size()));
+                if (tf > 1) {
+                    const int base = static_cast<int>(pcm.size()) - tf;
+                    for (int t = 0; t < tf; ++t) {
+                        pcm[base + t] *= static_cast<float>(tf - 1 - t) / static_cast<float>(tf);
+                    }
+                }
+            }
+            if(implicit_pauses&&first&&emitted) {
+                if (brk == frontend::SpanBreak::Sentence) {
+                    static constexpr float pause[SAMPLE_RATE/10]{};
+                    if(!emit(pause)) return;
+                } else if (brk == frontend::SpanBreak::Clause) {
+                    static constexpr float clause_pause[(SAMPLE_RATE * 35) / 1000]{};
+                    if(!emit(clause_pause)) return;
+                }
             }
             if(!emit(pcm)) return;
             first=false;

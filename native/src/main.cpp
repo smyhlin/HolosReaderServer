@@ -92,19 +92,21 @@ public:
             : "speaker"+std::to_string(static_cast<int>(preset));
         voice_id_=preset==holos::HolosPreset::speaker84 ? std::string(holos::voice_id) : "holos-uk-"+name;
         recipe_id_="holos-fp32-"+name;
-        if (flash_) recipe_id_+=long_phrases ? "-flashsr-pcm16-r2" : "-flashsr-pcm16-r1";
+        (void)long_phrases;
+        if (flash_) recipe_id_+="-flashsr-pcm16-r3";
         else {
             if (triton_) recipe_id_+="-triton";
             if (stress_) recipe_id_+="-stress";
-            recipe_id_+=long_phrases ? "-r3" : "-r2";
+            recipe_id_+="-r4";
         }
     }
     HolosEngine(std::shared_ptr<holos::SpeechModel> model,const holos::PrivateVoice& voice,
                 std::shared_ptr<holos::FlashSr> flash,bool long_phrases)
         : model_(std::move(model)),preset_(holos::HolosPreset::speaker84),speaker_(voice.speaker),
           flash_(std::move(flash)),triton_(false),stress_(false),voice_id_(voice.id),recipe_id_(voice.recipe) {
-        if (flash_) recipe_id_+=long_phrases ? "-flash-fp32-r2" : "-flash-fp32-r1";
-        else recipe_id_+=long_phrases ? "-fp32-r3" : "-fp32-r2";
+        (void)long_phrases;
+        if (flash_) recipe_id_+="-flash-fp32-r3";
+        else recipe_id_+="-fp32-r4";
     }
     int rate() const noexcept override { return flash_ ? holos::FlashSr::output_rate : holos::sample_rate; }
     std::string_view model_id() const noexcept override { return "holos-tts"; }

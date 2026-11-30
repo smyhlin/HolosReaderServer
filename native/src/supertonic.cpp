@@ -30,7 +30,7 @@ struct Style {
     }
 };
 
-std::string prepare(std::string_view raw) {
+std::string prepare(std::string_view raw, bool ensure_terminal = true) {
     UErrorCode status = U_ZERO_ERROR;
     const auto* normalizer = icu::Normalizer2::getNFKDInstance(status);
     if (U_FAILURE(status)) throw RuntimeError("unicode_setup");
@@ -57,7 +57,7 @@ std::string prepare(std::string_view raw) {
     cleaned.trim();
     if (cleaned.isEmpty()) return {};
     static const auto terminal=icu::UnicodeString::fromUTF8(".!?;:,'\")]}…。」』】〉》›»");
-    if (terminal.indexOf(cleaned.charAt(cleaned.length()-1)) < 0) cleaned.append('.');
+    if (ensure_terminal && terminal.indexOf(cleaned.charAt(cleaned.length()-1)) < 0) cleaned.append('.');
     std::string result;
     cleaned.toUTF8String(result);
     return "<uk>"+result+"</uk>";
@@ -99,8 +99,8 @@ public:
             graphs_.emplace_back(env_,(root/file).c_str(),options);
         }
     }
-    EngineResult render(std::string_view raw,float speed,PcmSink& sink,Style& duration,Style& voice) {
-        auto tagged=prepare(raw);
+    EngineResult render(std::string_view raw,float speed,PcmSink& sink,Style& duration,Style& voice,bool ensure_terminal=true) {
+        auto tagged=prepare(raw, ensure_terminal);
         if (tagged.empty()) return EngineResult::failed;
         auto text=icu::UnicodeString::fromUTF8(tagged);
         I64 ids;
@@ -162,7 +162,7 @@ class Supertonic final : public Engine {
 public:
     Supertonic(std::shared_ptr<SupertonicModel> model,std::string voice,const Json& style,bool prepared=false)
         : model_(std::move(model)), voice_("supertonic-3-"+voice),
-          recipe_(voice_+(prepared ? "-uk-5step-prepared-r1" : "-uk-5step-r1")),
+          recipe_(voice_+(prepared ? "-uk-5step-prepared-r2" : "-uk-5step-r1")),
           duration_(style.at("style_dp")), style_(style.at("style_ttl")), prepared_(prepared) {}
 
     std::string_view backend() const noexcept override { return "supertonic-3-ort-cpu"; }
@@ -181,10 +181,12 @@ public:
         // Bound graph work while keeping clauses together. A slower speed needs a
         // smaller window to stay within the model's duration and memory budget.
         const auto limit=static_cast<std::size_t>(std::clamp(180.f*speed,90.f,240.f));
+        const auto spans=frontend::plan_speech_spans(text,limit,true);
         bool emitted=false;
-        for (const auto& span:frontend::speech_spans(text,limit,true)) {
+        for (std::size_t i=0; i<spans.size(); ++i) {
             if (sink.cancelled()) return EngineResult::cancelled;
-            const auto result=synthesize(span.first,speed,sink);
+            const bool terminal = (i + 1 == spans.size()) || (spans[i + 1].break_before == frontend::SpanBreak::Sentence);
+            const auto result=model_->render(spans[i].text,speed,sink,duration_,style_,terminal);
             if (result!=EngineResult::completed) return result;
             emitted=true;
         }

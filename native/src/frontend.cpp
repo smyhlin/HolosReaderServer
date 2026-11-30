@@ -257,6 +257,36 @@ std::string spell_literal_digits(string_view text) {
     return to_utf8(result);
 }
 
+static bool is_word_core_cp(UChar32 cp) {
+    return u_isalpha(cp) || cp == acute || cp == 0x0300 || cp == U'\'' || cp == 0x2019 || cp == 0x02BC || cp == U'`';
+}
+
+static UnicodeString phonemize_token_preserving_punct(const UnicodeString& token) {
+    if (token.isEmpty()) return {};
+    int32_t start = 0;
+    while (start < token.length()) {
+        const auto cp = token.char32At(start);
+        if (is_word_core_cp(cp)) break;
+        start += U16_LENGTH(cp);
+    }
+    int32_t end = token.length();
+    while (end > start) {
+        const auto prev = token.moveIndex32(end, -1);
+        const auto cp = token.char32At(prev);
+        if (is_word_core_cp(cp)) break;
+        end = prev;
+    }
+    if (start >= end) {
+        UnicodeString out(token);
+        return out.findAndReplace(UnicodeString(u"#"), UnicodeString());
+    }
+    UnicodeString out;
+    if (start > 0) out.append(token, 0, start);
+    out.append(phonemize_word(token.tempSubStringBetween(start, end)));
+    if (end < token.length()) out.append(token, end, token.length() - end);
+    return out.findAndReplace(UnicodeString(u"#"), UnicodeString());
+}
+
 std::string ipa(string_view text) {
     auto unicode = from_utf8(text);
     for (const auto& [from, to] : {std::pair{u"ѐ", u"ѐ"}, {u"Ѐ", u"Ѐ"}, {u"ѝ", u"ѝ"},
@@ -273,13 +303,13 @@ std::string ipa(string_view text) {
             idx += U16_LENGTH(cp);
             continue;
         }
-        result.append(phonemize_word(unicode.tempSubStringBetween(start, idx))).append(u' ');
+        result.append(phonemize_token_preserving_punct(unicode.tempSubStringBetween(start, idx))).append(u' ');
         do {
             idx += U16_LENGTH(unicode.char32At(idx));
         } while (idx < unicode.length() && separator(unicode.char32At(idx)));
         start = idx;
     }
-    return to_utf8(result.append(phonemize_word(unicode.tempSubString(start))));
+    return to_utf8(result.append(phonemize_token_preserving_punct(unicode.tempSubString(start))));
 }
 
 bool contains_ukrainian(string_view text) {
@@ -291,71 +321,246 @@ bool contains_ukrainian(string_view text) {
     return found;
 }
 
-std::vector<std::pair<std::string, bool>> speech_spans(string_view text, std::size_t limit, bool prepared) {
+namespace {
+bool is_combining_stress(UChar32 cp) { return cp == acute || cp == 0x0300; }
+
+std::size_t soft_len(const UnicodeString& s) {
+    std::size_t n = 0;
+    for (int32_t i = 0; i < s.length();) {
+        const auto cp = s.char32At(i);
+        if (!is_combining_stress(cp)) ++n;
+        i += U16_LENGTH(cp);
+    }
+    return n;
+}
+
+bool is_uk_abbrev(const UnicodeString& lower_no_dot) {
+    static constexpr std::array<string_view, 26> abbrevs = {
+        "р", "рр", "ст", "м", "с", "смт", "обл", "вул", "просп", "пл",
+        "проф", "доц", "акад", "ім", "тис", "млн", "млрд", "див", "пор",
+        "т", "д", "п", "н", "е", "др", "рис"
+    };
+    if (lower_no_dot.countChar32() == 1) return true;
+    const auto utf8 = to_utf8(lower_no_dot);
+    return std::ranges::find(abbrevs, utf8) != abbrevs.end();
+}
+
+bool is_dangling_connector(const UnicodeString& word) {
+    UnicodeString stripped;
+    for (int32_t i = 0; i < word.length();) {
+        const auto cp = word.char32At(i);
+        if (u_isalpha(cp)) stripped.append(cp);
+        i += U16_LENGTH(cp);
+    }
+    stripped.toLower(icu::Locale::getRoot());
+    static constexpr std::array<string_view, 30> connectors = {
+        "в", "у", "на", "до", "від", "під", "над", "при", "про", "без",
+        "для", "через", "після", "і", "й", "та", "а", "але", "що", "як",
+        "бо", "чи", "не", "ні", "з", "із", "зі", "за", "по", "об"
+    };
+    const auto utf8 = to_utf8(stripped);
+    return std::ranges::find(connectors, utf8) != connectors.end();
+}
+
+bool is_clause_end(const UnicodeString& word) {
+    if (word.isEmpty()) return false;
+    int32_t t = word.length();
+    while (t > 0) {
+        const auto p = word.moveIndex32(t, -1);
+        const auto cp = word.char32At(p);
+        if (cp != U'»' && cp != U'”' && cp != U')' && cp != U']' && cp != U'"') break;
+        t = p;
+    }
+    if (t <= 0) return false;
+    const auto last = word.char32At(word.moveIndex32(t, -1));
+    return last == U',' || last == U';' || last == U':';
+}
+
+bool is_dash_token(const UnicodeString& word) {
+    return word == UnicodeString(u"—") || word == UnicodeString(u"–") || word == UnicodeString(u"-");
+}
+
+UnicodeString join_words(const std::vector<UnicodeString>& ws, size_t a, size_t b) {
+    UnicodeString out;
+    for (size_t i = a; i < b; ++i) {
+        if (i > a) out.append(u' ');
+        out.append(ws[i]);
+    }
+    return out;
+}
+
+std::vector<UnicodeString> split_overlong_token(const UnicodeString& tok, std::size_t limit) {
+    std::vector<UnicodeString> out;
+    int32_t i = 0;
+    while (i < tok.length()) {
+        int32_t start = i;
+        std::size_t count = 0;
+        while (i < tok.length()) {
+            const auto cp = tok.char32At(i);
+            const bool mark = is_combining_stress(cp);
+            if (!mark && count >= limit) break;
+            if (!mark) ++count;
+            i += U16_LENGTH(cp);
+        }
+        if (i == start) i += U16_LENGTH(tok.char32At(i));
+        out.push_back(tok.tempSubStringBetween(start, i));
+    }
+    return out;
+}
+
+void emit_sentence_words(const std::vector<UnicodeString>& words, std::size_t limit,
+                         SpanBreak initial_break, std::vector<SpeechSpan>& out) {
+    if (words.empty()) return;
+    std::vector<UnicodeString> flat;
+    for (const auto& w : words) {
+        if (soft_len(w) > limit) {
+            for (auto& part : split_overlong_token(w, limit)) flat.push_back(std::move(part));
+        } else {
+            flat.push_back(w);
+        }
+    }
+    std::vector<std::size_t> lens(flat.size());
+    for (size_t i = 0; i < flat.size(); ++i) lens[i] = soft_len(flat[i]);
+    auto range_len = [&](size_t a, size_t b) -> std::size_t {
+        std::size_t total = 0;
+        for (size_t i = a; i < b; ++i) total += (i > a ? 1 : 0) + lens[i];
+        return total;
+    };
+
+    size_t pos = 0;
+    SpanBreak next_brk = initial_break;
+    while (pos < flat.size()) {
+        if (range_len(pos, flat.size()) <= limit) {
+            out.push_back({to_utf8(join_words(flat, pos, flat.size())), out.empty() ? SpanBreak::None : next_brk});
+            break;
+        }
+        size_t end = pos;
+        std::size_t cur = 0;
+        size_t best_clause = 0;
+        while (end < flat.size()) {
+            const std::size_t add = (end > pos ? 1 : 0) + lens[end];
+            if (cur + add > limit && end > pos) break;
+            cur += add;
+            ++end;
+            if (end < flat.size() && (is_clause_end(flat[end - 1]) || is_dash_token(flat[end - 1]))) {
+                if (cur >= limit / 3) best_clause = end;
+            }
+        }
+        size_t split = end;
+        SpanBreak split_kind = SpanBreak::Forced;
+        if (best_clause > pos) {
+            split = best_clause;
+            split_kind = SpanBreak::Clause;
+        } else {
+            // Avoid stranding a dangling preposition/conjunction at the end of a forced split.
+            while (split > pos + 1 && is_dangling_connector(flat[split - 1])) {
+                --split;
+            }
+            // If remaining tail is tiny (< 24 soft points) and fits within modest slack (limit + 12 when limit >= 100), keep intact.
+            const auto rem = range_len(split, flat.size());
+            if (rem < 24 && limit >= 100 && range_len(pos, flat.size()) <= limit + 12) {
+                out.push_back({to_utf8(join_words(flat, pos, flat.size())), out.empty() ? SpanBreak::None : next_brk});
+                break;
+            }
+        }
+        out.push_back({to_utf8(join_words(flat, pos, split)), out.empty() ? SpanBreak::None : next_brk});
+        pos = split;
+        next_brk = split_kind;
+    }
+}
+}  // namespace
+
+std::vector<SpeechSpan> plan_speech_spans(string_view text, std::size_t limit, bool prepared) {
     auto unicode = from_utf8(text);
     unicode.findAndReplace(UnicodeString(u"\r\n"), UnicodeString(u"\n"));
     unicode.findAndReplace(UnicodeString(u"\r"), UnicodeString(u"\n"));
-    std::vector<std::pair<std::string, bool>> spans;
-    UnicodeString line;
-    size_t line_points = 0;
-    const auto flush = [&]() {
-        if (line_points != 0) {
-            spans.emplace_back(to_utf8(line), !spans.empty());
-            line.remove();
-            line_points = 0;
+    std::vector<SpeechSpan> spans;
+    if (!prepared) {
+        UnicodeString line;
+        size_t line_points = 0;
+        const auto flush = [&]() {
+            if (line_points != 0) {
+                spans.push_back({to_utf8(line), spans.empty() ? SpanBreak::None : SpanBreak::Sentence});
+                line.remove();
+                line_points = 0;
+            }
+        };
+        for (int32_t idx = 0; idx < unicode.length();) {
+            decltype(idx) word_end = idx;
+            while (word_end < unicode.length() && !whitespace(unicode.char32At(word_end))) {
+                word_end += U16_LENGTH(unicode.char32At(word_end));
+            }
+            UChar32 last = 0;
+            while (idx < word_end) {
+                auto piece_start = idx;
+                size_t piece_points = 0;
+                while (idx < word_end && piece_points < limit) {
+                    last = unicode.char32At(idx);
+                    idx += U16_LENGTH(last);
+                    ++piece_points;
+                }
+                if (line_points + (line_points != 0) + piece_points > limit) flush();
+                if (line_points != 0) { line.append(u' '); ++line_points; }
+                line.append(unicode, piece_start, idx - piece_start);
+                line_points += piece_points;
+            }
+            if (end_sentence(last)) flush();
+            for (; idx < unicode.length() && whitespace(unicode.char32At(idx));) {
+                if (unicode.charAt(idx) == u'\n' && unicode.charAt(idx + 1) == u'\n') flush();
+                idx += U16_LENGTH(unicode.char32At(idx));
+            }
+        }
+        flush();
+        return spans;
+    }
+
+    std::vector<UnicodeString> sent_words;
+    const auto flush_sentence = [&]() {
+        if (!sent_words.empty()) {
+            emit_sentence_words(sent_words, limit, spans.empty() ? SpanBreak::None : SpanBreak::Sentence, spans);
+            sent_words.clear();
         }
     };
     for (int32_t idx = 0; idx < unicode.length();) {
-        const auto word_start = idx;
-        decltype(idx) word_end = idx;
-        while (word_end < unicode.length() && !whitespace(unicode.char32At(word_end))) {
-            word_end += U16_LENGTH(unicode.char32At(word_end));
-        }
-        UChar32 last = 0;
-        while (idx < word_end) {
-            auto piece_start = idx;
-            size_t piece_points = 0;
-            while (idx < word_end && piece_points < limit) {
-                last = unicode.char32At(idx);
-                idx += U16_LENGTH(last);
-                ++piece_points;
-            }
-            if (line_points + (line_points != 0) + piece_points > limit) {
-                flush();
-            }
-            if (line_points != 0) {
-                line.append(u' ');
-                ++line_points;
-            }
-            line.append(unicode, piece_start, idx - piece_start);
-            line_points += piece_points;
-        }
-        if (prepared) {
-            auto terminal = word_end;
-            while (terminal > word_start) {
-                const auto ch=unicode.char32At(terminal-1);
-                if (ch!=U'»' && ch!=U'”' && ch!=U')' && ch!=U']' && ch!=U'"') break;
-                --terminal;
-            }
-            if (terminal > word_start) last=unicode.char32At(terminal-1);
-            // A single-letter initial and common abbreviations stay with the next word.
-            if (last==U'.' && terminal>word_start) {
-                auto token=unicode.tempSubStringBetween(word_start,terminal-1);
-                token.toLower();
-                if (token.countChar32()==1 || token==UnicodeString(u"ім") || token==UnicodeString(u"вул")
-                    || token==UnicodeString(u"рис") || token==UnicodeString(u"ст")) last=0;
-            }
-        }
-        if (end_sentence(last)) flush();
-        for (; idx < unicode.length() && whitespace(unicode.char32At(idx));) {
-            if (unicode.charAt(idx) == u'\n' && unicode.charAt(idx + 1) == u'\n') {
-                flush();
+        while (idx < unicode.length() && whitespace(unicode.char32At(idx))) {
+            if (unicode.charAt(idx) == u'\n' && idx + 1 < unicode.length() && unicode.charAt(idx + 1) == u'\n') {
+                flush_sentence();
             }
             idx += U16_LENGTH(unicode.char32At(idx));
         }
+        if (idx >= unicode.length()) break;
+        const auto word_start = idx;
+        while (idx < unicode.length() && !whitespace(unicode.char32At(idx))) {
+            idx += U16_LENGTH(unicode.char32At(idx));
+        }
+        const auto word = unicode.tempSubStringBetween(word_start, idx);
+        sent_words.push_back(word);
+
+        auto terminal = idx;
+        while (terminal > word_start) {
+            const auto prev = unicode.moveIndex32(terminal, -1);
+            const auto ch = unicode.char32At(prev);
+            if (ch != U'»' && ch != U'”' && ch != U')' && ch != U']' && ch != U'"') break;
+            terminal = prev;
+        }
+        UChar32 last = terminal > word_start ? unicode.char32At(unicode.moveIndex32(terminal, -1)) : 0;
+        if (last == U'.' && terminal > word_start) {
+            auto token = unicode.tempSubStringBetween(word_start, unicode.moveIndex32(terminal, -1));
+            token.toLower(icu::Locale::getRoot());
+            if (is_uk_abbrev(token)) last = 0;
+        }
+        if (end_sentence(last)) flush_sentence();
     }
-    flush();
+    flush_sentence();
     return spans;
+}
+
+std::vector<std::pair<std::string, bool>> speech_spans(string_view text, std::size_t limit, bool prepared) {
+    auto planned = plan_speech_spans(text, limit, prepared);
+    std::vector<std::pair<std::string, bool>> out;
+    out.reserve(planned.size());
+    for (auto& s : planned) out.emplace_back(std::move(s.text), s.break_before != SpanBreak::None);
+    return out;
 }
 
 std::vector<std::int64_t> encode_with_boundaries(

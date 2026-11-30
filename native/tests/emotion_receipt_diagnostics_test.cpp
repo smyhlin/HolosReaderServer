@@ -78,7 +78,7 @@ void run_emotion_receipt_failure_diagnostics() {
         std::lock_guard lock(jobs.mutex);
         id = jobs.create({std::move(chapter)}, false, 1.0, true,
                          "emotion-fail-id", "fp-emotion-fail", "r1", "",
-                         engine->rate(), false, pacing, {});
+                         engine->rate(), false, false, pacing, {});
         require(!id.empty(), "create emotion job");
     }
 

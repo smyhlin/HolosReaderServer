@@ -16,10 +16,11 @@ CLI options override their corresponding environment variables. Paths are resolv
 | `HOLOS_PORT` | `--port` | `8787`. Use 0 to allocate a loopback test port. |
 | `HOLOS_TOKEN_FILE` | `--token-file` | Unset. Required for the recommended authenticated deployment. Use a private file with a 32–256 character visible ASCII token, such as the hex token generated in the README. |
 | `HOLOS_TOKEN` | | Optional environment token source. Configure exactly one token source. |
-| `HOLOS_OFFLINE` | | `0`. Set to `1` for Save Audio and provide a token. Loads separate CPU inference sessions. |
+| `HOLOS_OFFLINE` | | `0`. Set to `1` for Save Audio and provide a token. Uses separate inference sessions or a separate CUDA worker connection. |
 | `HOLOS_THREADS` | `--threads` | `4`. Direct CPU live ORT intra-op threads, from 1 to 8. The offline worker uses one CPU thread. |
-| `HOLOS_BACKEND` | `--backend` | `cpu`. `triton` is an experimental HolosTTS live route. Supertonic 3 and offline jobs use direct CPU. |
+| `HOLOS_BACKEND` | `--backend` | `cpu`. `triton` is the legacy HolosTTS Play route. Use `triton-cuda` for NVIDIA Holos Play and Save. Supertonic 3 stays on CPU. |
 | `HOLOS_TRITON_URL` | `--triton-url` | Unset. Configure the private base URL for a stock Triton worker when selecting that backend. |
+| `HOLOS_TRITON_DECODER_BATCH` | `--triton-decoder-batch` | `1`. Set 2–8 with `triton-cuda` to match the [provisioned decoder batch limit](triton-native.md). |
 | `HOLOS_STRESS` | `--stress` | Off. Enable the optional HolosTTS dictionary with `1` or the flag after staging the required data. |
 | | `--probe` | Synthesize one built-in test and exit without starting the HTTP listener. |
 | `TMPDIR` | | Process temporary directory, normally `/tmp` on Linux. The offline worker creates a private `holos-chapters-*` directory under it. |

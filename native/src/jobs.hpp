@@ -64,6 +64,8 @@ struct Chapter {
     std::vector<Block> blocks;
     std::array<Artifact,artifact_names.size()> artifacts{};
 };
+struct JobSpoolError : std::runtime_error { using std::runtime_error::runtime_error; };
+
 class Jobs {
     using Clock = std::chrono::steady_clock;
 public:
@@ -351,7 +353,10 @@ public:
         job->fingerprint = std::move(fingerprint);
         job->recipe = std::move(recipe);
         job->voice_plan = std::move(voice_plan);
-        std::filesystem::create_directory(job->dir);
+        std::error_code dir_ec;
+        if (!std::filesystem::create_directory(job->dir, dir_ec) || dir_ec) {
+            throw JobSpoolError("job_spool_unavailable");
+        }
         job->book=book;
         job->speed=speed;
         job->prepared=prepared;

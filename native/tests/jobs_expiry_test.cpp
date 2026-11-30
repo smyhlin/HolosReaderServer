@@ -1,0 +1,176 @@
+#include "jobs.hpp"
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace std::chrono_literals;
+
+namespace {
+
+void require(bool condition, std::string_view reason) {
+    if (!condition) throw std::runtime_error(std::string(reason));
+}
+
+class ControllableEngine final : public holos::Engine {
+public:
+    std::atomic_bool hold_first{true};
+    std::atomic_bool entered_first{false};
+    std::string_view backend() const noexcept override { return "onnx-test"; }
+    holos::EngineResult synthesize(std::string_view text, float, holos::PcmSink& sink) override {
+        if (text == "hold") {
+            entered_first.store(true, std::memory_order_release);
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (hold_first.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                if (sink.cancelled()) return holos::EngineResult::cancelled;
+                std::this_thread::sleep_for(2ms);
+            }
+        }
+        std::array<std::int16_t, 64> samples{};
+        for (size_t i = 0; i < samples.size(); ++i) samples[i] = static_cast<std::int16_t>(i);
+        return sink.send(samples) ? holos::EngineResult::completed : holos::EngineResult::cancelled;
+    }
+};
+
+std::vector<holos::Chapter> make_chapter(std::shared_ptr<holos::Engine> engine, std::string text) {
+    holos::Segment seg{std::move(text), std::move(engine)};
+    holos::Block block{1, {std::move(seg)}};
+    holos::Chapter chapter{1, {std::move(block)}, {}};
+    return {std::move(chapter)};
+}
+
+void wait_for_state(holos::Jobs& jobs, const std::string& id, std::string_view expected) {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard lock(jobs.mutex);
+            auto job = jobs.lookup(id);
+            if (job && job->state == expected) return;
+        }
+        std::this_thread::sleep_for(2ms);
+    }
+    throw std::runtime_error("timed out waiting for job state " + std::string(expected));
+}
+
+void run_fake_clock_expiry() {
+    const auto base = holos::Jobs::Clock::now();
+    std::atomic<std::int64_t> offset_sec{0};
+    auto fake_clock = [&]() { return base + std::chrono::seconds(offset_sec.load(std::memory_order_acquire)); };
+
+    auto engine = std::make_shared<ControllableEngine>();
+    holos::Jobs jobs(engine, {}, fake_clock);
+
+    // 1. Create an active job that stays in "rendering" while fake clock advances +30 min.
+    std::string active_id;
+    {
+        std::lock_guard lock(jobs.mutex);
+        active_id = jobs.create(make_chapter(engine, "hold"), false, 1.0, false,
+                                "job-active", "fp-active", "r1", "", engine->rate(), false);
+        require(!active_id.empty(), "create active job");
+    }
+    const auto enter_deadline = std::chrono::steady_clock::now() + 5s;
+    while (!engine->entered_first.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < enter_deadline) {
+        std::this_thread::sleep_for(2ms);
+    }
+    require(engine->entered_first.load(std::memory_order_acquire), "active job entered rendering");
+
+    // Fill the remaining 3 slots with queued jobs (total 4 = capacity limit).
+    std::vector<std::string> ids = {active_id};
+    {
+        std::lock_guard lock(jobs.mutex);
+        for (int i = 1; i <= 3; ++i) {
+            auto id = jobs.create(make_chapter(engine, "ready"), false, 1.0, false,
+                                  "job-" + std::to_string(i), "fp-" + std::to_string(i),
+                                  "r1", "", engine->rate(), false);
+            require(!id.empty(), "create queued job");
+            ids.push_back(id);
+        }
+        // Advance fake clock +30 minutes: active/queued jobs have no ended timestamp, so none may expire.
+        offset_sec.store(30 * 60, std::memory_order_release);
+        require(jobs.lookup(active_id) != nullptr, "active rendering job must not expire");
+        require(jobs.active_job_count() == 4, "all 4 active/queued jobs must remain counted");
+        auto rejected = jobs.create(make_chapter(engine, "overflow"), false, 1.0, false,
+                                    "job-overflow", "fp-overflow", "r1", "", engine->rate(), false);
+        require(rejected.empty(), "capacity must remain full while active jobs have not ended");
+    }
+
+    // Release the active job so all 4 jobs complete and become "ready" at t = +30m.
+    engine->hold_first.store(false, std::memory_order_release);
+    for (const auto& id : ids) wait_for_state(jobs, id, "ready");
+
+    // Admit a download lease on job-1 before expiry.
+    holos::Jobs::DownloadLease lease;
+    std::filesystem::path leased_dir;
+    std::filesystem::path leased_wav;
+    uint64_t expected_bytes = 0;
+    {
+        std::lock_guard lock(jobs.mutex);
+        auto j1 = jobs.lookup("job-1");
+        require(j1 != nullptr && j1->state == "ready", "job-1 ready");
+        lease = jobs.admit_download(j1);
+        require(static_cast<bool>(lease), "download lease admitted");
+        require(j1->active_downloads.load(std::memory_order_acquire) == 1, "active_downloads refcount == 1");
+        leased_dir = j1->dir;
+        leased_wav = j1->dir / "1" / "chapter.wav";
+        expected_bytes = j1->chapters[0].artifacts[0].bytes;
+        require(expected_bytes > 0 && std::filesystem::exists(leased_wav), "leased wav exists");
+    }
+
+    // Advance +14 minutes (total +44m; 14m since ended): still within 15m retention.
+    offset_sec.store(44 * 60, std::memory_order_release);
+    {
+        std::lock_guard lock(jobs.mutex);
+        for (const auto& id : ids) {
+            require(jobs.lookup(id) != nullptr, "job should not expire at +14m");
+        }
+        auto rejected = jobs.create(make_chapter(engine, "still-full"), false, 1.0, false,
+                                    "job-still-full", "fp-still-full", "r1", "", engine->rate(), false);
+        require(rejected.empty(), "capacity must remain full at +14m");
+    }
+
+    // Advance +1 more minute (total +45m; 15m since ended): ready jobs must expire immediately on lookup/create.
+    offset_sec.store(45 * 60, std::memory_order_release);
+    {
+        std::lock_guard lock(jobs.mutex);
+        for (const auto& id : ids) {
+            require(jobs.lookup(id) == nullptr, "expired ready job must return null on lookup");
+        }
+        require(jobs.active_job_count() == 0, "expired ready jobs must free capacity immediately");
+        auto fresh = jobs.create(make_chapter(engine, "fresh"), false, 1.0, false,
+                                 "job-fresh", "fp-fresh", "r1", "", engine->rate(), false);
+        require(!fresh.empty(), "new job creation must succeed once expired jobs are purged");
+    }
+
+    // Already-admitted download handle must remain safe and readable past expiry!
+    require(lease.job()->active_downloads.load(std::memory_order_acquire) == 1, "lease refcount preserved");
+    require(std::filesystem::exists(leased_wav), "leased artifact must remain on disk past expiry");
+    {
+        std::ifstream in(leased_wav, std::ios::binary | std::ios::ate);
+        require(static_cast<bool>(in), "open leased artifact");
+        require(static_cast<uint64_t>(in.tellg()) == expected_bytes, "leased artifact full size intact");
+    }
+
+    // Releasing the last download lease cleans up the expired job's spool directory.
+    lease.release();
+    require(!std::filesystem::exists(leased_dir), "expired job dir cleaned up after download lease release");
+}
+
+} // namespace
+
+int main() {
+    try {
+        run_fake_clock_expiry();
+        std::cout << "Jobs fake-clock expiry contract checks passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

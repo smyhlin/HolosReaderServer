@@ -126,7 +126,10 @@ std::string_view reason(int status) {
 
 class Connection {
 public:
-    explicit Connection(int fd) : fd(fd), deadline(clock_type::now() + connection_timeout) {}
+    explicit Connection(int fd, std::chrono::milliseconds io_limit = io_timeout,
+                        std::chrono::milliseconds conn_limit = connection_timeout)
+        : fd(fd), io_limit_(io_limit), deadline(clock_type::now() + conn_limit) {}
+    std::chrono::milliseconds io_limit() const noexcept { return io_limit_; }
     bool cancelled() const {
         if (clock_type::now() >= deadline) return true;
         char scratch;
@@ -134,12 +137,17 @@ public:
         // Extra inbound bytes are unsupported pipelining; EOF/reset is also cancellation.
         return rc >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
     }
-    bool write(std::string_view bytes) const {
-        const auto limit = std::min(deadline, clock_type::now() + io_timeout);
+    bool write(std::string_view bytes, bool enforce_connection_deadline = true) const {
+        auto next_limit = [&] {
+            const auto idle = clock_type::now() + io_limit_;
+            return enforce_connection_deadline ? std::min(deadline, idle) : idle;
+        };
+        auto limit = next_limit();
         while (!bytes.empty() && clock_type::now() < limit) {
             const auto n = ::send(fd, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
             if (n > 0) {
                 bytes.remove_prefix(static_cast<std::size_t>(n));
+                if (!bytes.empty()) limit = next_limit();
             } else if (n < 0 && errno == EINTR) {
                 continue;
             } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -176,6 +184,7 @@ public:
 
 private:
     int fd;
+    std::chrono::milliseconds io_limit_;
     clock_type::time_point deadline;
 };
 
@@ -201,7 +210,7 @@ struct Request {
 };
 
 bool headers_valid(Request& request, const Connection& wire) {
-    const auto deadline = clock_type::now() + io_timeout;
+    const auto deadline = clock_type::now() + wire.io_limit();
     std::size_t previous = 0;
     const char* method = nullptr;
     const char* path = nullptr;
@@ -633,7 +642,7 @@ std::optional<std::string> read_body(const Request& request, const Connection& w
     }
     std::string body(length, '\0');
     std::memcpy(body.data(), request.bytes.data() + request.head_size, received);
-    const auto deadline = clock_type::now() + io_timeout;
+    const auto deadline = clock_type::now() + wire.io_limit();
     for (std::size_t offset = received; offset < length;) {
         const auto count = wire.read(body.data() + offset, length - offset, deadline);
         if (count <= 0) {
@@ -1056,8 +1065,9 @@ struct GatewayState {
         if(job->pacing && job->state!="ready") {lock.unlock();return wire.error(409,"chapter_unavailable");}
 #endif
         if (index>=job->completed_chapters) { lock.unlock(); return wire.error(409,"chapter_unavailable"); }
-        auto dir=job->dir / std::to_string(job->chapters[index].id);
-        auto receipt=job->chapters[index].artifacts[artifact-artifact_names.begin()];
+        auto lease = jobs->admit_download(job);
+        auto dir = lease.job()->dir / std::to_string(lease.job()->chapters[index].id);
+        auto receipt = lease.job()->chapters[index].artifacts[artifact - artifact_names.begin()];
         lock.unlock();
         if (downloads.fetch_add(1)>=2) {
             downloads.fetch_sub(1);
@@ -1072,10 +1082,13 @@ struct GatewayState {
         if (!file) return wire.error(500,"artifact_unavailable");
         auto type = name=="chapter.wav" ? "audio/wav" : "text/plain";
         if (!wire.write(std::string("HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: ")+type+
-            "\r\nContent-Length: "+std::to_string(receipt.bytes)+"\r\nX-Holos-Content-SHA256: "+receipt.sha256+"\r\n\r\n")) return;
+            "\r\nContent-Length: "+std::to_string(receipt.bytes)+"\r\nX-Holos-Content-SHA256: "+receipt.sha256+"\r\n\r\n",
+            false)) return;
         std::array<char,32768> data;
-        while (file.read(data.data(),data.size()) || file.gcount())
-            if (!wire.write({data.data(),static_cast<size_t>(file.gcount())})) return;
+        while (file.read(data.data(),data.size()) || file.gcount()) {
+            if (stopped.load(std::memory_order_acquire)) return;
+            if (!wire.write({data.data(),static_cast<size_t>(file.gcount())}, false)) return;
+        }
     }
     std::atomic_bool stopped = false;
     std::atomic_size_t connections = 0;
@@ -1200,7 +1213,13 @@ struct GatewayState {
     }
 #endif
     void connection(int fd) {
-        Connection wire(fd);
+        const auto io_limit = addons.io_timeout_ms > 0
+            ? std::chrono::milliseconds(addons.io_timeout_ms)
+            : std::chrono::duration_cast<std::chrono::milliseconds>(io_timeout);
+        const auto conn_limit = addons.connection_timeout_ms > 0
+            ? std::chrono::milliseconds(addons.connection_timeout_ms)
+            : std::chrono::duration_cast<std::chrono::milliseconds>(connection_timeout);
+        Connection wire(fd, io_limit, conn_limit);
         Request request;
         if (!headers_valid(request, wire)) return;
         if (request.version != 1) return wire.error(505, "http_1_1_required");

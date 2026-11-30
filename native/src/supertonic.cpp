@@ -141,7 +141,7 @@ public:
         }
     }
     EngineResult render(std::string_view raw,float speed,PcmSink& sink,Style& duration,Style& voice,
-                        bool ensure_terminal=true,int depth=0) {
+                        bool ensure_terminal=true,bool allow_split=true,int depth=0) {
         auto tagged=prepare(raw, ensure_terminal);
         if (tagged.empty()) return EngineResult::failed;
         auto text=icu::UnicodeString::fromUTF8(tagged);
@@ -156,12 +156,12 @@ public:
             if (depth >= 6) return EngineResult::failed;
             auto [left, right] = split_over_budget(raw);
             if (left.empty() || right.empty()) return EngineResult::failed;
-            auto r1 = render(left, speed, sink, duration, voice, false, depth + 1);
+            auto r1 = render(left, speed, sink, duration, voice, false, true, depth + 1);
             if (r1 != EngineResult::completed) return r1;
             if (sink.cancelled()) return EngineResult::cancelled;
-            return render(right, speed, sink, duration, voice, ensure_terminal, depth + 1);
+            return render(right, speed, sink, duration, voice, ensure_terminal, true, depth + 1);
         };
-        if (ids.size() > 2048) return split_and_render();
+        if (ids.size() > 2048) return allow_split ? split_and_render() : EngineResult::failed;
         int64_t n=ids.size();
         F32 mask(n,1.f);
         auto ti=tensor(ids,{1,n}), tm=tensor(mask,{1,1,n});
@@ -170,7 +170,7 @@ public:
         auto prediction=run(0,{"text_ids","style_dp","text_mask"},{ti,dp,tm});
         float seconds=prediction.GetTensorData<float>()[0]/speed;
         if (!std::isfinite(seconds)) return EngineResult::failed;
-        if (seconds > 29.0f) return split_and_render();
+        if (allow_split && seconds > 29.0f) return split_and_render();
         int64_t length=std::max<int64_t>(512,std::clamp(seconds,.15f,30.f)*44100);
         int64_t frames=(length+3071)/3072;
         if (sink.cancelled()) return EngineResult::cancelled;
@@ -239,7 +239,7 @@ public:
         for (std::size_t i=0; i<spans.size(); ++i) {
             if (sink.cancelled()) return EngineResult::cancelled;
             const bool terminal = (i + 1 == spans.size()) || (spans[i + 1].break_before == frontend::SpanBreak::Sentence);
-            const auto result=model_->render(spans[i].text,speed,sink,duration_,style_,terminal);
+            const auto result=model_->render(spans[i].text,speed,sink,duration_,style_,terminal,false);
             if (result!=EngineResult::completed) return result;
             emitted=true;
         }

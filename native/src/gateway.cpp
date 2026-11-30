@@ -1224,25 +1224,27 @@ struct GatewayState {
         if (request.path == "/v1/jobs" || request.path.starts_with("/v1/jobs/")) return offline(request,wire);
         if (request.path == "/v1/capabilities" && request.method == "GET") {
             using Json=nlohmann::json;
-            auto describe=[](const Engine& selected) {
+            auto describe=[](const Engine& selected, bool is_live = false) {
                 Json descriptor{{"voice",selected.voice()},{"recipe",selected.recipe()},{"sampleRate",selected.rate()},
                             {"backend",selected.backend()},{"channels",1},{"format","pcm_s16le"}};
                 if (selected.supports_prepared_text()) descriptor["textModes"]={prepared_text_mode};
+#ifdef HOLOS_OGG_OPUS
+                if (is_live && (selected.rate() == 24000 || selected.rate() == 48000)) {
+                    descriptor["audioFormats"] = {"pcm_s16le", "ogg_opus"};
+                    descriptor["opusProfile"] = {
+                        {"codec", "opus"}, {"container", "ogg"}, {"channels", 1},
+                        {"inputSampleRate", selected.rate()}, {"outputSampleRate", 48000},
+                        {"bitrateBps", OggOpusStreamEncoder::kBitrateBps},
+                        {"frameDurationMs", OggOpusStreamEncoder::kFrameDurationMs},
+                        {"timeline", "presentation_frames_after_preskip_excluding_end_padding"}
+                    };
+                }
+#else
+                (void)is_live;
+#endif
                 return descriptor;
             };
-            Json live_desc = describe(*engine);
-#ifdef HOLOS_OGG_OPUS
-            if (engine->rate() == 24000 || engine->rate() == 48000) {
-                live_desc["audioFormats"] = {"pcm_s16le", "ogg_opus"};
-                live_desc["opusProfile"] = {
-                    {"codec", "opus"}, {"container", "ogg"}, {"channels", 1},
-                    {"inputSampleRate", engine->rate()}, {"outputSampleRate", 48000},
-                    {"bitrateBps", OggOpusStreamEncoder::kBitrateBps},
-                    {"frameDurationMs", OggOpusStreamEncoder::kFrameDurationMs},
-                    {"timeline", "presentation_frames_after_preskip_excluding_end_padding"}
-                };
-            }
-#endif
+            Json live_desc = describe(*engine, true);
             Json result{{"apiVersion",1},{"maxTextCodePoints",max_text},{"live",std::move(live_desc)}};
             result["offline"]=nullptr;
             if (jobs) {
@@ -1269,10 +1271,10 @@ struct GatewayState {
                 {"operations",{"enroll","list","delete"}}
             };
             if (!adaptive_live.empty() || !adaptive_offline.empty()) {
-                auto adaptive_descriptors=[&](const VoiceCatalog& catalog,const VoiceCatalog& private_entries={}) {
+                auto adaptive_descriptors=[&](const VoiceCatalog& catalog,const VoiceCatalog& private_entries={},bool is_live=false) {
                     Json result=Json::array();
                     for (const auto* entries:{&catalog,&private_entries}) for (const auto& voice:*entries) {
-                        auto descriptor=describe(*voice);
+                        auto descriptor=describe(*voice, is_live);
                         descriptor["model"]=voice->model_id();
                         result.push_back(std::move(descriptor));
                     }
@@ -1280,7 +1282,7 @@ struct GatewayState {
                 };
                 auto describe_catalog=[&](const VoiceCatalog& live,const VoiceCatalog& offline,const auto& recipe,
                                            const VoiceCatalog& enrolled_live={},const VoiceCatalog& enrolled_offline={}) {
-                    Json descriptor{{"version",1},{"live",adaptive_descriptors(live,enrolled_live)},{"offline",adaptive_descriptors(offline,enrolled_offline)}};
+                    Json descriptor{{"version",1},{"live",adaptive_descriptors(live,enrolled_live,true)},{"offline",adaptive_descriptors(offline,enrolled_offline,false)}};
                     if (!recipe.empty()) descriptor["offlineRecipe"]=recipe;
                     return descriptor;
                 };

@@ -1,4 +1,5 @@
 #include "holos/gateway.hpp"
+#include "opus_ogg.hpp"
 #include "holos/voice_enrollment.hpp"
 #ifdef HOLOS_CONTEXTUAL_STRESS
 #include "holos/contextual_stress.hpp"
@@ -255,6 +256,7 @@ struct InvalidPreparedText {};
 struct UnsupportedAdaptiveVoice {};
 struct PrivateVoiceUnavailable {};
 struct UnsupportedAudioAddon {};
+struct UnsupportedAudioFormat {};
 struct StaleRecipe {};
 using VoiceCatalog = std::vector<std::shared_ptr<Engine>>;
 constexpr std::string_view voice_plan_prefix = "holos-adaptive-voice-plan-v1\n";
@@ -471,6 +473,7 @@ struct Payload {
     bool prepared;
     bool adaptive;
     bool flashsr;
+    bool ogg_opus;
     std::shared_ptr<Engine> engine;
 };
 
@@ -540,7 +543,7 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
     for (const auto& item : object.items()) {
         if (item.key()!="text" && item.key()!="voice" && item.key()!="speed" && item.key()!="textMode" &&
             item.key()!="adaptiveVoiceVersion" && item.key()!="recipe" && item.key()!="audioAddonVersion" &&
-            item.key()!="audioAddons") throw InvalidPayload{};
+            item.key()!="audioAddons" && item.key()!="audioFormat") throw InvalidPayload{};
     }
     double speed = 1.0;
     if (object.contains("speed")) {
@@ -575,9 +578,24 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
          (!object["voice"].is_string() || object["voice"].get<std::string_view>()!=engine->voice()))) {
         throw InvalidPayload{};
     }
+    bool ogg_opus = false;
+    if (object.contains("audioFormat")) {
+        if (!object["audioFormat"].is_string()) throw UnsupportedAudioFormat{};
+        const auto fmt = object["audioFormat"].get<std::string_view>();
+        if (fmt == "ogg_opus") {
+#ifdef HOLOS_OGG_OPUS
+            if (engine->rate() != 24000 && engine->rate() != 48000) throw UnsupportedAudioFormat{};
+            ogg_opus = true;
+#else
+            throw UnsupportedAudioFormat{};
+#endif
+        } else if (fmt != "pcm_s16le") {
+            throw UnsupportedAudioFormat{};
+        }
+    }
     const auto prepared=parse_text_mode(object,*engine);
     return {checked_text(object["text"].get<std::string>(),*engine,prepared),static_cast<float>(speed),
-            prepared,adaptive,flashsr,std::move(engine)};
+            prepared,adaptive,flashsr,ogg_opus,std::move(engine)};
 }
 
 constexpr std::string_view pcm_header =
@@ -907,6 +925,7 @@ struct GatewayState {
               catch (const UnsupportedAdaptiveVoice&) { return wire.error(422,"adaptive_voice_unavailable"); }
               catch (const PrivateVoiceUnavailable&) { return wire.error(422,"private_voice_unavailable"); }
               catch (const UnsupportedAudioAddon&) { return wire.error(422,"audio_addon_unavailable"); }
+        catch (const UnsupportedAudioFormat&) { return wire.error(422,"unsupported_audio_format"); }
               catch (const StaleRecipe&) { return wire.error(412,"recipe_changed"); }
               catch (const InvalidPreparedText&) { return wire.error(422,"invalid_prepared_text"); }
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
@@ -1211,7 +1230,20 @@ struct GatewayState {
                 if (selected.supports_prepared_text()) descriptor["textModes"]={prepared_text_mode};
                 return descriptor;
             };
-            Json result{{"apiVersion",1},{"maxTextCodePoints",max_text},{"live",describe(*engine)}};
+            Json live_desc = describe(*engine);
+#ifdef HOLOS_OGG_OPUS
+            if (engine->rate() == 24000 || engine->rate() == 48000) {
+                live_desc["audioFormats"] = {"pcm_s16le", "ogg_opus"};
+                live_desc["opusProfile"] = {
+                    {"codec", "opus"}, {"container", "ogg"}, {"channels", 1},
+                    {"inputSampleRate", engine->rate()}, {"outputSampleRate", 48000},
+                    {"bitrateBps", OggOpusStreamEncoder::kBitrateBps},
+                    {"frameDurationMs", OggOpusStreamEncoder::kFrameDurationMs},
+                    {"timeline", "presentation_frames_after_preskip_excluding_end_padding"}
+                };
+            }
+#endif
+            Json result{{"apiVersion",1},{"maxTextCodePoints",max_text},{"live",std::move(live_desc)}};
             result["offline"]=nullptr;
             if (jobs) {
                 result["offline"]=describe(jobs->engine());
@@ -1350,6 +1382,33 @@ struct GatewayState {
         std::optional<clock_type::time_point> first_pcm_at;
         std::uint64_t pcm_frames = 0;
         bool started = false, failed = false;
+        const auto write_chunk = [&](const char* data, std::size_t len) -> bool {
+            if (len == 0) return true;
+            std::array<char, 32> length{};
+            const auto encoded = std::to_chars(length.data(), length.data() + length.size(), len, 16);
+            std::vector<char> chunk;
+            chunk.reserve((encoded.ptr - length.data()) + 4 + len);
+            chunk.insert(chunk.end(), length.data(), encoded.ptr);
+            chunk.insert(chunk.end(), {'\r','\n'});
+            chunk.insert(chunk.end(), data, data + len);
+            chunk.insert(chunk.end(), {'\r','\n'});
+            return wire.write({chunk.data(), chunk.size()});
+        };
+#ifdef HOLOS_OGG_OPUS
+        std::unique_ptr<OggOpusStreamEncoder> opus_encoder;
+        if (parsed->ogg_opus) {
+            opus_encoder = std::make_unique<OggOpusStreamEncoder>(
+                parsed->engine->rate(),
+                [&](std::span<const std::uint8_t> page) {
+                    if (failed) return false;
+                    if (!write_chunk(reinterpret_cast<const char*>(page.data()), page.size())) {
+                        failed = true;
+                        return false;
+                    }
+                    return true;
+                });
+        }
+#endif
         PcmSink sink([&] { return stopped.load(std::memory_order_acquire) || wire.cancelled(); },
             [&](std::span<const std::int16_t> samples) {
                 if (failed || samples.empty() || samples.size() > max_samples) {
@@ -1363,6 +1422,10 @@ struct GatewayState {
                 if (!started) {
                     started = true;
                     std::string header(pcm_header);
+                    if (parsed->ogg_opus) {
+                        header.replace(header.find("audio/pcm"), 9, "audio/ogg; codecs=opus");
+                        header.replace(header.find("pcm_s16le"), 9, "ogg_opus");
+                    }
                     header.replace(header.find("24000"),5,std::to_string(parsed->engine->rate()));
                     header.insert(header.size()-2,"X-Holos-Recipe: "+std::string(parsed->engine->recipe())+"\r\n");
                     if (parsed->adaptive || parsed->flashsr)
@@ -1373,20 +1436,20 @@ struct GatewayState {
                         header.insert(header.size()-2,"X-Holos-Text-Mode: "+std::string(prepared_text_mode)+"\r\n");
                     if (!wire.write(header)) { failed = true; return false; }
                 }
-                std::array<char, 32> length{};
-                const auto encoded = std::to_chars(length.data(), length.data() + length.size(),
-                                                   samples.size_bytes(), 16);
-                std::vector<char> chunk;
-                chunk.reserve((encoded.ptr - length.data()) + 4 + samples.size_bytes());
-                chunk.insert(chunk.end(), length.data(), encoded.ptr);
-                chunk.insert(chunk.end(), {'\r','\n'});
+#ifdef HOLOS_OGG_OPUS
+                if (opus_encoder) {
+                    if (!opus_encoder->push_pcm(samples)) failed = true;
+                    return !failed;
+                }
+#endif
+                std::vector<char> pcm_bytes;
+                pcm_bytes.reserve(samples.size_bytes());
                 for (const auto sample : samples) {
                     const auto word = static_cast<std::uint16_t>(sample);
-                    chunk.push_back(static_cast<char>(word & 255));
-                    chunk.push_back(static_cast<char>(word >> 8));
+                    pcm_bytes.push_back(static_cast<char>(word & 255));
+                    pcm_bytes.push_back(static_cast<char>(word >> 8));
                 }
-                chunk.insert(chunk.end(), {'\r','\n'});
-                if (!wire.write({chunk.data(), chunk.size()})) failed = true;
+                if (!write_chunk(pcm_bytes.data(), pcm_bytes.size())) failed = true;
                 return !failed;
             });
         EngineResult result = EngineResult::failed;
@@ -1423,6 +1486,12 @@ struct GatewayState {
             record_play(TimingOutcome::failed);
             if (!started) wire.error(500, "synthesis_failed");
         } else if (started) {
+#ifdef HOLOS_OGG_OPUS
+            if (opus_encoder && !opus_encoder->finish()) {
+                record_play(TimingOutcome::failed);
+                return;
+            }
+#endif
             record_play(TimingOutcome::completed);
             wire.write("0\r\n\r\n");
         } else {

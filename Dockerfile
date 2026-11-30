@@ -2,7 +2,7 @@
 # Python exists only in this build stage, to extract the pinned native ORT .so.
 FROM python:3.12-slim-trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake pkg-config curl ca-certificates libicu-dev libcurl4-openssl-dev libssl-dev \
+    build-essential cmake pkg-config curl ca-certificates libicu-dev libcurl4-openssl-dev libssl-dev libopus-dev libogg-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY native/tools/fetch_ort.sh native/tools/ort-headers.sha256 native/tools/ort-cpu.lock ./native/tools/
@@ -19,7 +19,7 @@ RUN cmake -S native -B /build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DH
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates libcurl4t64 libicu76 libssl3t64 libstdc++6 \
+    ca-certificates libcurl4t64 libicu76 libssl3t64 libstdc++6 libopus0 libogg0 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /artifact/bin/ /usr/local/bin/
 COPY --from=build /ort/lib/libonnxruntime.so /opt/onnxruntime/lib/

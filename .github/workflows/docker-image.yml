@@ -47,7 +47,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config libicu-dev libcurl4-openssl-dev libssl-dev
+            build-essential cmake pkg-config libicu-dev libcurl4-openssl-dev libssl-dev libopus-dev libogg-dev
       - name: Provision pinned ONNX Runtime
         run: PYTHON=python3 native/tools/fetch_ort.sh .local/ort
       - name: Configure and build native targets

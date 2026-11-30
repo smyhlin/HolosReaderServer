@@ -141,8 +141,9 @@ struct PacingJob {
     std::string recipe;
     std::uint32_t base_speed_milli=0;
     Json terminal;
+    virtual ~PacingJob() = default;
     // Mutable members below are confined to the existing worker. Terminal is read only after READY under lock.
-    void render(int chapter,int id,const Stop& stop,const SpeechModel::Emit& emit) {
+    virtual void render(int chapter,int id,const Stop& stop,const SpeechModel::Emit& emit) {
         const auto pos=decisions.size();
         enforce(pos<blocks.size()&&blocks[pos].chapter==static_cast<unsigned>(chapter)&&
                 blocks[pos].id==static_cast<unsigned>(id),"emotion_block_order");

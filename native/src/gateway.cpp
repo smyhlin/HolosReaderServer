@@ -126,7 +126,10 @@ std::string_view reason(int status) {
 
 class Connection {
 public:
-    explicit Connection(int fd) : fd(fd), deadline(clock_type::now() + connection_timeout) {}
+    explicit Connection(int fd, std::chrono::milliseconds io_limit = io_timeout,
+                        std::chrono::milliseconds conn_limit = connection_timeout)
+        : fd(fd), io_limit_(io_limit), deadline(clock_type::now() + conn_limit) {}
+    std::chrono::milliseconds io_limit() const noexcept { return io_limit_; }
     bool cancelled() const {
         if (clock_type::now() >= deadline) return true;
         char scratch;
@@ -134,12 +137,17 @@ public:
         // Extra inbound bytes are unsupported pipelining; EOF/reset is also cancellation.
         return rc >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
     }
-    bool write(std::string_view bytes) const {
-        const auto limit = std::min(deadline, clock_type::now() + io_timeout);
+    bool write(std::string_view bytes, bool enforce_connection_deadline = true) const {
+        auto next_limit = [&] {
+            const auto idle = clock_type::now() + io_limit_;
+            return enforce_connection_deadline ? std::min(deadline, idle) : idle;
+        };
+        auto limit = next_limit();
         while (!bytes.empty() && clock_type::now() < limit) {
             const auto n = ::send(fd, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
             if (n > 0) {
                 bytes.remove_prefix(static_cast<std::size_t>(n));
+                if (!bytes.empty()) limit = next_limit();
             } else if (n < 0 && errno == EINTR) {
                 continue;
             } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -176,6 +184,7 @@ public:
 
 private:
     int fd;
+    std::chrono::milliseconds io_limit_;
     clock_type::time_point deadline;
 };
 
@@ -201,7 +210,7 @@ struct Request {
 };
 
 bool headers_valid(Request& request, const Connection& wire) {
-    const auto deadline = clock_type::now() + io_timeout;
+    const auto deadline = clock_type::now() + wire.io_limit();
     std::size_t previous = 0;
     const char* method = nullptr;
     const char* path = nullptr;
@@ -633,7 +642,7 @@ std::optional<std::string> read_body(const Request& request, const Connection& w
     }
     std::string body(length, '\0');
     std::memcpy(body.data(), request.bytes.data() + request.head_size, received);
-    const auto deadline = clock_type::now() + io_timeout;
+    const auto deadline = clock_type::now() + wire.io_limit();
     for (std::size_t offset = received; offset < length;) {
         const auto count = wire.read(body.data() + offset, length - offset, deadline);
         if (count <= 0) {
@@ -957,7 +966,7 @@ struct GatewayState {
               catch (...) { return wire.error(400,"invalid_chapter"); }
             std::string id;
             Jobs::Handle job;
-            {
+            try {
                 std::lock_guard lock(jobs->mutex);
                 job=jobs->lookup(key);
                 if (job) id=key;
@@ -970,6 +979,21 @@ struct GatewayState {
                                     );
                     if (!id.empty()) job=jobs->lookup(id);
                 }
+            } catch (const JobSpoolError&) {
+                if (timings) {
+                    timings->record(TimingEvent{
+                        .operation = TimingOperation::save,
+                        .queued = true,
+                        .outcome = TimingOutcome::failed,
+                        .queue_wait_ms = 0.0,
+                        .server_first_pcm_ms = std::nullopt,
+                        .synthesis_ms = 0.0,
+                        .total_ms = 0.0,
+                        .pcm_frames = 0,
+                        .sample_rate = (selected_job_voice ? selected_job_voice : job_engine)->rate(),
+                    });
+                }
+                return wire.error(503, "job_spool_unavailable");
             }
             if (!job) {
                 if (timings) {
@@ -1061,8 +1085,9 @@ struct GatewayState {
         if(job->pacing && job->state!="ready") {lock.unlock();return wire.error(409,"chapter_unavailable");}
 #endif
         if (index>=job->completed_chapters) { lock.unlock(); return wire.error(409,"chapter_unavailable"); }
-        auto dir=job->dir / std::to_string(job->chapters[index].id);
-        auto receipt=job->chapters[index].artifacts[artifact-names.begin()];
+        auto lease = jobs->admit_download(job);
+        auto dir = lease.job()->dir / std::to_string(lease.job()->chapters[index].id);
+        auto receipt = lease.job()->chapters[index].artifacts[artifact - names.begin()];
         lock.unlock();
         if (downloads.fetch_add(1)>=2) {
             downloads.fetch_sub(1);
@@ -1077,10 +1102,13 @@ struct GatewayState {
         if (!file) return wire.error(500,"artifact_unavailable");
         auto type = name=="chapter.wav" ? "audio/wav" : (name=="chapter.ogg" ? "audio/ogg" : "text/plain");
         if (!wire.write(std::string("HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: ")+type+
-            "\r\nContent-Length: "+std::to_string(receipt.bytes)+"\r\nX-Holos-Content-SHA256: "+receipt.sha256+"\r\n\r\n")) return;
+            "\r\nContent-Length: "+std::to_string(receipt.bytes)+"\r\nX-Holos-Content-SHA256: "+receipt.sha256+"\r\n\r\n",
+            false)) return;
         std::array<char,32768> data;
-        while (file.read(data.data(),data.size()) || file.gcount())
-            if (!wire.write({data.data(),static_cast<size_t>(file.gcount())})) return;
+        while (file.read(data.data(),data.size()) || file.gcount()) {
+            if (stopped.load(std::memory_order_acquire)) return;
+            if (!wire.write({data.data(),static_cast<size_t>(file.gcount())}, false)) return;
+        }
     }
     std::atomic_bool stopped = false;
     std::atomic_size_t connections = 0;
@@ -1205,7 +1233,13 @@ struct GatewayState {
     }
 #endif
     void connection(int fd) {
-        Connection wire(fd);
+        const auto io_limit = addons.io_timeout_ms > 0
+            ? std::chrono::milliseconds(addons.io_timeout_ms)
+            : std::chrono::duration_cast<std::chrono::milliseconds>(io_timeout);
+        const auto conn_limit = addons.connection_timeout_ms > 0
+            ? std::chrono::milliseconds(addons.connection_timeout_ms)
+            : std::chrono::duration_cast<std::chrono::milliseconds>(connection_timeout);
+        Connection wire(fd, io_limit, conn_limit);
         Request request;
         if (!headers_valid(request, wire)) return;
         if (request.version != 1) return wire.error(505, "http_1_1_required");
@@ -1403,7 +1437,7 @@ struct GatewayState {
         const auto synth_started_at = timings ? clock_type::now() : clock_type::time_point{};
         std::optional<clock_type::time_point> first_pcm_at;
         std::uint64_t pcm_frames = 0;
-        bool started = false, failed = false;
+        bool started = false, failed = false, write_failed = false;
         const auto write_chunk = [&](const char* data, std::size_t len) -> bool {
             if (len == 0) return true;
             std::array<char, 32> length{};
@@ -1424,6 +1458,7 @@ struct GatewayState {
                 [&](std::span<const std::uint8_t> page) {
                     if (failed) return false;
                     if (!write_chunk(reinterpret_cast<const char*>(page.data()), page.size())) {
+                        write_failed = true;
                         failed = true;
                         return false;
                     }
@@ -1456,7 +1491,7 @@ struct GatewayState {
                         header.insert(header.size()-2,"X-Holos-Audio-Addons: "+std::string(flashsr_addon_id)+"\r\n");
                     if (parsed->prepared)
                         header.insert(header.size()-2,"X-Holos-Text-Mode: "+std::string(prepared_text_mode)+"\r\n");
-                    if (!wire.write(header)) { failed = true; return false; }
+                    if (!wire.write(header)) { write_failed = true; failed = true; return false; }
                 }
 #ifdef HOLOS_OGG_OPUS
                 if (opus_encoder) {
@@ -1471,7 +1506,10 @@ struct GatewayState {
                     pcm_bytes.push_back(static_cast<char>(word & 255));
                     pcm_bytes.push_back(static_cast<char>(word >> 8));
                 }
-                if (!write_chunk(pcm_bytes.data(), pcm_bytes.size())) failed = true;
+                if (!write_chunk(pcm_bytes.data(), pcm_bytes.size())) {
+                    write_failed = true;
+                    failed = true;
+                }
                 return !failed;
             });
         EngineResult result = EngineResult::failed;
@@ -1483,7 +1521,10 @@ struct GatewayState {
         } catch (...) {
             // An adapter exception may contain book text; never log it.
         }
-        const auto record_play = [&](TimingOutcome outcome) {
+        const auto synth_ended_at = timings ? clock_type::now() : clock_type::time_point{};
+        const auto record_play = [&](TimingOutcome outcome,
+                                     TimingSynthesisStatus synth_status,
+                                     TimingDeliveryStatus delivery_status) {
             if (!timings) return;
             const auto ended = clock_type::now();
             std::optional<double> first_pcm_ms;
@@ -1492,32 +1533,61 @@ struct GatewayState {
                 .operation = TimingOperation::play,
                 .queued = false,
                 .outcome = outcome,
+                .synthesis_status = synth_status,
+                .delivery_status = delivery_status,
                 .queue_wait_ms = 0.0,
                 .server_first_pcm_ms = first_pcm_ms,
-                .synthesis_ms = duration_ms(ended - synth_started_at),
+                .synthesis_ms = duration_ms(synth_ended_at - synth_started_at),
                 .total_ms = duration_ms(ended - accepted_at),
                 .pcm_frames = pcm_frames,
                 .sample_rate = parsed->engine->rate(),
             });
         };
-        if (sink.cancelled() || result == EngineResult::cancelled) {
-            record_play(TimingOutcome::cancelled);
+        if (result == EngineResult::cancelled || (result != EngineResult::completed && sink.cancelled())) {
+            record_play(TimingOutcome::cancelled, TimingSynthesisStatus::cancelled,
+                        started ? TimingDeliveryStatus::failed : TimingDeliveryStatus::not_started);
             return;
         }
         if (failed || result != EngineResult::completed) {
-            record_play(TimingOutcome::failed);
+            if (write_failed) {
+                record_play(TimingOutcome::delivery_failed,
+                            result == EngineResult::completed
+                                ? TimingSynthesisStatus::succeeded
+                                : TimingSynthesisStatus::failed,
+                            TimingDeliveryStatus::failed);
+            } else {
+                record_play(TimingOutcome::failed, TimingSynthesisStatus::failed,
+                            started ? TimingDeliveryStatus::failed : TimingDeliveryStatus::not_started);
+            }
             if (!started) wire.error(500, "synthesis_failed");
         } else if (started) {
 #ifdef HOLOS_OGG_OPUS
             if (opus_encoder && !opus_encoder->finish()) {
-                record_play(TimingOutcome::failed);
+                if (write_failed) {
+                    record_play(TimingOutcome::delivery_failed,
+                                TimingSynthesisStatus::succeeded,
+                                TimingDeliveryStatus::failed);
+                } else {
+                    record_play(TimingOutcome::failed,
+                                TimingSynthesisStatus::failed,
+                                TimingDeliveryStatus::failed);
+                }
                 return;
             }
 #endif
-            record_play(TimingOutcome::completed);
-            wire.write("0\r\n\r\n");
+            if (wire.cancelled() || !wire.write("0\r\n\r\n")) {
+                record_play(TimingOutcome::delivery_failed,
+                            TimingSynthesisStatus::succeeded,
+                            TimingDeliveryStatus::failed);
+                return;
+            }
+            record_play(TimingOutcome::completed,
+                        TimingSynthesisStatus::succeeded,
+                        TimingDeliveryStatus::succeeded);
         } else {
-            record_play(TimingOutcome::no_speech);
+            record_play(TimingOutcome::no_speech,
+                        TimingSynthesisStatus::no_speech,
+                        TimingDeliveryStatus::not_started);
             wire.error(422, "no_speech");
         }
     }

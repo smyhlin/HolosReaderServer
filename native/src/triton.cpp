@@ -5,6 +5,7 @@
 #include <bit>
 #include <charconv>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -19,6 +20,7 @@ using Bytes = std::vector<std::uint8_t>;
 constexpr std::size_t max_json = 64 * 1024;
 constexpr std::size_t max_rpc_bytes = 8 * 1024 * 1024;
 constexpr std::size_t max_metrics = 1024 * 1024;
+constexpr std::string_view batched_decoder = "holos_decoder_batch";
 constexpr std::string_view version = "1";
 
 [[noreturn]] void fail(const char* code) { throw RuntimeError(code); }
@@ -33,8 +35,8 @@ const char* model(Stage stage) {
     fail("triton_invalid_stage");
 }
 
-std::string route(Stage stage, std::string_view op) {
-    return std::string("/v2/models/") + model(stage) + "/versions/" + std::string(version) +
+std::string route(std::string_view worker, std::string_view op) {
+    return std::string("/v2/models/") + std::string(worker) + "/versions/" + std::string(version) +
            "/" + std::string(op);
 }
 
@@ -201,6 +203,13 @@ using Bits = std::conditional_t<std::is_same_v<T,float>, std::uint32_t, std::uin
 
 template <typename T>
 void append_tensor(Bytes& bytes, const std::vector<T>& values) {
+    if constexpr (std::endian::native == std::endian::little) {
+        const auto offset = bytes.size();
+        const auto size = values.size() * sizeof(T);
+        bytes.resize(offset + size);
+        std::memcpy(bytes.data() + offset, values.data(), size);
+        return;
+    }
     for (const auto value : values) {
         auto bits = std::bit_cast<Bits<T>>(value);
         for (std::size_t i = 0; i < sizeof(T); ++i) {
@@ -212,6 +221,11 @@ void append_tensor(Bytes& bytes, const std::vector<T>& values) {
 
 template <typename T>
 std::vector<T> parse_tensor(std::span<const std::uint8_t> bytes) {
+    if constexpr (std::endian::native == std::endian::little) {
+        std::vector<T> out(bytes.size() / sizeof(T));
+        std::memcpy(out.data(), bytes.data(), bytes.size());
+        return out;
+    }
     std::vector<T> out;
     out.reserve(bytes.size() / sizeof(T));
     while (!bytes.empty()) {
@@ -259,7 +273,7 @@ std::pair<Bytes, std::size_t> encode(const Inputs& inputs, std::span<const std::
     return {std::move(wire), json.size()};
 }
 
-std::vector<Tensor> decode(const Response& response, Stage stage, std::span<const std::string_view> expected) {
+std::vector<Tensor> decode(const Response& response, std::string_view worker, std::span<const std::string_view> expected) {
     constexpr const char* err = "triton_invalid_response";
     if (response.json_length > response.data.size()) fail(err);
     try {
@@ -268,7 +282,7 @@ std::vector<Tensor> decode(const Response& response, Stage stage, std::span<cons
         auto remaining = body.subspan(response.json_length);
         const auto json = Json::parse(head.begin(), head.end());
         const auto& outs = json.at("outputs");
-        if (json.at("model_name") != model(stage) || json.at("model_version") != version ||
+        if (json.at("model_name") != worker || json.at("model_version") != version ||
             !outs.is_array() || outs.size() != expected.size()) fail(err);
         std::vector<Tensor> decoded(expected.size());
         std::vector<bool> done(expected.size(), false);
@@ -303,6 +317,22 @@ std::vector<Tensor> decode(const Response& response, Stage stage, std::span<cons
         fail(err);
     }
 }
+void require_gpu_config(std::string_view base, std::string_view worker, unsigned max_batch) {
+    constexpr const char* err = "triton_incompatible_gpu_config";
+    const auto response = rpc(std::string(base) + route(worker, "config"), max_json);
+    try {
+        const auto config = Json::parse(response.data.begin(), response.data.end());
+        const auto& instances = config.at("instance_group");
+        if (config.at("name") != worker || config.at("backend") != "onnxruntime" ||
+            config.value("max_batch_size", 0U) != max_batch ||
+            !instances.is_array() || instances.empty() ||
+            std::any_of(instances.begin(), instances.end(), [](const auto& group) {
+                return group.at("kind") != "KIND_GPU";
+            }) || (max_batch && !config.at("dynamic_batching").is_object())) fail(err);
+    } catch (const Json::exception&) {
+        fail(err);
+    }
+}
 } // namespace
 
 struct TritonRuntime::Impl {
@@ -310,16 +340,23 @@ struct TritonRuntime::Impl {
     std::mutex mutex;
 };
 
-TritonRuntime::TritonRuntime(std::string base)
-    : base_(base_url(base)), impl_(std::make_unique<Impl>()) {
+TritonRuntime::TritonRuntime(std::string base, bool require_gpu, unsigned model_batch, unsigned window_batch)
+    : base_(base_url(base)), require_gpu_(require_gpu), model_batch_(model_batch),
+      window_batch_(window_batch), impl_(std::make_unique<Impl>()) {
+    if (model_batch < 1 || model_batch > 8 || window_batch < 1 || window_batch > model_batch ||
+        (!require_gpu && model_batch != 1)) fail("triton_invalid_batch_configuration");
     if (!impl_->connection) fail("triton_unavailable");
 }
 TritonRuntime::~TritonRuntime() = default;
 
 void TritonRuntime::ready() const {
     (void)rpc(base_ + "/v2/health/ready", max_json);
-    for (auto stage : {Stage::encoder, Stage::prosody, Stage::source, Stage::decoder})
-        (void)rpc(base_ + route(stage, "ready"), max_json);
+    for (auto stage : {Stage::encoder, Stage::prosody, Stage::source, Stage::decoder}) {
+        const bool batched = stage == Stage::decoder && model_batch_ > 1;
+        const std::string_view worker = batched ? batched_decoder : model(stage);
+        (void)rpc(base_ + route(worker, "ready"), max_json);
+        if (require_gpu_) require_gpu_config(base_, worker, batched ? model_batch_ : 0);
+    }
 }
 
 void TritonRuntime::live() const { (void)rpc(base_ + "/v2/health/live", max_json); }
@@ -330,10 +367,74 @@ std::string TritonRuntime::metrics(std::string_view base) const {
 }
 
 std::vector<Tensor> TritonRuntime::infer(Stage stage, const Inputs& inputs, std::span<const std::string_view> outputs) {
+    return request(model(stage), inputs, outputs);
+}
+
+std::vector<Tensor> TritonRuntime::request(std::string_view worker, const Inputs& inputs,
+                                           std::span<const std::string_view> outputs) {
     auto [body, header_length] = encode(inputs, outputs);
     std::lock_guard lock(impl_->mutex);
-    auto response = rpc(base_ + route(stage, "infer"), max_rpc_bytes, &body, header_length,
+    auto response = rpc(base_ + route(worker, "infer"), max_rpc_bytes, &body, header_length,
                         impl_->connection.get());
-    return decode(response, stage, outputs);
+    return decode(response, worker, outputs);
+}
+std::vector<Tensor> TritonRuntime::decode_windows(std::span<const DecoderWindow> windows) {
+    if (model_batch_ == 1) return Runtime::decode_windows(windows);
+    constexpr const char* err = "triton_invalid_tensor";
+    constexpr std::int64_t channels = 512, samples_per_frame = 600, speaker_dim = 256;
+    if (windows.empty() || windows.size() > window_batch_) fail(err);
+    const auto width = static_cast<std::int64_t>(windows.front().frame_to_token.size());
+    if (width < 1 || width > 80) fail(err);
+    const auto batch = static_cast<std::int64_t>(windows.size());
+    const auto samples = width * samples_per_frame;
+    Inputs inputs{
+        {"window_tokens", {{batch, channels, width}, F32{}}},
+        {"f0", {{batch, 2*width}, F32{}}},
+        {"energy", {{batch, 2*width}, F32{}}},
+        {"source", {{batch, samples}, F32{}}},
+        {"voice", {{batch, speaker_dim}, F32{}}},
+    };
+    for (auto& [name, tensor] : inputs) {
+        const auto count = elements(tensor.shape, err);
+        std::get<F32>(tensor.values).reserve(count);
+    }
+    auto& aligned = std::get<F32>(inputs[0].second.values);
+    auto append = [&](std::size_t index, std::span<const float> values) {
+        auto& data = std::get<F32>(inputs[index].second.values);
+        data.insert(data.end(), values.begin(), values.end());
+    };
+    for (const auto& window : windows) {
+        const auto& shape = window.acoustic_tokens.shape;
+        const auto* tokens = std::get_if<F32>(&window.acoustic_tokens.values);
+        const auto* voice = std::get_if<F32>(&window.voice.values);
+        if (shape.size() != 3 || shape[0] != 1 || shape[1] != channels || shape[2] < 1 ||
+            shape[2] > 512 || !tokens || tokens->size() != static_cast<std::size_t>(channels*shape[2]) ||
+            window.frame_to_token.size() != static_cast<std::size_t>(width) ||
+            window.f0.size() != static_cast<std::size_t>(2*width) || window.energy.size() != window.f0.size() ||
+            window.source.size() != static_cast<std::size_t>(samples) ||
+            window.voice.shape != I64{1, speaker_dim} || !voice || voice->size() != speaker_dim)
+            fail(err);
+        const auto length = shape[2];
+        for (const auto index : window.frame_to_token)
+            if (index < 0 || index >= length) fail(err);
+        for (std::int64_t channel = 0; channel < channels; ++channel)
+            for (const auto index : window.frame_to_token)
+                aligned.push_back((*tokens)[channel*length + index]);
+        append(1, window.f0);
+        append(2, window.energy);
+        append(3, window.source);
+        append(4, *voice);
+    }
+    constexpr std::string_view names[]{"audio"};
+    auto output = request(batched_decoder, inputs, names);
+    const auto* audio = std::get_if<F32>(&output.front().values);
+    if (!audio || output.front().shape != I64{batch, samples}) fail("triton_invalid_response");
+    std::vector<Tensor> result;
+    result.reserve(windows.size());
+    for (std::int64_t row = 0; row < batch; ++row) {
+        const auto begin = audio->begin() + row*samples;
+        result.push_back({{1, samples}, F32(begin, begin + samples)});
+    }
+    return result;
 }
 } // namespace holos

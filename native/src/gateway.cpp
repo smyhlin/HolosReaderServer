@@ -1299,25 +1299,25 @@ struct GatewayState {
                         result["mixedFlashVoiceCatalog"]=describe_catalog(mixed_flash_live,mixed_flash_offline,mixed_flash_offline_recipe,private_live.mixed_flash,private_offline.mixed_flash);
                 }
                 if (!flash_adaptive_live.empty() || !flash_adaptive_offline.empty()) {
-                    Json combined{{"addons",{flashsr_addon_id}},{"live",adaptive_descriptors(flash_adaptive_live,private_live.flash)},
+                    Json combined{{"addons",{flashsr_addon_id}},{"live",adaptive_descriptors(flash_adaptive_live,private_live.flash,true)},
                                   {"offline",adaptive_descriptors(flash_adaptive_offline,private_offline.flash)}};
                     if (!flash_adaptive_offline.empty()) combined["offlineRecipe"]=flash_adaptive_offline_recipe;
                     result["adaptiveVoices"]["audioAddons"]=Json::array({std::move(combined)});
                 }
             }
             if (addons.flash_live || addons.flash_offline) {
-                auto addon_descriptors=[&](const EngineHandle& engine) {
+                auto addon_descriptors=[&](const EngineHandle& engine, bool is_live) {
                     Json result=Json::array();
                     if (engine) {
-                        auto descriptor=describe(*engine);
+                        auto descriptor=describe(*engine, is_live);
                         descriptor["model"]=engine->model_id();
                         descriptor["addons"]={flashsr_addon_id};
                         result.push_back(std::move(descriptor));
                     }
                     return result;
                 };
-                result["audioAddons"]={{"version",1},{"live",addon_descriptors(addons.flash_live)},
-                    {"offline",addon_descriptors(addons.flash_offline)}};
+                result["audioAddons"]={{"version",1},{"live",addon_descriptors(addons.flash_live,true)},
+                    {"offline",addon_descriptors(addons.flash_offline,false)}};
             }
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
             if (addons.paragraph_pacing)

@@ -938,7 +938,7 @@ struct GatewayState {
               catch (...) { return wire.error(400,"invalid_chapter"); }
             std::string id;
             Jobs::Handle job;
-            {
+            try {
                 std::lock_guard lock(jobs->mutex);
                 job=jobs->lookup(key);
                 if (job) id=key;
@@ -951,6 +951,21 @@ struct GatewayState {
                                     );
                     if (!id.empty()) job=jobs->lookup(id);
                 }
+            } catch (const JobSpoolError&) {
+                if (timings) {
+                    timings->record(TimingEvent{
+                        .operation = TimingOperation::save,
+                        .queued = true,
+                        .outcome = TimingOutcome::failed,
+                        .queue_wait_ms = 0.0,
+                        .server_first_pcm_ms = std::nullopt,
+                        .synthesis_ms = 0.0,
+                        .total_ms = 0.0,
+                        .pcm_frames = 0,
+                        .sample_rate = (selected_job_voice ? selected_job_voice : job_engine)->rate(),
+                    });
+                }
+                return wire.error(503, "job_spool_unavailable");
             }
             if (!job) {
                 if (timings) {

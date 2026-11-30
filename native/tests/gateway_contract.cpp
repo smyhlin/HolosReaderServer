@@ -15,6 +15,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <sys/stat.h>
+#include <filesystem>
 #include <utility>
 #include <vector>
 
@@ -457,6 +459,93 @@ void run_timing_diagnostics() {
             job2_ev.at("queueWaitMs").get<double>() + job2_ev.at("synthesisMs").get<double>() - 1.0,
             "totalMs must cover queueWaitMs + synthesisMs");
 }
+
+void run_spool_failure_recovery() {
+    auto tmp_parent = std::filesystem::temp_directory_path() / "holos-s45-spool-test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_parent, ec);
+    std::filesystem::create_directories(tmp_parent);
+    const char* prev_tmp = std::getenv("TMPDIR");
+    std::string saved_tmp = prev_tmp ? prev_tmp : "";
+    setenv("TMPDIR", tmp_parent.c_str(), 1);
+    struct EnvRestore {
+        std::filesystem::path parent;
+        std::string saved;
+        bool had;
+        ~EnvRestore() {
+            if (had) setenv("TMPDIR", saved.c_str(), 1);
+            else unsetenv("TMPDIR");
+            std::error_code e;
+            for (auto& entry : std::filesystem::directory_iterator(parent, e))
+                chmod(entry.path().c_str(), 0700);
+            std::filesystem::remove_all(parent, e);
+        }
+    } restore{tmp_parent, saved_tmp, prev_tmp != nullptr};
+
+    auto live = std::make_shared<Fake>();
+    auto offline = std::make_shared<Fake>();
+    holos::AudioAddonEngines addons;
+    addons.timing_diagnostics = true;
+    holos::Gateway gateway("127.0.0.1", 0, key, live, offline, {}, std::move(addons));
+    std::thread worker([&] { gateway.serve(); });
+    struct Stop {
+        holos::Gateway& g;
+        std::thread& t;
+        ~Stop() { g.stop(); t.join(); }
+    } stop{gateway, worker};
+
+    std::filesystem::path spool_dir;
+    for (auto& entry : std::filesystem::directory_iterator(tmp_parent)) {
+        if (entry.is_directory()) { spool_dir = entry.path(); break; }
+    }
+    require(!spool_dir.empty(), "expected isolated holos-chapters spool dir");
+
+    const std::string job_body = R"({"blocks":[{"id":1,"text":"Hello"}]})";
+    auto put_req = [&](const std::string& path, const std::string& body) {
+        return "PUT " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " + std::string(key) +
+               "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+               "\r\nConnection: close\r\n\r\n" + body;
+    };
+
+    // Make spool unwritable after startup to reproduce Server #45 deterministically.
+    require(chmod(spool_dir.c_str(), 0500) == 0, "chmod 0500 failed");
+
+    // 1) POST /v1/jobs -> structured 503 job_spool_unavailable, no path leak.
+    auto r_post = Client(gateway.port(), req("/v1/jobs", job_body)).rest();
+    status(r_post, 503);
+    auto b_post = json_body(r_post);
+    require(nlohmann::json::parse(b_post).at("error") == "job_spool_unavailable", "POST must return job_spool_unavailable");
+    require(b_post.find("holos-s45-spool-test") == std::string::npos && b_post.find("holos-chapters") == std::string::npos,
+            "POST error must not leak spool path");
+
+    // 2) PUT /v1/jobs/{key} -> structured 503 job_spool_unavailable, no partial reservation.
+    const std::string jkey = "abcdef0123456789abcdef0123456789";
+    auto r_put_fail = Client(gateway.port(), put_req("/v1/jobs/" + jkey, job_body)).rest();
+    status(r_put_fail, 503);
+    auto b_put = json_body(r_put_fail);
+    require(nlohmann::json::parse(b_put).at("error") == "job_spool_unavailable", "PUT must return job_spool_unavailable");
+    require(b_put.find("holos-s45-spool-test") == std::string::npos && b_put.find("holos-chapters") == std::string::npos,
+            "PUT error must not leak spool path");
+
+    // Verify no partial job or key reservation exists.
+    auto r_lookup = Client(gateway.port(), req("/v1/jobs/" + jkey)).rest();
+    status(r_lookup, 404);
+
+    // 3) Recover spool permissions -> exact same keyed PUT succeeds once and reaches ready.
+    require(chmod(spool_dir.c_str(), 0700) == 0, "chmod 0700 failed");
+    auto r_put_ok = Client(gateway.port(), put_req("/v1/jobs/" + jkey, job_body)).rest();
+    status(r_put_ok, 202);
+    bool reached_ready = false;
+    for (int i = 0; i < 200; ++i) {
+        auto poll = Client(gateway.port(), req("/v1/jobs/" + jkey)).rest();
+        status(poll, 200);
+        if (nlohmann::json::parse(json_body(poll)).at("state") == "ready") { reached_ready = true; break; }
+        std::this_thread::sleep_for(5ms);
+    }
+    require(reached_ready, "recovered keyed job must reach ready");
+    status(Client(gateway.port(), delete_req("/v1/jobs/" + jkey)).rest(), 202);
+}
+
 } // namespace
 
 void run_live_final_write_diagnostics() {
@@ -542,6 +631,7 @@ int main() {
         run_connection_admission();
         run_timing_diagnostics();
         run_live_final_write_diagnostics();
+        run_spool_failure_recovery();
         std::cout << "Gateway socket contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

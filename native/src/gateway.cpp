@@ -737,6 +737,9 @@ struct GatewayState {
             receipt["audioAddons"]={flashsr_addon_id};
             receipt["sampleRate"]=job.rate;
         }
+        if (job.ogg_opus) {
+            receipt["audioFormat"]="ogg_opus";
+        }
     }
 
     static nlohmann::json submit_receipt(std::string_view id,const Jobs::Job& job) {
@@ -778,7 +781,7 @@ struct GatewayState {
             std::vector<Chapter> chapters;
             bool book=false;
             bool prepared=false;
-            bool adaptive=false, flashsr=false;
+            bool adaptive=false, flashsr=false, ogg_opus=false;
             auto job_engine=jobs->engine_handle();
             std::string recipe(job_engine->recipe()), voice_plan;
             double speed=1.0;
@@ -825,13 +828,27 @@ struct GatewayState {
                         job_engine=addons.flash_offline;
                         recipe=job_engine->recipe();
                     }
+                    const bool has_audio_format = config.contains("audioFormat");
                     if (!config.is_object() || config.size()!=2+static_cast<size_t>(config.contains("textMode"))+
-                        static_cast<size_t>(adaptive)+2*static_cast<size_t>(flashsr)
+                        static_cast<size_t>(adaptive)+2*static_cast<size_t>(flashsr)+static_cast<size_t>(has_audio_format)
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
                         +static_cast<size_t>(config.contains("emotionPacingRecipe"))
 #endif
                         || !config.at("recipe").is_string() || !config.at("speed").is_number())
                         throw InvalidPayload{};
+                    if (has_audio_format) {
+                        if (!config.at("audioFormat").is_string()) throw UnsupportedAudioFormat{};
+                        const auto fmt = config.at("audioFormat").get<std::string_view>();
+                        if (fmt == "ogg_opus") {
+#ifdef HOLOS_OGG_OPUS
+                            ogg_opus = true;
+#else
+                            throw UnsupportedAudioFormat{};
+#endif
+                        } else if (fmt != "pcm_s16le") {
+                            throw UnsupportedAudioFormat{};
+                        }
+                    }
                     if (adaptive) {
                         if (!keyed || !book) throw InvalidPayload{};
                         if (flashsr && flash_adaptive_offline.empty()) throw UnsupportedAudioAddon{};
@@ -927,6 +944,8 @@ struct GatewayState {
                     add_chapter(0,j.at("blocks"));
                 }
                 if (adaptive) voice_plan=plan_digest(chapters);
+                const int effective_rate = (selected_job_voice ? selected_job_voice : job_engine)->rate();
+                if (ogg_opus && effective_rate != 24000 && effective_rate != 48000) throw UnsupportedAudioFormat{};
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
                 }
 #endif
@@ -953,7 +972,7 @@ struct GatewayState {
                 if (job) id=key;
                 else {
                     id=jobs->create(std::move(chapters),book,speed,prepared,key,fingerprint,std::move(recipe),
-                                    std::move(voice_plan),(selected_job_voice ? selected_job_voice : job_engine)->rate(),flashsr
+                                    std::move(voice_plan),(selected_job_voice ? selected_job_voice : job_engine)->rate(),flashsr,ogg_opus
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
                                     ,std::move(pacing),std::move(paragraph_pacing)
 #endif
@@ -1059,15 +1078,16 @@ struct GatewayState {
             index=static_cast<size_t>(found-job->chapters.begin());
             name.remove_prefix(slash+1);
         }
-        auto artifact=std::find(artifact_names.begin(),artifact_names.end(),name);
-        if (artifact==artifact_names.end()) { lock.unlock(); return wire.error(404,"not_found"); }
+        const auto& names = artifact_names_for(job->ogg_opus);
+        auto artifact=std::find(names.begin(),names.end(),name);
+        if (artifact==names.end()) { lock.unlock(); return wire.error(404,"not_found"); }
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
         if(job->pacing && job->state!="ready") {lock.unlock();return wire.error(409,"chapter_unavailable");}
 #endif
         if (index>=job->completed_chapters) { lock.unlock(); return wire.error(409,"chapter_unavailable"); }
         auto lease = jobs->admit_download(job);
         auto dir = lease.job()->dir / std::to_string(lease.job()->chapters[index].id);
-        auto receipt = lease.job()->chapters[index].artifacts[artifact - artifact_names.begin()];
+        auto receipt = lease.job()->chapters[index].artifacts[artifact - names.begin()];
         lock.unlock();
         if (downloads.fetch_add(1)>=2) {
             downloads.fetch_sub(1);
@@ -1080,7 +1100,7 @@ struct GatewayState {
         auto path = dir / name;
         std::ifstream file(path,std::ios::binary);
         if (!file) return wire.error(500,"artifact_unavailable");
-        auto type = name=="chapter.wav" ? "audio/wav" : "text/plain";
+        auto type = name=="chapter.wav" ? "audio/wav" : (name=="chapter.ogg" ? "audio/ogg" : "text/plain");
         if (!wire.write(std::string("HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: ")+type+
             "\r\nContent-Length: "+std::to_string(receipt.bytes)+"\r\nX-Holos-Content-SHA256: "+receipt.sha256+"\r\n\r\n",
             false)) return;
@@ -1262,8 +1282,9 @@ struct GatewayState {
                 Json descriptor{{"voice",selected.voice()},{"recipe",selected.recipe()},{"sampleRate",selected.rate()},
                             {"backend",selected.backend()},{"channels",1},{"format","pcm_s16le"}};
                 if (selected.supports_prepared_text()) descriptor["textModes"]={prepared_text_mode};
+                (void)is_live;
 #ifdef HOLOS_OGG_OPUS
-                if (is_live && (selected.rate() == 24000 || selected.rate() == 48000)) {
+                if (selected.rate() == 24000 || selected.rate() == 48000) {
                     descriptor["audioFormats"] = {"pcm_s16le", "ogg_opus"};
                     descriptor["opusProfile"] = {
                         {"codec", "opus"}, {"container", "ogg"}, {"channels", 1},
@@ -1273,8 +1294,6 @@ struct GatewayState {
                         {"timeline", "presentation_frames_after_preskip_excluding_end_padding"}
                     };
                 }
-#else
-                (void)is_live;
 #endif
                 return descriptor;
             };

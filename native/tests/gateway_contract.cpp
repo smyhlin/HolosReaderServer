@@ -1,5 +1,10 @@
 #include "holos/gateway.hpp"
 #include <nlohmann/json.hpp>
+#include <openssl/evp.h>
+#ifdef HOLOS_OGG_OPUS
+#include <ogg/ogg.h>
+#include <opus/opus.h>
+#endif
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -15,6 +20,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <sys/stat.h>
+#include <filesystem>
 #include <utility>
 #include <vector>
 
@@ -457,7 +464,563 @@ void run_timing_diagnostics() {
             job2_ev.at("queueWaitMs").get<double>() + job2_ev.at("synthesisMs").get<double>() - 1.0,
             "totalMs must cover queueWaitMs + synthesisMs");
 }
+
+void run_spool_failure_recovery() {
+    auto tmp_parent = std::filesystem::temp_directory_path() / "holos-s45-spool-test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_parent, ec);
+    std::filesystem::create_directories(tmp_parent);
+    const char* prev_tmp = std::getenv("TMPDIR");
+    std::string saved_tmp = prev_tmp ? prev_tmp : "";
+    setenv("TMPDIR", tmp_parent.c_str(), 1);
+    struct EnvRestore {
+        std::filesystem::path parent;
+        std::string saved;
+        bool had;
+        ~EnvRestore() {
+            if (had) setenv("TMPDIR", saved.c_str(), 1);
+            else unsetenv("TMPDIR");
+            std::error_code e;
+            for (auto& entry : std::filesystem::directory_iterator(parent, e))
+                chmod(entry.path().c_str(), 0700);
+            std::filesystem::remove_all(parent, e);
+        }
+    } restore{tmp_parent, saved_tmp, prev_tmp != nullptr};
+
+    auto live = std::make_shared<Fake>();
+    auto offline = std::make_shared<Fake>();
+    holos::AudioAddonEngines addons;
+    addons.timing_diagnostics = true;
+    holos::Gateway gateway("127.0.0.1", 0, key, live, offline, {}, std::move(addons));
+    std::thread worker([&] { gateway.serve(); });
+    struct Stop {
+        holos::Gateway& g;
+        std::thread& t;
+        ~Stop() { g.stop(); t.join(); }
+    } stop{gateway, worker};
+
+    std::filesystem::path spool_dir;
+    for (auto& entry : std::filesystem::directory_iterator(tmp_parent)) {
+        if (entry.is_directory()) { spool_dir = entry.path(); break; }
+    }
+    require(!spool_dir.empty(), "expected isolated holos-chapters spool dir");
+
+    const std::string job_body = R"({"blocks":[{"id":1,"text":"Hello"}]})";
+    auto put_req = [&](const std::string& path, const std::string& body) {
+        return "PUT " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " + std::string(key) +
+               "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+               "\r\nConnection: close\r\n\r\n" + body;
+    };
+
+    // Make spool unwritable after startup to reproduce Server #45 deterministically.
+    require(chmod(spool_dir.c_str(), 0500) == 0, "chmod 0500 failed");
+
+    // 1) POST /v1/jobs -> structured 503 job_spool_unavailable, no path leak.
+    auto r_post = Client(gateway.port(), req("/v1/jobs", job_body)).rest();
+    status(r_post, 503);
+    auto b_post = json_body(r_post);
+    require(nlohmann::json::parse(b_post).at("error") == "job_spool_unavailable", "POST must return job_spool_unavailable");
+    require(b_post.find("holos-s45-spool-test") == std::string::npos && b_post.find("holos-chapters") == std::string::npos,
+            "POST error must not leak spool path");
+
+    // 2) PUT /v1/jobs/{key} -> structured 503 job_spool_unavailable, no partial reservation.
+    const std::string jkey = "abcdef0123456789abcdef0123456789";
+    auto r_put_fail = Client(gateway.port(), put_req("/v1/jobs/" + jkey, job_body)).rest();
+    status(r_put_fail, 503);
+    auto b_put = json_body(r_put_fail);
+    require(nlohmann::json::parse(b_put).at("error") == "job_spool_unavailable", "PUT must return job_spool_unavailable");
+    require(b_put.find("holos-s45-spool-test") == std::string::npos && b_put.find("holos-chapters") == std::string::npos,
+            "PUT error must not leak spool path");
+
+    // Verify no partial job or key reservation exists.
+    auto r_lookup = Client(gateway.port(), req("/v1/jobs/" + jkey)).rest();
+    status(r_lookup, 404);
+
+    // 3) Recover spool permissions -> exact same keyed PUT succeeds once and reaches ready.
+    require(chmod(spool_dir.c_str(), 0700) == 0, "chmod 0700 failed");
+    auto r_put_ok = Client(gateway.port(), put_req("/v1/jobs/" + jkey, job_body)).rest();
+    status(r_put_ok, 202);
+    bool reached_ready = false;
+    for (int i = 0; i < 200; ++i) {
+        auto poll = Client(gateway.port(), req("/v1/jobs/" + jkey)).rest();
+        status(poll, 200);
+        if (nlohmann::json::parse(json_body(poll)).at("state") == "ready") { reached_ready = true; break; }
+        std::this_thread::sleep_for(5ms);
+    }
+    require(reached_ready, "recovered keyed job must reach ready");
+    status(Client(gateway.port(), delete_req("/v1/jobs/" + jkey)).rest(), 202);
+}
+
 } // namespace
+
+void run_live_final_write_diagnostics() {
+    class FinalWriteRaceEngine final : public holos::Engine {
+    public:
+        std::mutex mu;
+        std::condition_variable cv;
+        bool release_complete = false;
+        bool sent_pcm = false;
+        std::string_view backend() const noexcept override { return "onnx-test"; }
+        holos::EngineResult synthesize(std::string_view, float, holos::PcmSink& sink) override {
+            if (!sink.send(std::array<std::int16_t, 4>{10, -20, 30, -40}))
+                return holos::EngineResult::cancelled;
+            {
+                std::lock_guard lock(mu);
+                sent_pcm = true;
+            }
+            cv.notify_all();
+            std::unique_lock lock(mu);
+            cv.wait_for(lock, 3s, [&] { return release_complete; });
+            // Return completed after client has already closed its socket so final "0\r\n\r\n" write fails.
+            return holos::EngineResult::completed;
+        }
+    };
+
+    auto live = std::make_shared<FinalWriteRaceEngine>();
+    holos::AudioAddonEngines addons;
+    addons.timing_diagnostics = true;
+    holos::Gateway gateway("127.0.0.1", 0, key, live, {}, {}, std::move(addons));
+    std::thread worker([&] { gateway.serve(); });
+    struct StopGuard {
+        holos::Gateway& gw;
+        std::thread& t;
+        ~StopGuard() { gw.stop(); t.join(); }
+    } guard{gateway, worker};
+
+    {
+        Client c(gateway.port(), req("/v1/synthesize", R"({"text":"PRIVATE_PASSAGE_ENDPOINT_SECRET"})"));
+        status(c.until("\r\n\r\n"), 200);
+        c.until("8\r\n");
+        std::unique_lock lock(live->mu);
+        require(live->cv.wait_for(lock, 2s, [&] { return live->sent_pcm; }), "engine sent pcm");
+        // Drop client connection before engine returns completed so final terminator write fails.
+        c.close();
+        std::this_thread::sleep_for(15ms);
+        live->release_complete = true;
+    }
+    live->cv.notify_all();
+
+    // Poll /v1/diagnostics/timings until the event is recorded.
+    nlohmann::json diag;
+    std::string raw;
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto resp = Client(gateway.port(), req("/v1/diagnostics/timings")).rest();
+        status(resp, 200);
+        auto pos = resp.find("\r\n\r\n");
+        require(pos != std::string::npos, "diag headers");
+        raw = resp.substr(pos + 4);
+        diag = nlohmann::json::parse(raw);
+        if (!diag.at("events").empty()) break;
+        std::this_thread::sleep_for(5ms);
+    }
+    require(diag.at("events").size() == 1, "expected 1 live delivery_failed event");
+    const auto& ev = diag.at("events")[0];
+    require(ev.at("operation") == "play", "live delivery_failed op");
+    require(ev.at("outcome") == "delivery_failed", "live final-write failure must record delivery_failed");
+    require(ev.at("synthesisStatus") == "succeeded", "live final-write failure must record synthesisStatus=succeeded");
+    require(ev.at("deliveryStatus") == "failed", "live final-write failure must record deliveryStatus=failed");
+    require(ev.at("pcmFrames").get<std::uint64_t>() == 4, "live delivery_failed pcmFrames");
+
+    // Strictly bounded label hygiene: zero user text, token, voice ID, or private endpoint.
+    require(raw.find("PRIVATE_PASSAGE_ENDPOINT_SECRET") == std::string::npos, "leaked text");
+    require(raw.find(std::string(key)) == std::string::npos, "leaked token");
+    require(raw.find("holos-uk") == std::string::npos, "leaked voice id");
+    require(raw.find("127.0.0.1") == std::string::npos, "leaked endpoint");
+}
+
+void run_slow_delivery_and_stuck_reader() {
+    class LargeEngine final : public holos::Engine {
+    public:
+        std::string_view backend() const noexcept override { return "onnx-test"; }
+        holos::EngineResult synthesize(std::string_view, float, holos::PcmSink& sink) override {
+            // Emit 4 MB of PCM (2,097,152 int16 samples) in 8192-sample chunks so the
+            // resulting chapter.wav exceeds typical loopback socket buffers.
+            std::vector<std::int16_t> chunk(8192, 1234);
+            for (int i = 0; i < 256; ++i) {
+                if (sink.cancelled()) return holos::EngineResult::cancelled;
+                if (!sink.send(chunk)) return holos::EngineResult::cancelled;
+            }
+            return holos::EngineResult::completed;
+        }
+    };
+
+    auto live = std::make_shared<Fake>();
+    auto offline = std::make_shared<LargeEngine>();
+    holos::AudioAddonEngines addons;
+    addons.io_timeout_ms = 200;
+    addons.connection_timeout_ms = 250;
+    holos::Gateway gateway("127.0.0.1", 0, key, live, offline, {}, std::move(addons));
+    std::thread worker([&] { gateway.serve(); });
+    struct StopGuard {
+        holos::Gateway& gw;
+        std::thread& t;
+        ~StopGuard() { gw.stop(); t.join(); }
+    } guard{gateway, worker};
+
+    auto post_job = [&]() {
+        const std::string body = R"({"blocks":[{"id":1,"text":"slow download test"}]})";
+        auto resp = Client(gateway.port(), req("/v1/jobs", body)).rest();
+        status(resp, 202);
+        auto pos = resp.find("\r\n\r\n");
+        require(pos != std::string::npos, "job post headers");
+        return nlohmann::json::parse(resp.substr(pos + 4)).at("id").get<std::string>();
+    };
+    const auto job_id = post_job();
+    const auto poll_deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < poll_deadline) {
+        auto resp = Client(gateway.port(), req("/v1/jobs/" + job_id)).rest();
+        status(resp, 200);
+        auto pos = resp.find("\r\n\r\n");
+        auto state = nlohmann::json::parse(resp.substr(pos + 4)).at("state").get<std::string>();
+        if (state == "ready") break;
+        require(state != "failed" && state != "cancelled", "job failed unexpectedly: " + state);
+        std::this_thread::sleep_for(5ms);
+    }
+
+    auto open_download_fd = [&](int rcvbuf) {
+        int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        require(fd >= 0, "download socket");
+        if (rcvbuf > 0) ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+        timeval tv{3, 0};
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(gateway.port());
+        require(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "download connect");
+        auto request = req("/v1/jobs/" + job_id + "/chapter.wav");
+        std::string_view rem(request);
+        while (!rem.empty()) {
+            auto n = ::send(fd, rem.data(), rem.size(), MSG_NOSIGNAL);
+            require(n > 0, "download send");
+            rem.remove_prefix(static_cast<std::size_t>(n));
+        }
+        return fd;
+    };
+
+    auto read_headers = [&](int fd, std::string& leftover) -> std::size_t {
+        std::string buf;
+        std::array<char, 4096> tmp{};
+        while (buf.find("\r\n\r\n") == std::string::npos) {
+            auto n = ::recv(fd, tmp.data(), tmp.size(), 0);
+            require(n > 0, "download header recv");
+            buf.append(tmp.data(), static_cast<std::size_t>(n));
+        }
+        auto end = buf.find("\r\n\r\n");
+        auto head = buf.substr(0, end);
+        status(head, 200);
+        auto cl_pos = head.find("Content-Length: ");
+        require(cl_pos != std::string::npos, "download content-length");
+        cl_pos += 16;
+        auto cl_end = head.find("\r\n", cl_pos);
+        auto expected = std::stoull(head.substr(cl_pos, cl_end - cl_pos));
+        leftover = buf.substr(end + 4);
+        return static_cast<std::size_t>(expected);
+    };
+
+    // (a1) Slow continuously-progressing GET exceeding connection_timeout_ms (250ms),
+    // with continuous progress well within io_timeout_ms (200ms).
+    {
+        int fd = open_download_fd(65536);
+        std::string leftover;
+        const auto start = std::chrono::steady_clock::now();
+        const auto expected = read_headers(fd, leftover);
+        std::size_t total = leftover.size();
+        std::vector<char> chunk(131072);
+        int paced_reads = 0;
+        for (;;) {
+            auto n = ::recv(fd, chunk.data(), chunk.size(), 0);
+            if (n == 0) break;
+            require(n > 0, "slow download interrupted before eof");
+            total += static_cast<std::size_t>(n);
+            if (paced_reads < 30) {
+                ++paced_reads;
+                std::this_thread::sleep_for(12ms);
+            }
+        }
+        ::close(fd);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        require(elapsed_ms > 300, "slow download should exceed connection_timeout_ms (250ms)");
+        require(total == expected, "slow download truncated: got " + std::to_string(total) +
+                " expected " + std::to_string(expected));
+    }
+
+    // (a2) Stuck readers: occupy both download slots, read headers, then stop reading.
+    // Server must time them out after io_timeout_ms (~120ms) and free download slots.
+    {
+        int stuck1 = open_download_fd(4096);
+        int stuck2 = open_download_fd(4096);
+        std::string l1, l2;
+        const auto expected = read_headers(stuck1, l1);
+        read_headers(stuck2, l2);
+        // Wait for stuck readers to time out (~120ms) and verify a fresh download succeeds.
+        const auto recover_deadline = std::chrono::steady_clock::now() + 2s;
+        bool recovered = false;
+        while (std::chrono::steady_clock::now() < recover_deadline) {
+            int fd = open_download_fd(0);
+            std::string buf;
+            std::array<char, 4096> tmp{};
+            auto n = ::recv(fd, tmp.data(), tmp.size(), 0);
+            if (n > 0) buf.append(tmp.data(), static_cast<std::size_t>(n));
+            if (buf.starts_with("HTTP/1.1 503")) {
+                ::close(fd);
+                std::this_thread::sleep_for(25ms);
+                continue;
+            }
+            while (buf.find("\r\n\r\n") == std::string::npos) {
+                n = ::recv(fd, tmp.data(), tmp.size(), 0);
+                require(n > 0, "recovery header recv");
+                buf.append(tmp.data(), static_cast<std::size_t>(n));
+            }
+            auto end = buf.find("\r\n\r\n");
+            status(buf.substr(0, end), 200);
+            std::size_t got = buf.size() - (end + 4);
+            std::array<char, 32768> drain{};
+            while ((n = ::recv(fd, drain.data(), drain.size(), 0)) > 0)
+                got += static_cast<std::size_t>(n);
+            ::close(fd);
+            require(got == expected, "recovered download byte count mismatch");
+            recovered = true;
+            break;
+        }
+        ::close(stuck1);
+        ::close(stuck2);
+        require(recovered, "stuck readers never timed out to release download slots");
+    }
+}
+
+std::string put_req(std::string_view path, std::string_view body, std::string_view key_value = key) {
+    std::string result = "PUT ";
+    result += path;
+    result += " HTTP/1.1\r\nHost: localhost";
+    if (!key_value.empty()) result += "\r\nAuthorization: Bearer " + std::string(key_value);
+    result += "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+              "\r\nConnection: close\r\n\r\n";
+    result += body;
+    return result;
+}
+
+std::string sha256_hex(std::string_view data) {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    require(ctx && EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) == 1, "sha256 init");
+    require(EVP_DigestUpdate(ctx.get(), data.data(), data.size()) == 1, "sha256 update");
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned size = 0;
+    require(EVP_DigestFinal_ex(ctx.get(), digest.data(), &size) == 1 && size == 32, "sha256 final");
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (unsigned i = 0; i < size; ++i) {
+        out.push_back(hex[digest[i] >> 4]);
+        out.push_back(hex[digest[i] & 15]);
+    }
+    return out;
+}
+
+std::string header_value(std::string_view response, std::string_view name) {
+    const auto sep = response.find("\r\n\r\n");
+    require(sep != std::string_view::npos, "missing header separator");
+    std::string_view headers = response.substr(0, sep);
+    std::string needle = "\r\n" + std::string(name) + ": ";
+    const auto pos = headers.find(needle);
+    require(pos != std::string_view::npos, "missing header " + std::string(name));
+    const auto start = pos + needle.size();
+    const auto end = headers.find("\r\n", start);
+    return std::string(headers.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start));
+}
+
+std::string raw_body(std::string_view response) {
+    const auto sep = response.find("\r\n\r\n");
+    require(sep != std::string_view::npos, "missing body separator");
+    return std::string(response.substr(sep + 4));
+}
+
+void run_compressed_save_contract() {
+    auto live = std::make_shared<Fake>();
+    auto offline = std::make_shared<Fake>();
+    holos::Gateway gateway("127.0.0.1", 0, key, live, offline);
+    std::thread worker([&] { gateway.serve(); });
+    struct Stop {
+        holos::Gateway& gw;
+        std::thread& t;
+        ~Stop() { gw.stop(); t.join(); }
+    } guard{gateway, worker};
+
+    const auto caps_resp = Client(gateway.port(), req("/v1/capabilities")).rest();
+    status(caps_resp, 200);
+    const auto caps = nlohmann::json::parse(json_body(caps_resp));
+    const auto& off_caps = caps.at("offline");
+    const auto recipe = off_caps.at("recipe").get<std::string>();
+#ifdef HOLOS_OGG_OPUS
+    require(off_caps.contains("audioFormats") && off_caps.at("audioFormats") == nlohmann::json({"pcm_s16le", "ogg_opus"}),
+            "offline capabilities must advertise pcm_s16le and ogg_opus");
+    require(off_caps.contains("opusProfile") && off_caps.at("opusProfile").at("codec") == "opus" &&
+            off_caps.at("opusProfile").at("container") == "ogg" &&
+            off_caps.at("opusProfile").at("inputSampleRate") == 24000 &&
+            off_caps.at("opusProfile").at("outputSampleRate") == 48000,
+            "offline capabilities must advertise opusProfile");
+#else
+    require(!off_caps.contains("audioFormats") && !off_caps.contains("opusProfile"),
+            "offline capabilities must omit opus when HOLOS_ENABLE_OGG_OPUS=OFF");
+#endif
+
+    auto make_body = [&](std::optional<std::string_view> fmt) {
+        nlohmann::json cfg{{"recipe", recipe}, {"speed", 1.0}};
+        if (fmt) cfg["audioFormat"] = *fmt;
+        nlohmann::json body{
+            {"config", std::move(cfg)},
+            {"chapters", nlohmann::json::array({
+                {{"id", 1}, {"blocks", nlohmann::json::array({
+                    {{"id", 0}, {"text", "first"}},
+                    {{"id", 2}, {"text", "second"}}
+                })}}
+            })}
+        };
+        return body.dump();
+    };
+
+    // Invalid audioFormat rejected with 422
+    const auto bad_fmt = Client(gateway.port(), put_req("/v1/jobs/00000000000000000000000000000001", make_body("mp3"))).rest();
+    status(bad_fmt, 422);
+    require(nlohmann::json::parse(json_body(bad_fmt)).at("error") == "unsupported_audio_format", "invalid format error");
+
+    // Legacy default PCM job produces chapter.wav and 404s on chapter.ogg
+    const std::string pcm_id = "00000000000000000000000000000002";
+    const auto pcm_submit = Client(gateway.port(), put_req("/v1/jobs/" + pcm_id, make_body(std::nullopt))).rest();
+    status(pcm_submit, 202);
+    require(!nlohmann::json::parse(json_body(pcm_submit)).contains("audioFormat"), "default job omits audioFormat");
+    for (int i = 0; i < 200; ++i) {
+        const auto poll = Client(gateway.port(), req("/v1/jobs/" + pcm_id)).rest();
+        status(poll, 200);
+        if (nlohmann::json::parse(json_body(poll)).at("state") == "ready") break;
+        std::this_thread::sleep_for(10ms);
+    }
+    const auto pcm_wav = Client(gateway.port(), req("/v1/jobs/" + pcm_id + "/chapters/1/chapter.wav")).rest();
+    status(pcm_wav, 200);
+    require(header_value(pcm_wav, "Content-Type") == "audio/wav", "pcm wav mime");
+    status(Client(gateway.port(), req("/v1/jobs/" + pcm_id + "/chapters/1/chapter.ogg")).rest(), 404);
+    status(Client(gateway.port(), delete_req("/v1/jobs/" + pcm_id)).rest(), 202);
+
+    // Opt-in ogg_opus job
+    const std::string opus_id = "00000000000000000000000000000003";
+    const auto opus_body = make_body("ogg_opus");
+    const auto opus_submit = Client(gateway.port(), put_req("/v1/jobs/" + opus_id, opus_body)).rest();
+#ifndef HOLOS_OGG_OPUS
+    status(opus_submit, 422);
+    require(nlohmann::json::parse(json_body(opus_submit)).at("error") == "unsupported_audio_format",
+            "ogg_opus must be rejected when HOLOS_ENABLE_OGG_OPUS=OFF");
+#else
+    status(opus_submit, 202);
+    const auto receipt = nlohmann::json::parse(json_body(opus_submit));
+    require(receipt.at("audioFormat") == "ogg_opus", "submit receipt audioFormat");
+    require(receipt.at("requestSha256") == sha256_hex(opus_body), "submit receipt requestSha256");
+
+    // Idempotent retry succeeds; conflicting format on same job id returns 409
+    status(Client(gateway.port(), put_req("/v1/jobs/" + opus_id, opus_body)).rest(), 202);
+    status(Client(gateway.port(), put_req("/v1/jobs/" + opus_id, make_body("pcm_s16le"))).rest(), 409);
+
+    nlohmann::json final_status;
+    for (int i = 0; i < 200; ++i) {
+        const auto poll = Client(gateway.port(), req("/v1/jobs/" + opus_id)).rest();
+        status(poll, 200);
+        final_status = nlohmann::json::parse(json_body(poll));
+        if (final_status.at("state") == "ready") break;
+        std::this_thread::sleep_for(10ms);
+    }
+    require(final_status.at("state") == "ready", "opus job ready");
+    require(final_status.at("audioFormat") == "ogg_opus", "status audioFormat");
+    status(Client(gateway.port(), req("/v1/jobs/" + opus_id + "/chapters/1/chapter.wav")).rest(), 404);
+
+    auto fetch = [&](std::string_view name, std::string_view expected_mime) {
+        const auto resp = Client(gateway.port(), req("/v1/jobs/" + opus_id + "/chapters/1/" + std::string(name))).rest();
+        status(resp, 200);
+        require(header_value(resp, "Content-Type") == expected_mime, "artifact mime");
+        const auto data = raw_body(resp);
+        require(std::stoull(header_value(resp, "Content-Length")) == data.size(), "artifact content-length");
+        require(header_value(resp, "X-Holos-Content-SHA256") == sha256_hex(data), "artifact sha256");
+        return data;
+    };
+
+    const auto ogg_data = fetch("chapter.ogg", "audio/ogg");
+    const auto idx_data = fetch("chapter.wav.idx", "text/plain");
+    const auto ready_data = fetch("chapter.wav.ready", "text/plain");
+
+    // Parse ready manifest and verify per-artifact digests/lengths
+    std::map<std::string, std::string> kv;
+    std::size_t pos = 0;
+    while (pos < ready_data.size()) {
+        const auto nl = ready_data.find('\n', pos);
+        const auto line = ready_data.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        const auto eq = line.find('=');
+        if (eq != std::string::npos) kv[line.substr(0, eq)] = line.substr(eq + 1);
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    require(kv["version"] == "2", "ready version");
+    require(kv["sampleRate"] == "24000", "ready sampleRate");
+    require(kv["blockCount"] == "2", "ready blockCount");
+    require(kv["audioFormat"] == "ogg_opus", "ready audioFormat");
+    require(kv["audioFile"] == "chapter.ogg", "ready audioFile");
+    require(std::stoull(kv["audioBytes"]) == ogg_data.size(), "ready audioBytes");
+    require(kv["audioSha256"] == sha256_hex(ogg_data), "ready audioSha256");
+    require(std::stoull(kv["indexBytes"]) == idx_data.size(), "ready indexBytes");
+    require(kv["indexSha256"] == sha256_hex(idx_data), "ready indexSha256");
+    const auto data_bytes = std::stoull(kv["dataBytes"]);
+    const auto expected_24k_frames = data_bytes / 2;
+    // Fake emits 3 samples per block + 6240 pause samples (24000 * 260 / 1000) -> 6243 per block, 12486 total.
+    require(expected_24k_frames == 12486, "canonical 24k frame count");
+    require(idx_data == "0\t0\t3\n2\t6243\t3\n", "canonical idx offsets starting at frame 0");
+
+    // Decode chapter.ogg and verify exact presentation frames after pre-skip and end-trim
+    ogg_sync_state oy{};
+    ogg_sync_init(&oy);
+    char* buf = ogg_sync_buffer(&oy, static_cast<long>(ogg_data.size()));
+    std::memcpy(buf, ogg_data.data(), ogg_data.size());
+    ogg_sync_wrote(&oy, static_cast<long>(ogg_data.size()));
+    ogg_page og{};
+    ogg_stream_state os{};
+    bool os_init = false;
+    int err = OPUS_OK;
+    OpusDecoder* dec = opus_decoder_create(48000, 1, &err);
+    require(dec && err == OPUS_OK, "opus decoder create");
+    std::uint16_t pre_skip = 0;
+    std::int64_t final_granule = -1;
+    std::size_t decoded_48k = 0;
+    std::vector<std::int16_t> frame(5760);
+    int pkt_idx = 0;
+    while (ogg_sync_pageout(&oy, &og) == 1) {
+        if (!os_init) { ogg_stream_init(&os, ogg_page_serialno(&og)); os_init = true; }
+        ogg_stream_pagein(&os, &og);
+        ogg_packet op{};
+        while (ogg_stream_packetout(&os, &op) == 1) {
+            if (pkt_idx == 0) {
+                require(op.bytes >= 19 && std::memcmp(op.packet, "OpusHead", 8) == 0, "OpusHead");
+                pre_skip = static_cast<std::uint16_t>(op.packet[10] | (op.packet[11] << 8));
+            } else if (pkt_idx == 1) {
+                require(op.bytes >= 8 && std::memcmp(op.packet, "OpusTags", 8) == 0, "OpusTags");
+            } else {
+                const int n = opus_decode(dec, op.packet, static_cast<opus_int32>(op.bytes), frame.data(), 5760, 0);
+                require(n > 0, "opus decode");
+                decoded_48k += static_cast<std::size_t>(n);
+                if (op.e_o_s) final_granule = op.granulepos;
+            }
+            ++pkt_idx;
+        }
+    }
+    opus_decoder_destroy(dec);
+    if (os_init) ogg_stream_clear(&os);
+    ogg_sync_clear(&oy);
+    require(std::stoul(kv["preSkip48k"]) == pre_skip, "ready preSkip48k matches OpusHead");
+    require(final_granule >= static_cast<std::int64_t>(pre_skip), "final granule >= pre_skip");
+    require(decoded_48k >= static_cast<std::size_t>(final_granule), "no tail truncation");
+    require(static_cast<std::size_t>(final_granule - pre_skip) == expected_24k_frames * 2,
+            "decoded 48k presentation frames match canonical 24k dataBytes");
+
+    status(Client(gateway.port(), delete_req("/v1/jobs/" + opus_id)).rest(), 202);
+#endif
+}
 
 int main() {
     try {
@@ -465,6 +1028,10 @@ int main() {
         run_cancellation();
         run_connection_admission();
         run_timing_diagnostics();
+        run_spool_failure_recovery();
+        run_live_final_write_diagnostics();
+        run_slow_delivery_and_stuck_reader();
+        run_compressed_save_contract();
         std::cout << "Gateway socket contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -25,6 +25,12 @@ struct Block { int id; std::vector<Segment> segments; };
 inline constexpr std::array<std::string_view,3> artifact_names{
     "chapter.wav", "chapter.wav.idx", "chapter.wav.ready"
 };
+inline constexpr std::array<std::string_view,3> opus_artifact_names{
+    "chapter.ogg", "chapter.wav.idx", "chapter.wav.ready"
+};
+inline constexpr const std::array<std::string_view,3>& artifact_names_for(bool ogg_opus) noexcept {
+    return ogg_opus ? opus_artifact_names : artifact_names;
+}
 
 inline std::string hex_digest(std::span<const unsigned char> bytes) {
     constexpr std::string_view hex="0123456789abcdef";
@@ -64,9 +70,13 @@ struct Chapter {
     std::vector<Block> blocks;
     std::array<Artifact,artifact_names.size()> artifacts{};
 };
+struct JobSpoolError : std::runtime_error { using std::runtime_error::runtime_error; };
+
 class Jobs {
-    using Clock = std::chrono::steady_clock;
 public:
+    using Clock = std::chrono::steady_clock;
+    using ClockFn = std::function<Clock::time_point()>;
+    static constexpr auto retention = std::chrono::minutes(15);
     struct Job {
         std::filesystem::path dir;
         std::vector<Chapter> chapters;
@@ -75,6 +85,7 @@ public:
         bool book = false;
         bool prepared = false;
         bool flashsr = false;
+        bool ogg_opus = false;
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
         std::shared_ptr<research::PacingJob> pacing;
         std::shared_ptr<research::ParagraphPacing> paragraph_pacing;
@@ -95,14 +106,44 @@ public:
         Clock::duration synthesis_time{};
         uint64_t timing_pcm_frames = 0;
         bool timing_recorded = false;
+        std::atomic<size_t> active_downloads{0};
         Clock::time_point ended{};
         ~Job() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
     };
     using Handle = std::shared_ptr<Job>;
+    class DownloadLease {
+    public:
+        DownloadLease() = default;
+        explicit DownloadLease(Handle job) noexcept : job_(std::move(job)) {
+            if (job_) job_->active_downloads.fetch_add(1, std::memory_order_acq_rel);
+        }
+        DownloadLease(const DownloadLease&) = delete;
+        DownloadLease& operator=(const DownloadLease&) = delete;
+        DownloadLease(DownloadLease&& other) noexcept : job_(std::move(other.job_)) {}
+        DownloadLease& operator=(DownloadLease&& other) noexcept {
+            if (this != &other) {
+                release();
+                job_ = std::move(other.job_);
+            }
+            return *this;
+        }
+        ~DownloadLease() { release(); }
+        explicit operator bool() const noexcept { return static_cast<bool>(job_); }
+        const Handle& job() const noexcept { return job_; }
+        void release() noexcept {
+            if (job_) {
+                job_->active_downloads.fetch_sub(1, std::memory_order_acq_rel);
+                job_.reset();
+            }
+        }
+    private:
+        Handle job_;
+    };
     std::mutex mutex;
 private:
     std::shared_ptr<Engine> engine_;
     std::shared_ptr<TimingDiagnostics> timings_;
+    ClockFn now_;
     std::filesystem::path root_;
     std::map<std::string, Handle> jobs_;
     std::deque<Handle> queue_;
@@ -110,7 +151,15 @@ private:
     bool stopping_ = false;
     uint64_t sequence_ = 0;
     std::thread worker_;
-    void record_job_timing(Job& job, TimingOutcome outcome, Clock::time_point ended) {
+    void purge_expired_locked(Clock::time_point now) {
+        std::erase_if(jobs_, [now](const auto& item) {
+            const auto ended = item.second->ended;
+            return ended != Clock::time_point{} && now - ended >= retention;
+        });
+    }
+    void record_job_timing(Job& job, TimingOutcome outcome, Clock::time_point ended,
+                           TimingSynthesisStatus synth_status = TimingSynthesisStatus::not_started,
+                           TimingDeliveryStatus delivery_status = TimingDeliveryStatus::not_started) {
         if (!timings_ || job.timing_recorded) return;
         job.timing_recorded = true;
         std::optional<double> first_pcm_ms;
@@ -119,6 +168,8 @@ private:
             .operation = TimingOperation::save,
             .queued = true,
             .outcome = outcome,
+            .synthesis_status = synth_status,
+            .delivery_status = delivery_status,
             .queue_wait_ms = duration_ms(job.queue_wait),
             .server_first_pcm_ms = first_pcm_ms,
             .synthesis_ms = duration_ms(job.synthesis_time),
@@ -163,14 +214,11 @@ private:
     void run() {
         std::unique_lock lock(mutex);
         while (!stopping_) {
-            std::erase_if(jobs_, [](const auto& item) {
-                auto ended = item.second->ended;
-                return ended != Clock::time_point{} && Clock::now()-ended >= std::chrono::minutes(15);
-            });
+            purge_expired_locked(now_());
             if (queue_.empty()) { cv_.wait_for(lock, std::chrono::minutes(1)); continue; }
             auto job = queue_.front();
             queue_.pop_front();
-            const auto chapter_started = timings_ ? Clock::now() : Clock::time_point{};
+            const auto chapter_started = timings_ ? now_() : Clock::time_point{};
             if (timings_) job->queue_wait += (chapter_started - job->enqueued_at);
             job->state = "rendering";
             lock.unlock();
@@ -180,7 +228,7 @@ private:
             try {
                 auto& chapter = job->chapters.at(job->completed_chapters);
                 auto path = job->dir / std::to_string(chapter.id);
-                ChapterWriter writer(path,job->rate);
+                ChapterWriter writer(path,job->rate,job->ogg_opus);
                 size_t rendered = 0;
                 constexpr uint64_t book_limit = 1024ULL * 1024 * 1024;
                 for (const auto& block : chapter.blocks) {
@@ -190,7 +238,7 @@ private:
                     failure = "synthesis_failed";
                     PcmSink sink([&]{ return job->cancel.load(); }, [&](auto pcm){
                         if (timings_ && !pcm.empty()) {
-                            if (!job->first_pcm_at) job->first_pcm_at = Clock::now();
+                            if (!job->first_pcm_at) job->first_pcm_at = now_();
                             job->timing_pcm_frames += pcm.size();
                         }
                         if (pcm.size_bytes() > book_limit-job->pcm_bytes) {
@@ -263,12 +311,13 @@ private:
                 if (rendered == chapter.blocks.size() && !job->cancel) {
                     failure = "artifact_publish_failed";
                     writer.publish();
-                    for (size_t i=0;i<artifact_names.size();++i)
-                        artifacts[i]=measure_artifact(path / artifact_names[i]);
+                    const auto& names = artifact_names_for(job->ogg_opus);
+                    for (size_t i=0;i<names.size();++i)
+                        artifacts[i]=measure_artifact(path / names[i]);
                     ok=true;
                 }
             } catch (...) {}
-            const auto chapter_ended = timings_ ? Clock::now() : Clock::time_point{};
+            const auto chapter_ended = timings_ ? now_() : Clock::time_point{};
             lock.lock();
             if (timings_) job->synthesis_time += (chapter_ended - chapter_started);
             auto& chapter=job->chapters[job->completed_chapters];
@@ -283,20 +332,22 @@ private:
                     continue;
                 }
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
-                if(job->pacing) {
-                    try { finish_pacing(*job); }
-                    catch(...) {
-                        job->pacing->blocks.clear();job->pacing->decisions.clear();
-                        job->state="failed";job->failure="emotion_receipt_failed";
-                        job->completed_chapters=0;
+                if (job->pacing) {
+                    try {
+                        finish_pacing(*job);
+                        job->state = "ready";
+                    } catch (...) {
+                        job->pacing->blocks.clear();
+                        job->pacing->decisions.clear();
+                        job->state = "failed";
+                        job->failure = "emotion_receipt_failed";
+                        job->completed_chapters = 0;
                         std::error_code ec;
-                        std::filesystem::remove_all(job->dir,ec);
-                        job->ended=Clock::now();
-                        continue;
+                        std::filesystem::remove_all(job->dir, ec);
                     }
-                }
+                } else
 #endif
-                job->state="ready";
+                job->state = "ready";
             } else {
                 job->state=job->cancel ? "cancelled" : "failed";
                 if (!job->cancel) job->failure=failure;
@@ -311,16 +362,31 @@ private:
                 std::filesystem::remove_all(job->dir / std::to_string(chapter.id),ec);
                 for (auto& pending:job->chapters) pending.blocks.clear();
             }
-            job->ended = Clock::now();
+            job->ended = now_();
             const auto outcome = job->state == "ready"
                 ? TimingOutcome::completed
                 : (job->state == "cancelled" ? TimingOutcome::cancelled : TimingOutcome::failed);
-            record_job_timing(*job, outcome, job->ended);
+            const auto synth_status = job->state == "ready"
+                ? TimingSynthesisStatus::succeeded
+                : (job->state == "cancelled"
+                    ? TimingSynthesisStatus::cancelled
+                    : (job->failure == "emotion_receipt_failed"
+                        ? TimingSynthesisStatus::succeeded
+                        : TimingSynthesisStatus::failed));
+            const auto delivery_status = job->state == "ready"
+                ? TimingDeliveryStatus::succeeded
+                : (job->failure == "emotion_receipt_failed"
+                    ? TimingDeliveryStatus::failed
+                    : TimingDeliveryStatus::not_started);
+            record_job_timing(*job, outcome, job->ended, synth_status, delivery_status);
         }
     }
 public:
-    explicit Jobs(std::shared_ptr<Engine> engine, std::shared_ptr<TimingDiagnostics> timings = {})
-        : engine_(std::move(engine)), timings_(std::move(timings)) {
+    explicit Jobs(std::shared_ptr<Engine> engine, std::shared_ptr<TimingDiagnostics> timings = {},
+                  ClockFn clock_fn = {})
+        : engine_(std::move(engine)),
+          timings_(std::move(timings)),
+          now_(clock_fn ? std::move(clock_fn) : ClockFn([] { return Clock::now(); })) {
         auto pattern = (std::filesystem::temp_directory_path() / "holos-chapters-XXXXXX").string();
         if (!mkdtemp(pattern.data())) throw std::runtime_error("offline_storage");
         root_ = pattern;
@@ -337,12 +403,14 @@ public:
     const std::shared_ptr<Engine>& engine_handle() const noexcept { return engine_; }
     // Caller holds mutex for all operations below.
     std::string create(std::vector<Chapter> chapters, bool book, double speed, bool prepared, std::string id, std::string fingerprint,
-                       std::string recipe, std::string voice_plan, int rate, bool flashsr
+                       std::string recipe, std::string voice_plan, int rate, bool flashsr, bool ogg_opus = false
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
                        ,std::shared_ptr<research::PacingJob> pacing={},
                        std::shared_ptr<research::ParagraphPacing> paragraph_pacing={}
 #endif
                        ) {
+        const auto now = now_();
+        purge_expired_locked(now);
         if (jobs_.size() >= 4) return {};
         auto generation = std::to_string(++sequence_);
         if (id.empty()) id = root_.filename().string() + "-" + generation;
@@ -351,12 +419,16 @@ public:
         job->fingerprint = std::move(fingerprint);
         job->recipe = std::move(recipe);
         job->voice_plan = std::move(voice_plan);
-        std::filesystem::create_directory(job->dir);
+        std::error_code dir_ec;
+        if (!std::filesystem::create_directory(job->dir, dir_ec) || dir_ec) {
+            throw JobSpoolError("job_spool_unavailable");
+        }
         job->book=book;
         job->speed=speed;
         job->prepared=prepared;
         job->rate=rate;
         job->flashsr=flashsr;
+        job->ogg_opus=ogg_opus;
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
         job->pacing=std::move(pacing);
         job->paragraph_pacing=std::move(paragraph_pacing);
@@ -364,7 +436,6 @@ public:
         for (const auto& chapter:chapters) job->total+=chapter.blocks.size();
         job->chapters=std::move(chapters);
         if (timings_) {
-            const auto now = Clock::now();
             job->created_at = now;
             job->enqueued_at = now;
         }
@@ -374,17 +445,26 @@ public:
         return id;
     }
     Handle lookup(const std::string& id) {
+        purge_expired_locked(now_());
         auto it = jobs_.find(id);
         return it == jobs_.end() ? nullptr : it->second;
+    }
+    DownloadLease admit_download(const Handle& job) const noexcept {
+        return DownloadLease(job);
+    }
+    size_t active_job_count() {
+        purge_expired_locked(now_());
+        return jobs_.size();
     }
     size_t queue_depth() const noexcept { return queue_.size(); }
     void erase(const std::string& id, const Handle& job) {
         job->cancel = true;
         if (job->state == "rendering") return;
         if (timings_ && job->state == "queued") {
-            const auto now = Clock::now();
+            const auto now = now_();
             job->queue_wait += (now - job->enqueued_at);
-            record_job_timing(*job, TimingOutcome::cancelled, now);
+            record_job_timing(*job, TimingOutcome::cancelled, now,
+                              TimingSynthesisStatus::cancelled, TimingDeliveryStatus::not_started);
         }
         std::erase(queue_,job);
         jobs_.erase(id);

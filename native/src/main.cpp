@@ -83,11 +83,14 @@ class HolosEngine final: public holos::Engine {
     std::shared_ptr<holos::FlashSr> flash_;
     bool triton_;
     bool stress_;
-    std::string voice_id_, recipe_id_;
+    std::string voice_id_, recipe_id_, backend_id_, device_id_;
 public:
     HolosEngine(std::shared_ptr<holos::SpeechModel> model,holos::HolosPreset preset,bool triton,bool stress,
-                std::shared_ptr<holos::FlashSr> flash={},bool long_phrases=false)
-      :model_(std::move(model)),preset_(preset),flash_(std::move(flash)),triton_(triton),stress_(stress) {
+                std::shared_ptr<holos::FlashSr> flash={},bool long_phrases=false,
+                std::string_view backend_label={},std::string_view device_label="cpu")
+      :model_(std::move(model)),preset_(preset),flash_(std::move(flash)),triton_(triton),stress_(stress),
+       backend_id_(backend_label.empty() ? (triton ? "triton-ort" : "ort-cpu") : backend_label),
+       device_id_(device_label.empty() ? (triton ? "triton" : "cpu") : device_label) {
         const auto name=preset==holos::HolosPreset::haska ? std::string("haska")
             : "speaker"+std::to_string(static_cast<int>(preset));
         voice_id_=preset==holos::HolosPreset::speaker84 ? std::string(holos::voice_id) : "holos-uk-"+name;
@@ -103,7 +106,8 @@ public:
     HolosEngine(std::shared_ptr<holos::SpeechModel> model,const holos::PrivateVoice& voice,
                 std::shared_ptr<holos::FlashSr> flash,bool long_phrases)
         : model_(std::move(model)),preset_(holos::HolosPreset::speaker84),speaker_(voice.speaker),
-          flash_(std::move(flash)),triton_(false),stress_(false),voice_id_(voice.id),recipe_id_(voice.recipe) {
+          flash_(std::move(flash)),triton_(false),stress_(false),voice_id_(voice.id),recipe_id_(voice.recipe),
+          backend_id_("ort-cpu"),device_id_("cpu") {
         (void)long_phrases;
         if (flash_) recipe_id_+="-flash-fp32-r3";
         else recipe_id_+="-fp32-r4";
@@ -112,7 +116,8 @@ public:
     std::string_view model_id() const noexcept override { return "holos-tts"; }
     std::string_view voice() const noexcept override { return voice_id_; }
     std::string_view recipe() const noexcept override { return recipe_id_; }
-    std::string_view backend() const noexcept override {return triton_?"triton-ort":"ort-cpu";}
+    std::string_view backend() const noexcept override { return backend_id_; }
+    std::string_view device() const noexcept { return device_id_; }
     bool supports_prepared_text() const noexcept override { return true; }
     bool valid_prepared_text(std::string_view text) const override {
         return !holos::frontend::has_literal_digits(text);
@@ -162,7 +167,8 @@ public:
         if(!has_wave || total<static_cast<std::size_t>(rate())) throw holos::RuntimeError("synthesis_probe_failed");
         if(report) {
             const auto completion=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-            std::cout<<"{\"backend\":\""<<backend()<<"\",\"sample_rate\":"<<rate()<<",\"samples\":"<<total
+            std::cout<<"{\"backend\":\""<<backend()<<"\",\"device\":\""<<device()
+                     <<"\",\"sample_rate\":"<<rate()<<",\"samples\":"<<total
                      <<",\"first_pcm_ms\":"<<first_ms<<",\"completion_ms\":"<<completion<<"}\n";
         }
     }
@@ -174,7 +180,9 @@ int main(int argc,char** argv) {
         std::string asset=env("HOLOS_ASSETS","models/onnx"), lib=env("HOLOS_ORT_LIBRARY","/opt/onnxruntime/lib/libonnxruntime.so");
         std::string bind=env("HOLOS_BIND","127.0.0.1"),tokenfile=env("HOLOS_TOKEN_FILE"),
             port=env("HOLOS_PORT","8787"), backend=env("HOLOS_BACKEND","cpu"),
-            threads=env("HOLOS_THREADS","4"), triton_url=env("HOLOS_TRITON_URL");
+            threads=env("HOLOS_THREADS","4"), triton_url=env("HOLOS_TRITON_URL"),
+            device_id_raw=env("HOLOS_DEVICE_ID","0"),
+            openvino_device=env("HOLOS_OPENVINO_DEVICE","GPU");
         bool probe=false, stress=env("HOLOS_STRESS","0")=="1", private_lan_http=false,
              adaptive=env("HOLOS_ADAPTIVE_VOICES","0")=="1", flashsr=env("HOLOS_FLASHSR","0")=="1",
              timing_diagnostics=env("HOLOS_TIMING_DIAGNOSTICS","0")=="1";
@@ -189,7 +197,8 @@ int main(int argc,char** argv) {
             const std::string_view arg=argv[i];
             if(arg=="--help") {
                 std::cout<<"holos-reader-server [--assets path] [--ort-library so] [--bind IP] [--port n]"
-                         <<" [--token-file path] [--threads n] [--backend cpu|triton]"
+                         <<" [--token-file path] [--threads n] [--backend cpu|triton|cuda|openvino-gpu|migraphx]"
+                         <<" [--device-id n] [--openvino-device GPU[.n]]"
                          <<" [--triton-url http://host:8000] [--stress] [--probe]"
                          <<" [--allow-private-lan-http] [--adaptive-voices] [--all-holos-voices] [--flashsr]\n";
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
@@ -216,6 +225,8 @@ int main(int argc,char** argv) {
             else if(arg=="--token-file") tokenfile=value;
             else if(arg=="--threads") threads=value;
             else if(arg=="--backend") backend=value;
+            else if(arg=="--device-id") device_id_raw=value;
+            else if(arg=="--openvino-device") openvino_device=value;
             else if(arg=="--triton-url") triton_url=value;
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
             else if(arg=="--local-emotion-manifest") {
@@ -330,14 +341,29 @@ int main(int argc,char** argv) {
             if (jobs) offline=holos::open_supertonic(asset,lib,1,voice);
         } else if (model=="holos") {
             std::unique_ptr<holos::Runtime> runtime;
-            if(backend=="cpu") runtime=holos::open_ort_cpu(asset,lib,thread_count);
-            else if(backend=="triton") {
+            std::string runtime_backend = "ort-cpu";
+            std::string runtime_device = "cpu";
+            if (backend == "triton") {
                 auto remote=std::make_unique<holos::TritonRuntime>(triton_url);
                 remote->ready();
+                runtime_backend = "triton-ort";
+                runtime_device = "triton";
                 runtime=std::move(remote);
-            } else throw holos::RuntimeError("invalid_backend");
+            } else {
+                holos::OrtProviderConfig provider_cfg;
+                try {
+                    provider_cfg.provider = holos::parse_ort_provider(backend);
+                } catch (const holos::RuntimeError&) {
+                    throw holos::RuntimeError("invalid_backend");
+                }
+                provider_cfg.device_id = static_cast<int>(number(device_id_raw, 0, 64));
+                provider_cfg.openvino_device_type = openvino_device;
+                runtime = holos::open_ort_runtime(asset, lib, thread_count, provider_cfg);
+                runtime_backend = std::string(runtime->backend_label());
+                runtime_device = std::string(runtime->device_label());
+            }
             const auto live_model=std::make_shared<holos::SpeechModel>(asset,std::move(runtime),backend=="triton",stress,adaptive,all_voices);
-            const auto holos_engine=std::make_shared<HolosEngine>(live_model,holos::HolosPreset::speaker84,backend=="triton",stress,nullptr,all_voices);
+            const auto holos_engine=std::make_shared<HolosEngine>(live_model,holos::HolosPreset::speaker84,backend=="triton",stress,nullptr,all_voices,runtime_backend,runtime_device);
             // Do not claim readiness before synthetic PCM has traversed each configured preset.
             holos_engine->probe(probe);
             std::vector<holos::HolosPreset> alternates;

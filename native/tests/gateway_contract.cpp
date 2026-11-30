@@ -548,12 +548,89 @@ void run_spool_failure_recovery() {
 
 } // namespace
 
+void run_live_final_write_diagnostics() {
+    class FinalWriteRaceEngine final : public holos::Engine {
+    public:
+        std::mutex mu;
+        std::condition_variable cv;
+        bool release_complete = false;
+        bool sent_pcm = false;
+        std::string_view backend() const noexcept override { return "onnx-test"; }
+        holos::EngineResult synthesize(std::string_view, float, holos::PcmSink& sink) override {
+            if (!sink.send(std::array<std::int16_t, 4>{10, -20, 30, -40}))
+                return holos::EngineResult::cancelled;
+            {
+                std::lock_guard lock(mu);
+                sent_pcm = true;
+            }
+            cv.notify_all();
+            std::unique_lock lock(mu);
+            cv.wait_for(lock, 3s, [&] { return release_complete; });
+            // Return completed after client has already closed its socket so final "0\r\n\r\n" write fails.
+            return holos::EngineResult::completed;
+        }
+    };
+
+    auto live = std::make_shared<FinalWriteRaceEngine>();
+    holos::AudioAddonEngines addons;
+    addons.timing_diagnostics = true;
+    holos::Gateway gateway("127.0.0.1", 0, key, live, {}, {}, std::move(addons));
+    std::thread worker([&] { gateway.serve(); });
+    struct StopGuard {
+        holos::Gateway& gw;
+        std::thread& t;
+        ~StopGuard() { gw.stop(); t.join(); }
+    } guard{gateway, worker};
+
+    {
+        Client c(gateway.port(), req("/v1/synthesize", R"({"text":"PRIVATE_PASSAGE_ENDPOINT_SECRET"})"));
+        status(c.until("\r\n\r\n"), 200);
+        c.until("8\r\n");
+        std::unique_lock lock(live->mu);
+        require(live->cv.wait_for(lock, 2s, [&] { return live->sent_pcm; }), "engine sent pcm");
+        // Drop client connection before engine returns completed so final terminator write fails.
+        c.close();
+        std::this_thread::sleep_for(15ms);
+        live->release_complete = true;
+    }
+    live->cv.notify_all();
+
+    // Poll /v1/diagnostics/timings until the event is recorded.
+    nlohmann::json diag;
+    std::string raw;
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto resp = Client(gateway.port(), req("/v1/diagnostics/timings")).rest();
+        status(resp, 200);
+        auto pos = resp.find("\r\n\r\n");
+        require(pos != std::string::npos, "diag headers");
+        raw = resp.substr(pos + 4);
+        diag = nlohmann::json::parse(raw);
+        if (!diag.at("events").empty()) break;
+        std::this_thread::sleep_for(5ms);
+    }
+    require(diag.at("events").size() == 1, "expected 1 live delivery_failed event");
+    const auto& ev = diag.at("events")[0];
+    require(ev.at("operation") == "play", "live delivery_failed op");
+    require(ev.at("outcome") == "delivery_failed", "live final-write failure must record delivery_failed");
+    require(ev.at("synthesisStatus") == "succeeded", "live final-write failure must record synthesisStatus=succeeded");
+    require(ev.at("deliveryStatus") == "failed", "live final-write failure must record deliveryStatus=failed");
+    require(ev.at("pcmFrames").get<std::uint64_t>() == 4, "live delivery_failed pcmFrames");
+
+    // Strictly bounded label hygiene: zero user text, token, voice ID, or private endpoint.
+    require(raw.find("PRIVATE_PASSAGE_ENDPOINT_SECRET") == std::string::npos, "leaked text");
+    require(raw.find(std::string(key)) == std::string::npos, "leaked token");
+    require(raw.find("holos-uk") == std::string::npos, "leaked voice id");
+    require(raw.find("127.0.0.1") == std::string::npos, "leaked endpoint");
+}
+
 int main() {
     try {
         run_contract();
         run_cancellation();
         run_connection_admission();
         run_timing_diagnostics();
+        run_live_final_write_diagnostics();
         run_spool_failure_recovery();
         std::cout << "Gateway socket contract checks passed\n";
         return 0;

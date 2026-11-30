@@ -16,9 +16,24 @@ enum class TimingOutcome {
     completed,
     cancelled,
     failed,
+    delivery_failed,
     no_speech,
     rejected_busy,
     rejected_queue_full,
+};
+
+enum class TimingSynthesisStatus {
+    succeeded,
+    failed,
+    cancelled,
+    no_speech,
+    not_started,
+};
+
+enum class TimingDeliveryStatus {
+    succeeded,
+    failed,
+    not_started,
 };
 
 constexpr std::string_view to_string(TimingOperation op) noexcept {
@@ -34,9 +49,30 @@ constexpr std::string_view to_string(TimingOutcome outcome) noexcept {
         case TimingOutcome::completed: return "completed";
         case TimingOutcome::cancelled: return "cancelled";
         case TimingOutcome::failed: return "failed";
+        case TimingOutcome::delivery_failed: return "delivery_failed";
         case TimingOutcome::no_speech: return "no_speech";
         case TimingOutcome::rejected_busy: return "rejected_busy";
         case TimingOutcome::rejected_queue_full: return "rejected_queue_full";
+    }
+    return "unknown";
+}
+
+constexpr std::string_view to_string(TimingSynthesisStatus status) noexcept {
+    switch (status) {
+        case TimingSynthesisStatus::succeeded: return "succeeded";
+        case TimingSynthesisStatus::failed: return "failed";
+        case TimingSynthesisStatus::cancelled: return "cancelled";
+        case TimingSynthesisStatus::no_speech: return "no_speech";
+        case TimingSynthesisStatus::not_started: return "not_started";
+    }
+    return "unknown";
+}
+
+constexpr std::string_view to_string(TimingDeliveryStatus status) noexcept {
+    switch (status) {
+        case TimingDeliveryStatus::succeeded: return "succeeded";
+        case TimingDeliveryStatus::failed: return "failed";
+        case TimingDeliveryStatus::not_started: return "not_started";
     }
     return "unknown";
 }
@@ -56,6 +92,8 @@ struct TimingEvent {
     TimingOperation operation = TimingOperation::play;
     bool queued = false; // false for unqueued Play, true for queued Save
     TimingOutcome outcome = TimingOutcome::failed;
+    TimingSynthesisStatus synthesis_status = TimingSynthesisStatus::not_started;
+    TimingDeliveryStatus delivery_status = TimingDeliveryStatus::not_started;
     double queue_wait_ms = 0.0;
     std::optional<double> server_first_pcm_ms;
     double synthesis_ms = 0.0;
@@ -82,6 +120,8 @@ public:
                 {"operation", to_string(e.operation)},
                 {"queued", e.queued},
                 {"outcome", to_string(e.outcome)},
+                {"synthesisStatus", to_string(e.synthesis_status)},
+                {"deliveryStatus", to_string(e.delivery_status)},
                 {"queueWaitMs", e.queue_wait_ms},
                 {"serverFirstPcmMs", e.server_first_pcm_ms ? nlohmann::json(*e.server_first_pcm_ms) : nlohmann::json(nullptr)},
                 {"synthesisMs", e.synthesis_ms},

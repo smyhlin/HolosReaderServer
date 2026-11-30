@@ -65,8 +65,10 @@ struct Chapter {
     std::array<Artifact,artifact_names.size()> artifacts{};
 };
 class Jobs {
-    using Clock = std::chrono::steady_clock;
 public:
+    using Clock = std::chrono::steady_clock;
+    using ClockFn = std::function<Clock::time_point()>;
+    static constexpr auto retention = std::chrono::minutes(15);
     struct Job {
         std::filesystem::path dir;
         std::vector<Chapter> chapters;
@@ -95,14 +97,44 @@ public:
         Clock::duration synthesis_time{};
         uint64_t timing_pcm_frames = 0;
         bool timing_recorded = false;
+        std::atomic<size_t> active_downloads{0};
         Clock::time_point ended{};
         ~Job() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
     };
     using Handle = std::shared_ptr<Job>;
+    class DownloadLease {
+    public:
+        DownloadLease() = default;
+        explicit DownloadLease(Handle job) noexcept : job_(std::move(job)) {
+            if (job_) job_->active_downloads.fetch_add(1, std::memory_order_acq_rel);
+        }
+        DownloadLease(const DownloadLease&) = delete;
+        DownloadLease& operator=(const DownloadLease&) = delete;
+        DownloadLease(DownloadLease&& other) noexcept : job_(std::move(other.job_)) {}
+        DownloadLease& operator=(DownloadLease&& other) noexcept {
+            if (this != &other) {
+                release();
+                job_ = std::move(other.job_);
+            }
+            return *this;
+        }
+        ~DownloadLease() { release(); }
+        explicit operator bool() const noexcept { return static_cast<bool>(job_); }
+        const Handle& job() const noexcept { return job_; }
+        void release() noexcept {
+            if (job_) {
+                job_->active_downloads.fetch_sub(1, std::memory_order_acq_rel);
+                job_.reset();
+            }
+        }
+    private:
+        Handle job_;
+    };
     std::mutex mutex;
 private:
     std::shared_ptr<Engine> engine_;
     std::shared_ptr<TimingDiagnostics> timings_;
+    ClockFn now_;
     std::filesystem::path root_;
     std::map<std::string, Handle> jobs_;
     std::deque<Handle> queue_;
@@ -110,6 +142,12 @@ private:
     bool stopping_ = false;
     uint64_t sequence_ = 0;
     std::thread worker_;
+    void purge_expired_locked(Clock::time_point now) {
+        std::erase_if(jobs_, [now](const auto& item) {
+            const auto ended = item.second->ended;
+            return ended != Clock::time_point{} && now - ended >= retention;
+        });
+    }
     void record_job_timing(Job& job, TimingOutcome outcome, Clock::time_point ended) {
         if (!timings_ || job.timing_recorded) return;
         job.timing_recorded = true;
@@ -163,14 +201,11 @@ private:
     void run() {
         std::unique_lock lock(mutex);
         while (!stopping_) {
-            std::erase_if(jobs_, [](const auto& item) {
-                auto ended = item.second->ended;
-                return ended != Clock::time_point{} && Clock::now()-ended >= std::chrono::minutes(15);
-            });
+            purge_expired_locked(now_());
             if (queue_.empty()) { cv_.wait_for(lock, std::chrono::minutes(1)); continue; }
             auto job = queue_.front();
             queue_.pop_front();
-            const auto chapter_started = timings_ ? Clock::now() : Clock::time_point{};
+            const auto chapter_started = timings_ ? now_() : Clock::time_point{};
             if (timings_) job->queue_wait += (chapter_started - job->enqueued_at);
             job->state = "rendering";
             lock.unlock();
@@ -190,7 +225,7 @@ private:
                     failure = "synthesis_failed";
                     PcmSink sink([&]{ return job->cancel.load(); }, [&](auto pcm){
                         if (timings_ && !pcm.empty()) {
-                            if (!job->first_pcm_at) job->first_pcm_at = Clock::now();
+                            if (!job->first_pcm_at) job->first_pcm_at = now_();
                             job->timing_pcm_frames += pcm.size();
                         }
                         if (pcm.size_bytes() > book_limit-job->pcm_bytes) {
@@ -268,7 +303,7 @@ private:
                     ok=true;
                 }
             } catch (...) {}
-            const auto chapter_ended = timings_ ? Clock::now() : Clock::time_point{};
+            const auto chapter_ended = timings_ ? now_() : Clock::time_point{};
             lock.lock();
             if (timings_) job->synthesis_time += (chapter_ended - chapter_started);
             auto& chapter=job->chapters[job->completed_chapters];
@@ -291,7 +326,7 @@ private:
                         job->completed_chapters=0;
                         std::error_code ec;
                         std::filesystem::remove_all(job->dir,ec);
-                        job->ended=Clock::now();
+                        job->ended=now_();
                         continue;
                     }
                 }
@@ -311,7 +346,7 @@ private:
                 std::filesystem::remove_all(job->dir / std::to_string(chapter.id),ec);
                 for (auto& pending:job->chapters) pending.blocks.clear();
             }
-            job->ended = Clock::now();
+            job->ended = now_();
             const auto outcome = job->state == "ready"
                 ? TimingOutcome::completed
                 : (job->state == "cancelled" ? TimingOutcome::cancelled : TimingOutcome::failed);
@@ -319,8 +354,11 @@ private:
         }
     }
 public:
-    explicit Jobs(std::shared_ptr<Engine> engine, std::shared_ptr<TimingDiagnostics> timings = {})
-        : engine_(std::move(engine)), timings_(std::move(timings)) {
+    explicit Jobs(std::shared_ptr<Engine> engine, std::shared_ptr<TimingDiagnostics> timings = {},
+                  ClockFn clock_fn = {})
+        : engine_(std::move(engine)),
+          timings_(std::move(timings)),
+          now_(clock_fn ? std::move(clock_fn) : ClockFn([] { return Clock::now(); })) {
         auto pattern = (std::filesystem::temp_directory_path() / "holos-chapters-XXXXXX").string();
         if (!mkdtemp(pattern.data())) throw std::runtime_error("offline_storage");
         root_ = pattern;
@@ -343,6 +381,8 @@ public:
                        std::shared_ptr<research::ParagraphPacing> paragraph_pacing={}
 #endif
                        ) {
+        const auto now = now_();
+        purge_expired_locked(now);
         if (jobs_.size() >= 4) return {};
         auto generation = std::to_string(++sequence_);
         if (id.empty()) id = root_.filename().string() + "-" + generation;
@@ -364,7 +404,6 @@ public:
         for (const auto& chapter:chapters) job->total+=chapter.blocks.size();
         job->chapters=std::move(chapters);
         if (timings_) {
-            const auto now = Clock::now();
             job->created_at = now;
             job->enqueued_at = now;
         }
@@ -374,15 +413,23 @@ public:
         return id;
     }
     Handle lookup(const std::string& id) {
+        purge_expired_locked(now_());
         auto it = jobs_.find(id);
         return it == jobs_.end() ? nullptr : it->second;
+    }
+    DownloadLease admit_download(const Handle& job) const noexcept {
+        return DownloadLease(job);
+    }
+    size_t active_job_count() {
+        purge_expired_locked(now_());
+        return jobs_.size();
     }
     size_t queue_depth() const noexcept { return queue_.size(); }
     void erase(const std::string& id, const Handle& job) {
         job->cancel = true;
         if (job->state == "rendering") return;
         if (timings_ && job->state == "queued") {
-            const auto now = Clock::now();
+            const auto now = now_();
             job->queue_wait += (now - job->enqueued_at);
             record_job_timing(*job, TimingOutcome::cancelled, now);
         }

@@ -75,6 +75,10 @@ struct AudioAddonEngines {
     std::function<std::shared_ptr<Engine>(const PrivateVoice&, bool offline, bool flash)> private_voice;
     // Opt-in sanitized monotonic timing diagnostics (/v1/diagnostics/timings). Off by default.
     bool timing_diagnostics = false;
+    // Optional overrides (ms) for socket I/O stall timeout and per-request connection deadline.
+    // Zero keeps production defaults (10s stall timeout, 120s connection deadline).
+    std::uint32_t io_timeout_ms = 0;
+    std::uint32_t connection_timeout_ms = 0;
 };
 
 class Gateway {

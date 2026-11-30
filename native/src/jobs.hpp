@@ -64,6 +64,8 @@ struct Chapter {
     std::vector<Block> blocks;
     std::array<Artifact,artifact_names.size()> artifacts{};
 };
+struct JobSpoolError : std::runtime_error { using std::runtime_error::runtime_error; };
+
 class Jobs {
 public:
     using Clock = std::chrono::steady_clock;
@@ -148,7 +150,9 @@ private:
             return ended != Clock::time_point{} && now - ended >= retention;
         });
     }
-    void record_job_timing(Job& job, TimingOutcome outcome, Clock::time_point ended) {
+    void record_job_timing(Job& job, TimingOutcome outcome, Clock::time_point ended,
+                           TimingSynthesisStatus synth_status = TimingSynthesisStatus::not_started,
+                           TimingDeliveryStatus delivery_status = TimingDeliveryStatus::not_started) {
         if (!timings_ || job.timing_recorded) return;
         job.timing_recorded = true;
         std::optional<double> first_pcm_ms;
@@ -157,6 +161,8 @@ private:
             .operation = TimingOperation::save,
             .queued = true,
             .outcome = outcome,
+            .synthesis_status = synth_status,
+            .delivery_status = delivery_status,
             .queue_wait_ms = duration_ms(job.queue_wait),
             .server_first_pcm_ms = first_pcm_ms,
             .synthesis_ms = duration_ms(job.synthesis_time),
@@ -318,20 +324,22 @@ private:
                     continue;
                 }
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
-                if(job->pacing) {
-                    try { finish_pacing(*job); }
-                    catch(...) {
-                        job->pacing->blocks.clear();job->pacing->decisions.clear();
-                        job->state="failed";job->failure="emotion_receipt_failed";
-                        job->completed_chapters=0;
+                if (job->pacing) {
+                    try {
+                        finish_pacing(*job);
+                        job->state = "ready";
+                    } catch (...) {
+                        job->pacing->blocks.clear();
+                        job->pacing->decisions.clear();
+                        job->state = "failed";
+                        job->failure = "emotion_receipt_failed";
+                        job->completed_chapters = 0;
                         std::error_code ec;
-                        std::filesystem::remove_all(job->dir,ec);
-                        job->ended=now_();
-                        continue;
+                        std::filesystem::remove_all(job->dir, ec);
                     }
-                }
+                } else
 #endif
-                job->state="ready";
+                job->state = "ready";
             } else {
                 job->state=job->cancel ? "cancelled" : "failed";
                 if (!job->cancel) job->failure=failure;
@@ -350,7 +358,19 @@ private:
             const auto outcome = job->state == "ready"
                 ? TimingOutcome::completed
                 : (job->state == "cancelled" ? TimingOutcome::cancelled : TimingOutcome::failed);
-            record_job_timing(*job, outcome, job->ended);
+            const auto synth_status = job->state == "ready"
+                ? TimingSynthesisStatus::succeeded
+                : (job->state == "cancelled"
+                    ? TimingSynthesisStatus::cancelled
+                    : (job->failure == "emotion_receipt_failed"
+                        ? TimingSynthesisStatus::succeeded
+                        : TimingSynthesisStatus::failed));
+            const auto delivery_status = job->state == "ready"
+                ? TimingDeliveryStatus::succeeded
+                : (job->failure == "emotion_receipt_failed"
+                    ? TimingDeliveryStatus::failed
+                    : TimingDeliveryStatus::not_started);
+            record_job_timing(*job, outcome, job->ended, synth_status, delivery_status);
         }
     }
 public:
@@ -391,7 +411,10 @@ public:
         job->fingerprint = std::move(fingerprint);
         job->recipe = std::move(recipe);
         job->voice_plan = std::move(voice_plan);
-        std::filesystem::create_directory(job->dir);
+        std::error_code dir_ec;
+        if (!std::filesystem::create_directory(job->dir, dir_ec) || dir_ec) {
+            throw JobSpoolError("job_spool_unavailable");
+        }
         job->book=book;
         job->speed=speed;
         job->prepared=prepared;
@@ -431,7 +454,8 @@ public:
         if (timings_ && job->state == "queued") {
             const auto now = now_();
             job->queue_wait += (now - job->enqueued_at);
-            record_job_timing(*job, TimingOutcome::cancelled, now);
+            record_job_timing(*job, TimingOutcome::cancelled, now,
+                              TimingSynthesisStatus::cancelled, TimingDeliveryStatus::not_started);
         }
         std::erase(queue_,job);
         jobs_.erase(id);

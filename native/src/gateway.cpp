@@ -947,7 +947,7 @@ struct GatewayState {
               catch (...) { return wire.error(400,"invalid_chapter"); }
             std::string id;
             Jobs::Handle job;
-            {
+            try {
                 std::lock_guard lock(jobs->mutex);
                 job=jobs->lookup(key);
                 if (job) id=key;
@@ -960,6 +960,21 @@ struct GatewayState {
                                     );
                     if (!id.empty()) job=jobs->lookup(id);
                 }
+            } catch (const JobSpoolError&) {
+                if (timings) {
+                    timings->record(TimingEvent{
+                        .operation = TimingOperation::save,
+                        .queued = true,
+                        .outcome = TimingOutcome::failed,
+                        .queue_wait_ms = 0.0,
+                        .server_first_pcm_ms = std::nullopt,
+                        .synthesis_ms = 0.0,
+                        .total_ms = 0.0,
+                        .pcm_frames = 0,
+                        .sample_rate = (selected_job_voice ? selected_job_voice : job_engine)->rate(),
+                    });
+                }
+                return wire.error(503, "job_spool_unavailable");
             }
             if (!job) {
                 if (timings) {
@@ -1403,7 +1418,7 @@ struct GatewayState {
         const auto synth_started_at = timings ? clock_type::now() : clock_type::time_point{};
         std::optional<clock_type::time_point> first_pcm_at;
         std::uint64_t pcm_frames = 0;
-        bool started = false, failed = false;
+        bool started = false, failed = false, write_failed = false;
         const auto write_chunk = [&](const char* data, std::size_t len) -> bool {
             if (len == 0) return true;
             std::array<char, 32> length{};
@@ -1424,6 +1439,7 @@ struct GatewayState {
                 [&](std::span<const std::uint8_t> page) {
                     if (failed) return false;
                     if (!write_chunk(reinterpret_cast<const char*>(page.data()), page.size())) {
+                        write_failed = true;
                         failed = true;
                         return false;
                     }
@@ -1456,7 +1472,7 @@ struct GatewayState {
                         header.insert(header.size()-2,"X-Holos-Audio-Addons: "+std::string(flashsr_addon_id)+"\r\n");
                     if (parsed->prepared)
                         header.insert(header.size()-2,"X-Holos-Text-Mode: "+std::string(prepared_text_mode)+"\r\n");
-                    if (!wire.write(header)) { failed = true; return false; }
+                    if (!wire.write(header)) { write_failed = true; failed = true; return false; }
                 }
 #ifdef HOLOS_OGG_OPUS
                 if (opus_encoder) {
@@ -1471,7 +1487,10 @@ struct GatewayState {
                     pcm_bytes.push_back(static_cast<char>(word & 255));
                     pcm_bytes.push_back(static_cast<char>(word >> 8));
                 }
-                if (!write_chunk(pcm_bytes.data(), pcm_bytes.size())) failed = true;
+                if (!write_chunk(pcm_bytes.data(), pcm_bytes.size())) {
+                    write_failed = true;
+                    failed = true;
+                }
                 return !failed;
             });
         EngineResult result = EngineResult::failed;
@@ -1483,7 +1502,10 @@ struct GatewayState {
         } catch (...) {
             // An adapter exception may contain book text; never log it.
         }
-        const auto record_play = [&](TimingOutcome outcome) {
+        const auto synth_ended_at = timings ? clock_type::now() : clock_type::time_point{};
+        const auto record_play = [&](TimingOutcome outcome,
+                                     TimingSynthesisStatus synth_status,
+                                     TimingDeliveryStatus delivery_status) {
             if (!timings) return;
             const auto ended = clock_type::now();
             std::optional<double> first_pcm_ms;
@@ -1492,32 +1514,61 @@ struct GatewayState {
                 .operation = TimingOperation::play,
                 .queued = false,
                 .outcome = outcome,
+                .synthesis_status = synth_status,
+                .delivery_status = delivery_status,
                 .queue_wait_ms = 0.0,
                 .server_first_pcm_ms = first_pcm_ms,
-                .synthesis_ms = duration_ms(ended - synth_started_at),
+                .synthesis_ms = duration_ms(synth_ended_at - synth_started_at),
                 .total_ms = duration_ms(ended - accepted_at),
                 .pcm_frames = pcm_frames,
                 .sample_rate = parsed->engine->rate(),
             });
         };
-        if (sink.cancelled() || result == EngineResult::cancelled) {
-            record_play(TimingOutcome::cancelled);
+        if (result == EngineResult::cancelled || (result != EngineResult::completed && sink.cancelled())) {
+            record_play(TimingOutcome::cancelled, TimingSynthesisStatus::cancelled,
+                        started ? TimingDeliveryStatus::failed : TimingDeliveryStatus::not_started);
             return;
         }
         if (failed || result != EngineResult::completed) {
-            record_play(TimingOutcome::failed);
+            if (write_failed) {
+                record_play(TimingOutcome::delivery_failed,
+                            result == EngineResult::completed
+                                ? TimingSynthesisStatus::succeeded
+                                : TimingSynthesisStatus::failed,
+                            TimingDeliveryStatus::failed);
+            } else {
+                record_play(TimingOutcome::failed, TimingSynthesisStatus::failed,
+                            started ? TimingDeliveryStatus::failed : TimingDeliveryStatus::not_started);
+            }
             if (!started) wire.error(500, "synthesis_failed");
         } else if (started) {
 #ifdef HOLOS_OGG_OPUS
             if (opus_encoder && !opus_encoder->finish()) {
-                record_play(TimingOutcome::failed);
+                if (write_failed) {
+                    record_play(TimingOutcome::delivery_failed,
+                                TimingSynthesisStatus::succeeded,
+                                TimingDeliveryStatus::failed);
+                } else {
+                    record_play(TimingOutcome::failed,
+                                TimingSynthesisStatus::failed,
+                                TimingDeliveryStatus::failed);
+                }
                 return;
             }
 #endif
-            record_play(TimingOutcome::completed);
-            wire.write("0\r\n\r\n");
+            if (wire.cancelled() || !wire.write("0\r\n\r\n")) {
+                record_play(TimingOutcome::delivery_failed,
+                            TimingSynthesisStatus::succeeded,
+                            TimingDeliveryStatus::failed);
+                return;
+            }
+            record_play(TimingOutcome::completed,
+                        TimingSynthesisStatus::succeeded,
+                        TimingDeliveryStatus::succeeded);
         } else {
-            record_play(TimingOutcome::no_speech);
+            record_play(TimingOutcome::no_speech,
+                        TimingSynthesisStatus::no_speech,
+                        TimingDeliveryStatus::not_started);
             wire.error(422, "no_speech");
         }
     }

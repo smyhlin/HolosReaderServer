@@ -112,3 +112,12 @@ Android acceptance remains tracked in #142. It includes the normal Remote TTS an
 Run the same trusted gateway test with `HOLOS_TEST_HTTPS=ip` to exercise a literal IPv4 origin, explicit test CA, same-CA wrong IPv4 SAN, and unknown CA. The test does not change system or emulator trust.
 
 See [Save Audio diagnostics](save-audio-diagnostics.md) for optional terminal failure codes and Reader-side troubleshooting.
+
+
+## Opt-in Ogg Opus live streaming (`audioFormat: "ogg_opus"`)
+
+When built with `libopus` and `libogg` (`HOLOS_ENABLE_OGG_OPUS=ON`), `GET /v1/capabilities` advertises `live.audioFormats: ["pcm_s16le", "ogg_opus"]` and `live.opusProfile` (live synthesis only; offline chapter Save remains canonical PCM16 WAV).
+
+- **Request**: `POST /v1/synthesize` accepts optional `"audioFormat": "pcm_s16le" | "ogg_opus"` (default `"pcm_s16le"`). Unsupported formats return `422 {"error":"unsupported_audio_format"}`.
+- **Response headers**: `Content-Type: audio/ogg; codecs=opus`, `X-Holos-Audio-Format: ogg_opus`, `X-Holos-Sample-Rate` (encoder input rate: `24000` or `48000` Hz), `X-Holos-Channels: 1`.
+- **Sample rates & presentation timeline (RFC 7845)**: `inputSampleRate` (`24000` or `48000` Hz) is the synthesizer PCM rate fed into the Opus encoder; decoded Opus presentation output is always `outputSampleRate: 48000` Hz mono. Presentation frame 0 starts after `OpusHead.pre_skip` (at 48 kHz), and the final EOS packet `granulepos` trims trailing encoder padding so `presented_frames_48k = final_granulepos - pre_skip` matches the exact source duration.

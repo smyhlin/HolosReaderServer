@@ -116,9 +116,14 @@ public:
         total_input_samples_ += pcm.size();
         pending_.insert(pending_.end(), pcm.begin(), pcm.end());
         std::size_t consumed = 0;
+        int batch = 0;
         while (pending_.size() - consumed >= static_cast<std::size_t>(frame_samples_)) {
             if (!encode_frame(pending_.data() + consumed, false)) return false;
             consumed += static_cast<std::size_t>(frame_samples_);
+            if (++batch >= 5) {
+                if (!flush_pages()) return false;
+                batch = 0;
+            }
         }
         if (consumed > 0) pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(consumed));
         return flush_pages();
@@ -128,13 +133,27 @@ public:
         if (finished_) return true;
         finished_ = true;
         if (!headers_written_ && !write_headers()) return false;
-        // Pad any partial trailing frame (or emit one silence frame if empty) with exact trimmed granulepos
+        const std::uint64_t frame_48k =
+            static_cast<std::uint64_t>(frame_samples_) * static_cast<std::uint64_t>(granule_scale_);
+        const std::uint64_t target_end_48k =
+            static_cast<std::uint64_t>(pre_skip_48k_) +
+            total_input_samples_ * static_cast<std::uint64_t>(granule_scale_);
+
         std::vector<std::int16_t> tail(static_cast<std::size_t>(frame_samples_), 0);
         if (!pending_.empty()) {
             std::memcpy(tail.data(), pending_.data(), pending_.size() * sizeof(std::int16_t));
             pending_.clear();
+            const bool is_final = (encoded_samples_48k_ + frame_48k) >= target_end_48k;
+            if (!encode_frame(tail.data(), is_final)) return false;
+            if (is_final) return flush_pages();
+            std::fill(tail.begin(), tail.end(), 0);
         }
-        if (!encode_frame(tail.data(), true)) return false;
+        // Flush zero-padded lookahead frames until decoded capacity >= pre_skip + input duration.
+        while (true) {
+            const bool is_final = (encoded_samples_48k_ + frame_48k) >= target_end_48k;
+            if (!encode_frame(tail.data(), is_final)) return false;
+            if (is_final) break;
+        }
         return flush_pages();
     }
 

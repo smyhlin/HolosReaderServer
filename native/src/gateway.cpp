@@ -1354,6 +1354,7 @@ struct GatewayState {
         catch (const UnsupportedAdaptiveVoice&) { return wire.error(422,"adaptive_voice_unavailable"); }
         catch (const PrivateVoiceUnavailable&) { return wire.error(422,"private_voice_unavailable"); }
         catch (const UnsupportedAudioAddon&) { return wire.error(422,"audio_addon_unavailable"); }
+        catch (const UnsupportedAudioFormat&) { return wire.error(422,"unsupported_audio_format"); }
         catch (const StaleRecipe&) { return wire.error(412,"recipe_changed"); }
         catch (const InvalidPreparedText&) { return wire.error(422,"invalid_prepared_text"); }
         catch (...) { return wire.error(400,"invalid_synthesis_request"); }

@@ -1,5 +1,10 @@
 #include "holos/gateway.hpp"
 #include <nlohmann/json.hpp>
+#include <openssl/evp.h>
+#ifdef HOLOS_OGG_OPUS
+#include <ogg/ogg.h>
+#include <opus/opus.h>
+#endif
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -459,12 +464,244 @@ void run_timing_diagnostics() {
 }
 } // namespace
 
+std::string put_req(std::string_view path, std::string_view body, std::string_view key_value = key) {
+    std::string result = "PUT ";
+    result += path;
+    result += " HTTP/1.1\r\nHost: localhost";
+    if (!key_value.empty()) result += "\r\nAuthorization: Bearer " + std::string(key_value);
+    result += "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+              "\r\nConnection: close\r\n\r\n";
+    result += body;
+    return result;
+}
+
+std::string sha256_hex(std::string_view data) {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    require(ctx && EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) == 1, "sha256 init");
+    require(EVP_DigestUpdate(ctx.get(), data.data(), data.size()) == 1, "sha256 update");
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned size = 0;
+    require(EVP_DigestFinal_ex(ctx.get(), digest.data(), &size) == 1 && size == 32, "sha256 final");
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (unsigned i = 0; i < size; ++i) {
+        out.push_back(hex[digest[i] >> 4]);
+        out.push_back(hex[digest[i] & 15]);
+    }
+    return out;
+}
+
+std::string header_value(std::string_view response, std::string_view name) {
+    const auto sep = response.find("\r\n\r\n");
+    require(sep != std::string_view::npos, "missing header separator");
+    std::string_view headers = response.substr(0, sep);
+    std::string needle = "\r\n" + std::string(name) + ": ";
+    const auto pos = headers.find(needle);
+    require(pos != std::string_view::npos, "missing header " + std::string(name));
+    const auto start = pos + needle.size();
+    const auto end = headers.find("\r\n", start);
+    return std::string(headers.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start));
+}
+
+std::string raw_body(std::string_view response) {
+    const auto sep = response.find("\r\n\r\n");
+    require(sep != std::string_view::npos, "missing body separator");
+    return std::string(response.substr(sep + 4));
+}
+
+void run_compressed_save_contract() {
+    auto live = std::make_shared<Fake>();
+    auto offline = std::make_shared<Fake>();
+    holos::Gateway gateway("127.0.0.1", 0, key, live, offline);
+    std::thread worker([&] { gateway.serve(); });
+    struct Stop {
+        holos::Gateway& gw;
+        std::thread& t;
+        ~Stop() { gw.stop(); t.join(); }
+    } guard{gateway, worker};
+
+    const auto caps_resp = Client(gateway.port(), req("/v1/capabilities")).rest();
+    status(caps_resp, 200);
+    const auto caps = nlohmann::json::parse(json_body(caps_resp));
+    const auto& off_caps = caps.at("offline");
+    const auto recipe = off_caps.at("recipe").get<std::string>();
+#ifdef HOLOS_OGG_OPUS
+    require(off_caps.contains("audioFormats") && off_caps.at("audioFormats") == nlohmann::json({"pcm_s16le", "ogg_opus"}),
+            "offline capabilities must advertise pcm_s16le and ogg_opus");
+    require(off_caps.contains("opusProfile") && off_caps.at("opusProfile").at("codec") == "opus" &&
+            off_caps.at("opusProfile").at("container") == "ogg" &&
+            off_caps.at("opusProfile").at("inputSampleRate") == 24000 &&
+            off_caps.at("opusProfile").at("outputSampleRate") == 48000,
+            "offline capabilities must advertise opusProfile");
+#else
+    require(!off_caps.contains("audioFormats") && !off_caps.contains("opusProfile"),
+            "offline capabilities must omit opus when HOLOS_ENABLE_OGG_OPUS=OFF");
+#endif
+
+    auto make_body = [&](std::optional<std::string_view> fmt) {
+        nlohmann::json cfg{{"recipe", recipe}, {"speed", 1.0}};
+        if (fmt) cfg["audioFormat"] = *fmt;
+        nlohmann::json body{
+            {"config", std::move(cfg)},
+            {"chapters", nlohmann::json::array({
+                {{"id", 1}, {"blocks", nlohmann::json::array({
+                    {{"id", 0}, {"text", "first"}},
+                    {{"id", 2}, {"text", "second"}}
+                })}}
+            })}
+        };
+        return body.dump();
+    };
+
+    // Invalid audioFormat rejected with 422
+    const auto bad_fmt = Client(gateway.port(), put_req("/v1/jobs/00000000000000000000000000000001", make_body("mp3"))).rest();
+    status(bad_fmt, 422);
+    require(nlohmann::json::parse(json_body(bad_fmt)).at("error") == "unsupported_audio_format", "invalid format error");
+
+    // Legacy default PCM job produces chapter.wav and 404s on chapter.ogg
+    const std::string pcm_id = "00000000000000000000000000000002";
+    const auto pcm_submit = Client(gateway.port(), put_req("/v1/jobs/" + pcm_id, make_body(std::nullopt))).rest();
+    status(pcm_submit, 202);
+    require(!nlohmann::json::parse(json_body(pcm_submit)).contains("audioFormat"), "default job omits audioFormat");
+    for (int i = 0; i < 200; ++i) {
+        const auto poll = Client(gateway.port(), req("/v1/jobs/" + pcm_id)).rest();
+        status(poll, 200);
+        if (nlohmann::json::parse(json_body(poll)).at("state") == "ready") break;
+        std::this_thread::sleep_for(10ms);
+    }
+    const auto pcm_wav = Client(gateway.port(), req("/v1/jobs/" + pcm_id + "/chapters/1/chapter.wav")).rest();
+    status(pcm_wav, 200);
+    require(header_value(pcm_wav, "Content-Type") == "audio/wav", "pcm wav mime");
+    status(Client(gateway.port(), req("/v1/jobs/" + pcm_id + "/chapters/1/chapter.ogg")).rest(), 404);
+    status(Client(gateway.port(), delete_req("/v1/jobs/" + pcm_id)).rest(), 202);
+
+    // Opt-in ogg_opus job
+    const std::string opus_id = "00000000000000000000000000000003";
+    const auto opus_body = make_body("ogg_opus");
+    const auto opus_submit = Client(gateway.port(), put_req("/v1/jobs/" + opus_id, opus_body)).rest();
+#ifndef HOLOS_OGG_OPUS
+    status(opus_submit, 422);
+    require(nlohmann::json::parse(json_body(opus_submit)).at("error") == "unsupported_audio_format",
+            "ogg_opus must be rejected when HOLOS_ENABLE_OGG_OPUS=OFF");
+#else
+    status(opus_submit, 202);
+    const auto receipt = nlohmann::json::parse(json_body(opus_submit));
+    require(receipt.at("audioFormat") == "ogg_opus", "submit receipt audioFormat");
+    require(receipt.at("requestSha256") == sha256_hex(opus_body), "submit receipt requestSha256");
+
+    // Idempotent retry succeeds; conflicting format on same job id returns 409
+    status(Client(gateway.port(), put_req("/v1/jobs/" + opus_id, opus_body)).rest(), 202);
+    status(Client(gateway.port(), put_req("/v1/jobs/" + opus_id, make_body("pcm_s16le"))).rest(), 409);
+
+    nlohmann::json final_status;
+    for (int i = 0; i < 200; ++i) {
+        const auto poll = Client(gateway.port(), req("/v1/jobs/" + opus_id)).rest();
+        status(poll, 200);
+        final_status = nlohmann::json::parse(json_body(poll));
+        if (final_status.at("state") == "ready") break;
+        std::this_thread::sleep_for(10ms);
+    }
+    require(final_status.at("state") == "ready", "opus job ready");
+    require(final_status.at("audioFormat") == "ogg_opus", "status audioFormat");
+    status(Client(gateway.port(), req("/v1/jobs/" + opus_id + "/chapters/1/chapter.wav")).rest(), 404);
+
+    auto fetch = [&](std::string_view name, std::string_view expected_mime) {
+        const auto resp = Client(gateway.port(), req("/v1/jobs/" + opus_id + "/chapters/1/" + std::string(name))).rest();
+        status(resp, 200);
+        require(header_value(resp, "Content-Type") == expected_mime, "artifact mime");
+        const auto data = raw_body(resp);
+        require(std::stoull(header_value(resp, "Content-Length")) == data.size(), "artifact content-length");
+        require(header_value(resp, "X-Holos-Content-SHA256") == sha256_hex(data), "artifact sha256");
+        return data;
+    };
+
+    const auto ogg_data = fetch("chapter.ogg", "audio/ogg");
+    const auto idx_data = fetch("chapter.wav.idx", "text/plain");
+    const auto ready_data = fetch("chapter.wav.ready", "text/plain");
+
+    // Parse ready manifest and verify per-artifact digests/lengths
+    std::map<std::string, std::string> kv;
+    std::size_t pos = 0;
+    while (pos < ready_data.size()) {
+        const auto nl = ready_data.find('\n', pos);
+        const auto line = ready_data.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        const auto eq = line.find('=');
+        if (eq != std::string::npos) kv[line.substr(0, eq)] = line.substr(eq + 1);
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    require(kv["version"] == "2", "ready version");
+    require(kv["sampleRate"] == "24000", "ready sampleRate");
+    require(kv["blockCount"] == "2", "ready blockCount");
+    require(kv["audioFormat"] == "ogg_opus", "ready audioFormat");
+    require(kv["audioFile"] == "chapter.ogg", "ready audioFile");
+    require(std::stoull(kv["audioBytes"]) == ogg_data.size(), "ready audioBytes");
+    require(kv["audioSha256"] == sha256_hex(ogg_data), "ready audioSha256");
+    require(std::stoull(kv["indexBytes"]) == idx_data.size(), "ready indexBytes");
+    require(kv["indexSha256"] == sha256_hex(idx_data), "ready indexSha256");
+    const auto data_bytes = std::stoull(kv["dataBytes"]);
+    const auto expected_24k_frames = data_bytes / 2;
+    // Fake emits 3 samples per block + 6240 pause samples (24000 * 260 / 1000) -> 6243 per block, 12486 total.
+    require(expected_24k_frames == 12486, "canonical 24k frame count");
+    require(idx_data == "0\t0\t3\n2\t6243\t3\n", "canonical idx offsets starting at frame 0");
+
+    // Decode chapter.ogg and verify exact presentation frames after pre-skip and end-trim
+    ogg_sync_state oy{};
+    ogg_sync_init(&oy);
+    char* buf = ogg_sync_buffer(&oy, static_cast<long>(ogg_data.size()));
+    std::memcpy(buf, ogg_data.data(), ogg_data.size());
+    ogg_sync_wrote(&oy, static_cast<long>(ogg_data.size()));
+    ogg_page og{};
+    ogg_stream_state os{};
+    bool os_init = false;
+    int err = OPUS_OK;
+    OpusDecoder* dec = opus_decoder_create(48000, 1, &err);
+    require(dec && err == OPUS_OK, "opus decoder create");
+    std::uint16_t pre_skip = 0;
+    std::int64_t final_granule = -1;
+    std::size_t decoded_48k = 0;
+    std::vector<std::int16_t> frame(5760);
+    int pkt_idx = 0;
+    while (ogg_sync_pageout(&oy, &og) == 1) {
+        if (!os_init) { ogg_stream_init(&os, ogg_page_serialno(&og)); os_init = true; }
+        ogg_stream_pagein(&os, &og);
+        ogg_packet op{};
+        while (ogg_stream_packetout(&os, &op) == 1) {
+            if (pkt_idx == 0) {
+                require(op.bytes >= 19 && std::memcmp(op.packet, "OpusHead", 8) == 0, "OpusHead");
+                pre_skip = static_cast<std::uint16_t>(op.packet[10] | (op.packet[11] << 8));
+            } else if (pkt_idx == 1) {
+                require(op.bytes >= 8 && std::memcmp(op.packet, "OpusTags", 8) == 0, "OpusTags");
+            } else {
+                const int n = opus_decode(dec, op.packet, static_cast<opus_int32>(op.bytes), frame.data(), 5760, 0);
+                require(n > 0, "opus decode");
+                decoded_48k += static_cast<std::size_t>(n);
+                if (op.e_o_s) final_granule = op.granulepos;
+            }
+            ++pkt_idx;
+        }
+    }
+    opus_decoder_destroy(dec);
+    if (os_init) ogg_stream_clear(&os);
+    ogg_sync_clear(&oy);
+    require(std::stoul(kv["preSkip48k"]) == pre_skip, "ready preSkip48k matches OpusHead");
+    require(final_granule >= static_cast<std::int64_t>(pre_skip), "final granule >= pre_skip");
+    require(decoded_48k >= static_cast<std::size_t>(final_granule), "no tail truncation");
+    require(static_cast<std::size_t>(final_granule - pre_skip) == expected_24k_frames * 2,
+            "decoded 48k presentation frames match canonical 24k dataBytes");
+
+    status(Client(gateway.port(), delete_req("/v1/jobs/" + opus_id)).rest(), 202);
+#endif
+}
+
 int main() {
     try {
         run_contract();
         run_cancellation();
         run_connection_admission();
         run_timing_diagnostics();
+        run_compressed_save_contract();
         std::cout << "Gateway socket contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

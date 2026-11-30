@@ -25,6 +25,12 @@ struct Block { int id; std::vector<Segment> segments; };
 inline constexpr std::array<std::string_view,3> artifact_names{
     "chapter.wav", "chapter.wav.idx", "chapter.wav.ready"
 };
+inline constexpr std::array<std::string_view,3> opus_artifact_names{
+    "chapter.ogg", "chapter.wav.idx", "chapter.wav.ready"
+};
+inline constexpr const std::array<std::string_view,3>& artifact_names_for(bool ogg_opus) noexcept {
+    return ogg_opus ? opus_artifact_names : artifact_names;
+}
 
 inline std::string hex_digest(std::span<const unsigned char> bytes) {
     constexpr std::string_view hex="0123456789abcdef";
@@ -75,6 +81,7 @@ public:
         bool book = false;
         bool prepared = false;
         bool flashsr = false;
+        bool ogg_opus = false;
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
         std::shared_ptr<research::PacingJob> pacing;
         std::shared_ptr<research::ParagraphPacing> paragraph_pacing;
@@ -180,7 +187,7 @@ private:
             try {
                 auto& chapter = job->chapters.at(job->completed_chapters);
                 auto path = job->dir / std::to_string(chapter.id);
-                ChapterWriter writer(path,job->rate);
+                ChapterWriter writer(path,job->rate,job->ogg_opus);
                 size_t rendered = 0;
                 constexpr uint64_t book_limit = 1024ULL * 1024 * 1024;
                 for (const auto& block : chapter.blocks) {
@@ -263,8 +270,9 @@ private:
                 if (rendered == chapter.blocks.size() && !job->cancel) {
                     failure = "artifact_publish_failed";
                     writer.publish();
-                    for (size_t i=0;i<artifact_names.size();++i)
-                        artifacts[i]=measure_artifact(path / artifact_names[i]);
+                    const auto& names = artifact_names_for(job->ogg_opus);
+                    for (size_t i=0;i<names.size();++i)
+                        artifacts[i]=measure_artifact(path / names[i]);
                     ok=true;
                 }
             } catch (...) {}
@@ -337,7 +345,7 @@ public:
     const std::shared_ptr<Engine>& engine_handle() const noexcept { return engine_; }
     // Caller holds mutex for all operations below.
     std::string create(std::vector<Chapter> chapters, bool book, double speed, bool prepared, std::string id, std::string fingerprint,
-                       std::string recipe, std::string voice_plan, int rate, bool flashsr
+                       std::string recipe, std::string voice_plan, int rate, bool flashsr, bool ogg_opus = false
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
                        ,std::shared_ptr<research::PacingJob> pacing={},
                        std::shared_ptr<research::ParagraphPacing> paragraph_pacing={}
@@ -357,6 +365,7 @@ public:
         job->prepared=prepared;
         job->rate=rate;
         job->flashsr=flashsr;
+        job->ogg_opus=ogg_opus;
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
         job->pacing=std::move(pacing);
         job->paragraph_pacing=std::move(paragraph_pacing);

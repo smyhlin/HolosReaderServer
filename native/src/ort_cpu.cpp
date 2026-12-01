@@ -65,7 +65,7 @@ public:
                 OrtOpenVINOProviderOptions ov{};
                 ov.device_type = config.openvino_device_type.c_str();
                 ov.enable_opencl_throttling = 0;
-                ov.enable_dynamic_shapes = 0;
+                ov.enable_dynamic_shapes = openvino_dynamic_shapes_flag(config);
                 Ort::ThrowOnError(api.SessionOptionsAppendExecutionProvider_OpenVINO(options, &ov));
 #else
                 throw RuntimeError("ort_openvino_gpu_disabled");

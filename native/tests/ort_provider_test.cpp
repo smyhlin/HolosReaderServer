@@ -76,6 +76,44 @@ void test_provider_parsing_and_labels() {
                          "invalid_ort_provider", "empty provider");
 }
 
+void test_openvino_dynamic_shapes_policy() {
+    // Default config must enable OpenVINO dynamic shapes so HolosTTS dynamic
+    // sequence/frame/window dimensions are not artificially blocked by a hardcoded 0.
+    holos::OrtProviderConfig default_cfg;
+    require(default_cfg.openvino_enable_dynamic_shapes,
+            "default OrtProviderConfig must enable OpenVINO dynamic shapes");
+    require(holos::openvino_dynamic_shapes_flag(default_cfg) == 1,
+            "default openvino_dynamic_shapes_flag must be 1");
+
+    holos::OrtProviderConfig ov_cfg;
+    ov_cfg.provider = holos::OrtProvider::openvino_gpu;
+    ov_cfg.openvino_device_type = "GPU.0";
+    require(ov_cfg.openvino_enable_dynamic_shapes,
+            "openvino_gpu config must enable dynamic shapes by default");
+    require(holos::openvino_dynamic_shapes_flag(ov_cfg) == 1,
+            "openvino_gpu default dynamic shapes flag must be 1");
+
+    // Explicit opt-out remains representable for A/B hardware qualification while
+    // preserving strict GPU-only device validation.
+    ov_cfg.openvino_enable_dynamic_shapes = false;
+    require(holos::openvino_dynamic_shapes_flag(ov_cfg) == 0,
+            "explicit openvino_enable_dynamic_shapes=false must map to 0");
+#ifdef HOLOS_ENABLE_OPENVINO_GPU
+    holos::validate_provider_config(ov_cfg);
+#else
+    expect_runtime_error([&] { holos::validate_provider_config(ov_cfg); },
+                         "ort_openvino_gpu_disabled",
+                         "openvino disabled fail-fast with dynamic_shapes=false");
+#endif
+
+    // Enabling dynamic shapes must never relax strict GPU-only device validation.
+    ov_cfg.openvino_enable_dynamic_shapes = true;
+    ov_cfg.openvino_device_type = "CPU";
+    expect_runtime_error([&] { holos::validate_provider_config(ov_cfg); },
+                         "invalid_ort_openvino_device",
+                         "dynamic shapes enabled must still reject CPU device");
+}
+
 void test_negative_vendor_fail_fast() {
     // OpenVINO GPU must reject CPU/AUTO/HETERO devices to prevent silent CPU fallback.
     for (std::string_view bad : {"CPU", "AUTO", "HETERO:GPU,CPU", "GPU_INVALID", "", "GPU;rm"}) {
@@ -207,6 +245,7 @@ void test_server_backend_spelling_and_capabilities() {
 int main() {
     try {
         test_provider_parsing_and_labels();
+        test_openvino_dynamic_shapes_policy();
         test_server_backend_spelling_and_capabilities();
         test_negative_vendor_fail_fast();
         std::cout << "ORT provider selector contract checks passed\n";

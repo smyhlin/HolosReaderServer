@@ -628,17 +628,33 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("command", choices=["paired", "summary"], default="paired", nargs="?")
     p.add_argument("--run-dir", type=Path, required=True)
     p.add_argument("--jsonl", type=Path, default=None)
-    p.add_argument("--server-bin", type=Path, default=Path("/mnt/EVO870/holos-next-cycle/server-dev-f52691ef/holos-reader-server"))
-    p.add_argument("--assets-dir", type=Path, default=Path("/mnt/EVO870/Projects/HolosReaderServer/.local/docker-test/onnx-all-voices"))
-    p.add_argument("--ort-lib", type=Path, default=Path("/mnt/EVO870/holos-dev-run/ort/lib/libonnxruntime.so"))
-    p.add_argument("--cert-pem", type=Path, default=Path("/mnt/EVO870/holos-campaign-20/spools/W04/certs/leaf-ipv4.pem"))
-    p.add_argument("--cert-key", type=Path, default=Path("/mnt/EVO870/holos-campaign-20/spools/W04/certs/leaf-ipv4.key"))
-    p.add_argument("--repo-singleton", type=Path, default=Path("/mnt/EVO870/holos-next-cycle/s229/triton-repo-singleton"))
-    p.add_argument("--repo-batch2", type=Path, default=Path("/mnt/EVO870/holos-next-cycle/s229/triton-repo-batch2"))
+    p.add_argument("--server-bin", type=Path, default=None, help="Path to holos-reader-server binary (required for paired)")
+    p.add_argument("--assets-dir", type=Path, default=None, help="Path to pinned Holos ONNX assets directory (required for paired)")
+    p.add_argument("--ort-lib", type=Path, default=None, help="Path to libonnxruntime.so (required for paired)")
+    p.add_argument("--cert-pem", type=Path, default=None, help="Path to TLS certificate PEM (required for paired)")
+    p.add_argument("--cert-key", type=Path, default=None, help="Path to TLS private key PEM (required for paired)")
+    p.add_argument("--repo-singleton", type=Path, default=None, help="Path to Triton singleton model repository (required for paired)")
+    p.add_argument("--repo-batch2", type=Path, default=None, help="Path to Triton batch-2 model repository (required for paired)")
     p.add_argument("--triton-image", default="nvcr.io/nvidia/tritonserver:26.08-py3")
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--pairs", type=int, default=3)
-    return p.parse_args()
+    args = p.parse_args()
+    if args.command == "paired":
+        missing = [
+            flag for flag, attr in (
+                ("--server-bin", "server_bin"),
+                ("--assets-dir", "assets_dir"),
+                ("--ort-lib", "ort_lib"),
+                ("--cert-pem", "cert_pem"),
+                ("--cert-key", "cert_key"),
+                ("--repo-singleton", "repo_singleton"),
+                ("--repo-batch2", "repo_batch2"),
+            )
+            if getattr(args, attr) is None
+        ]
+        if missing:
+            p.error(f"paired mode requires: {', '.join(missing)}")
+    return args
 
 
 def main() -> None:

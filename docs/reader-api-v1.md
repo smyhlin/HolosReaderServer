@@ -121,3 +121,13 @@ When built with `libopus` and `libogg` (`HOLOS_ENABLE_OGG_OPUS=ON`), `GET /v1/ca
 - **Request**: `POST /v1/synthesize` accepts optional `"audioFormat": "pcm_s16le" | "ogg_opus"` (default `"pcm_s16le"`). Unsupported formats return `422 {"error":"unsupported_audio_format"}`.
 - **Response headers**: `Content-Type: audio/ogg; codecs=opus`, `X-Holos-Audio-Format: ogg_opus`, `X-Holos-Sample-Rate` (encoder input rate: `24000` or `48000` Hz), `X-Holos-Channels: 1`.
 - **Sample rates & presentation timeline (RFC 7845)**: `inputSampleRate` (`24000` or `48000` Hz) is the synthesizer PCM rate fed into the Opus encoder; decoded Opus presentation output is always `outputSampleRate: 48000` Hz mono. Presentation frame 0 starts after `OpusHead.pre_skip` (at 48 kHz), and the final EOS packet `granulepos` trims trailing encoder padding so `presented_frames_48k = final_granulepos - pre_skip` matches the exact source duration.
+
+## Versioned narration timing contract (`timing` v1)
+
+`GET /v1/capabilities` advertises an additive `timing` object separately on each `live` (Play) and `offline` (Save Audio) descriptor so clients can distinguish verified live and offline timing granularity without breaking existing v1/v2 clients or Retry identity:
+
+- `version`: `1`
+- `granularity`: `"block"`, `"sentence"`, or `"word"` (currently `"block"` as the verified baseline for both Play and Save; older servers omitting `timing` default to `"block"`).
+- `coordinateSpace`: `"decoded_presentation_frames"` — frame 0 is the first playable decoded frame at the negotiated output sample rate after resampling (e.g., 24 kHz Holos, 44.1 kHz Supertonic, 48 kHz FlashSR, or Ogg Opus after stripping `OpusHead.pre_skip` and trimming trailing encoder padding at `final_granulepos`).
+- `textUnits`: `"utf16_original"` — `[utf16Start, utf16End)` ranges reference the original authored block text, mapping normalized or expanded speech back to its source range.
+- `sidecar` (offline descriptors only): `"chapter.wav.timing.v1.json"` — optional versioned sidecar bound to a chapter generation's `generation`, `sampleRate`, `dataBytes`, and `blockCount`. Existing v2 WAV/index/ready readers ignore the sidecar; new readers reject chapter-level mismatches or truncation and fall back cleanly to block-only highlighting for any block with `granularity: "block"` or invalid/non-monotonic spans.

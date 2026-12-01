@@ -117,6 +117,10 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/advertise_lan_test.py")
     add_test(NAME private_lan_http_policy COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/private_lan_http_test.py" "$<TARGET_FILE:holos-reader-server>")
+    add_test(NAME provider_cli_contract COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/provider_cli_contract_test.py" "$<TARGET_FILE:holos-reader-server>"
+      --openvino-enabled "$<BOOL:${HOLOS_ENABLE_OPENVINO_GPU}>"
+      --migraphx-enabled "$<BOOL:${HOLOS_ENABLE_MIGRAPHX}>")
   endif()
 endif()
 # Optional, intentionally excluded from the gateway production build. Point at

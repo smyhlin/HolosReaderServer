@@ -6,6 +6,7 @@
 #include <cctype>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -108,6 +109,129 @@ inline std::string describe_provider_device(const OrtProviderConfig& config) {
             return "migraphx:" + std::to_string(config.device_id);
     }
     return "cpu";
+}
+
+enum class ServerBackend {
+    ort_cpu,
+    ort_cuda,
+    ort_openvino_gpu,
+    ort_migraphx,
+    triton_cpu,
+    triton_cuda,
+};
+
+struct ServerBackendCapabilities {
+    ServerBackend backend = ServerBackend::ort_cpu;
+    std::optional<OrtProvider> ort_provider = OrtProvider::cpu;
+    std::string_view canonical_cli = "cpu";
+    bool is_local_ort = true;
+    bool is_local_cpu = true;
+    bool is_remote_triton = false;
+    bool is_triton_cuda = false;
+    bool supports_prepared_addons = true;
+    bool supports_supertonic = true;
+    bool supports_operator_local_emotion = true;
+    bool supports_decoder_batch = false;
+};
+
+inline ServerBackend parse_server_backend(std::string_view name) {
+    if (name == "cpu" || name == "ort-cpu") return ServerBackend::ort_cpu;
+    if (name == "cuda" || name == "ort-cuda") return ServerBackend::ort_cuda;
+    if (name == "openvino-gpu" || name == "ort-openvino-gpu") return ServerBackend::ort_openvino_gpu;
+    if (name == "migraphx" || name == "ort-migraphx") return ServerBackend::ort_migraphx;
+    if (name == "triton") return ServerBackend::triton_cpu;
+    if (name == "triton-cuda") return ServerBackend::triton_cuda;
+    throw RuntimeError("invalid_backend");
+}
+
+constexpr ServerBackendCapabilities describe_server_backend(ServerBackend backend) noexcept {
+    switch (backend) {
+        case ServerBackend::ort_cpu:
+            return {
+                .backend = ServerBackend::ort_cpu,
+                .ort_provider = OrtProvider::cpu,
+                .canonical_cli = "cpu",
+                .is_local_ort = true,
+                .is_local_cpu = true,
+                .is_remote_triton = false,
+                .is_triton_cuda = false,
+                .supports_prepared_addons = true,
+                .supports_supertonic = true,
+                .supports_operator_local_emotion = true,
+                .supports_decoder_batch = false,
+            };
+        case ServerBackend::ort_cuda:
+            return {
+                .backend = ServerBackend::ort_cuda,
+                .ort_provider = OrtProvider::cuda,
+                .canonical_cli = "cuda",
+                .is_local_ort = true,
+                .is_local_cpu = false,
+                .is_remote_triton = false,
+                .is_triton_cuda = false,
+                .supports_prepared_addons = true,
+                .supports_supertonic = false,
+                .supports_operator_local_emotion = false,
+                .supports_decoder_batch = false,
+            };
+        case ServerBackend::ort_openvino_gpu:
+            return {
+                .backend = ServerBackend::ort_openvino_gpu,
+                .ort_provider = OrtProvider::openvino_gpu,
+                .canonical_cli = "openvino-gpu",
+                .is_local_ort = true,
+                .is_local_cpu = false,
+                .is_remote_triton = false,
+                .is_triton_cuda = false,
+                .supports_prepared_addons = true,
+                .supports_supertonic = false,
+                .supports_operator_local_emotion = false,
+                .supports_decoder_batch = false,
+            };
+        case ServerBackend::ort_migraphx:
+            return {
+                .backend = ServerBackend::ort_migraphx,
+                .ort_provider = OrtProvider::migraphx,
+                .canonical_cli = "migraphx",
+                .is_local_ort = true,
+                .is_local_cpu = false,
+                .is_remote_triton = false,
+                .is_triton_cuda = false,
+                .supports_prepared_addons = true,
+                .supports_supertonic = false,
+                .supports_operator_local_emotion = false,
+                .supports_decoder_batch = false,
+            };
+        case ServerBackend::triton_cpu:
+            return {
+                .backend = ServerBackend::triton_cpu,
+                .ort_provider = std::nullopt,
+                .canonical_cli = "triton",
+                .is_local_ort = false,
+                .is_local_cpu = false,
+                .is_remote_triton = true,
+                .is_triton_cuda = false,
+                .supports_prepared_addons = false,
+                .supports_supertonic = false,
+                .supports_operator_local_emotion = false,
+                .supports_decoder_batch = false,
+            };
+        case ServerBackend::triton_cuda:
+            return {
+                .backend = ServerBackend::triton_cuda,
+                .ort_provider = std::nullopt,
+                .canonical_cli = "triton-cuda",
+                .is_local_ort = false,
+                .is_local_cpu = false,
+                .is_remote_triton = true,
+                .is_triton_cuda = true,
+                .supports_prepared_addons = true,
+                .supports_supertonic = false,
+                .supports_operator_local_emotion = false,
+                .supports_decoder_batch = true,
+            };
+    }
+    return {};
 }
 
 // Shared ONNX Runtime provider entrypoint behind the existing Runtime contract.

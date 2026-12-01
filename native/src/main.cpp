@@ -211,7 +211,7 @@ int main(int argc,char** argv) {
             const std::string_view arg=argv[i];
             if(arg=="--help") {
                 std::cout<<"holos-reader-server [--assets path] [--ort-library so] [--bind IP] [--port n]"
-                         <<" [--token-file path] [--threads n] [--backend cpu|triton|triton-cuda|cuda|openvino-gpu|migraphx]"
+                         <<" [--token-file path] [--threads n] [--backend cpu|ort-cpu|triton|triton-cuda|cuda|ort-cuda|openvino-gpu|ort-openvino-gpu|migraphx|ort-migraphx]"
                          <<" [--device-id n] [--openvino-device GPU[.n]]"
                          <<" [--triton-url http://host:8000] [--triton-decoder-batch 1..8] [--stress] [--probe]"
                          <<" [--allow-private-lan-http] [--adaptive-voices] [--all-holos-voices] [--flashsr]\n";
@@ -275,12 +275,14 @@ int main(int argc,char** argv) {
             while(!token.empty()&&(token.back()=='\n'||token.back()=='\r')) token.pop_back();
         }
         const auto thread_count=number(threads,1,8);
-        const auto gpu=backend=="triton-cuda";
+        const auto selected_backend=holos::parse_server_backend(backend);
+        const auto backend_caps=holos::describe_server_backend(selected_backend);
+        const auto gpu=backend_caps.is_triton_cuda;
         const auto decoder_batch=number(triton_decoder_batch,1,8);
-        if (!gpu && decoder_batch!=1) throw holos::RuntimeError("decoder_batch_requires_triton_cuda");
-        const bool prepared_backend=backend=="cpu" || gpu;
+        if (!backend_caps.supports_decoder_batch && decoder_batch!=1) throw holos::RuntimeError("decoder_batch_requires_triton_cuda");
+        const bool prepared_backend=backend_caps.supports_prepared_addons;
         const auto cuda_backend=decoder_batch>1 ? "triton-ort-cuda-batch" : "triton-ort-cuda";
-        const std::string_view live_backend=gpu ? cuda_backend : backend=="triton" ? "triton-ort" : "ort-cpu";
+        const std::string_view live_backend=gpu ? cuda_backend : backend_caps.is_remote_triton ? "triton-ort" : "ort-cpu";
         const std::string_view save_backend=gpu ? cuda_backend : "ort-cpu";
         const auto listen_port=static_cast<std::uint16_t>(number(port,0,65535));
         if (private_lan_http) {
@@ -305,7 +307,7 @@ int main(int argc,char** argv) {
         if(!emotion_manifest.empty()) {
             try {
                 if(tokenfile.empty()||token.empty()||private_lan_http||(bind!="127.0.0.1"&&bind!="::1")||
-                   model!="holos"||backend!="cpu"||stress||flashsr||!jobs||!adaptive||all_voices||probe||thread_count!=1)
+                   model!="holos"||!backend_caps.supports_operator_local_emotion||stress||flashsr||!jobs||!adaptive||all_voices||probe||thread_count!=1)
                     throw holos::research::BlockError("emotion_local_requires_loopback_auth_holos_cpu_prepared_jobs");
                 local_emotion=holos::research::open_local_emotion_manifest(emotion_manifest);
                 emotion_resources=holos::research::LocalEmotionResources::open_system(*local_emotion);
@@ -344,7 +346,7 @@ int main(int argc,char** argv) {
         if (flashsr && (model!="holos" || !prepared_backend || stress))
             throw holos::RuntimeError("flashsr_requires_holos_without_builtin_stress");
         if (model=="supertonic-3") {
-            if (backend!="cpu") throw holos::RuntimeError("unsupported_supertonic_backend");
+            if (!backend_caps.supports_supertonic) throw holos::RuntimeError("unsupported_supertonic_backend");
             auto voice=env("HOLOS_SUPERTONIC_VOICE","F1");
             engine=holos::open_supertonic(asset,lib,thread_count,voice);
             size_t samples=0;
@@ -369,17 +371,13 @@ int main(int argc,char** argv) {
             };
             std::unique_ptr<holos::Runtime> runtime;
             std::string runtime_backend(live_backend);
-            std::string runtime_device = gpu ? "triton-cuda" : (backend == "triton" ? "triton" : "cpu");
-            const bool remote_model = (backend == "triton" || gpu);
+            std::string runtime_device = gpu ? "triton-cuda" : (backend_caps.is_remote_triton ? "triton" : "cpu");
+            const bool remote_model = backend_caps.is_remote_triton;
             if (remote_model) {
                 runtime = remote_runtime(1);
             } else {
                 holos::OrtProviderConfig provider_cfg;
-                try {
-                    provider_cfg.provider = holos::parse_ort_provider(backend);
-                } catch (const holos::RuntimeError&) {
-                    throw holos::RuntimeError("invalid_backend");
-                }
+                provider_cfg.provider = *backend_caps.ort_provider;
                 provider_cfg.device_id = static_cast<int>(number(device_id_raw, 0, 64));
                 provider_cfg.openvino_device_type = openvino_device;
                 runtime = holos::open_ort_runtime(asset, lib, thread_count, provider_cfg);

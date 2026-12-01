@@ -136,11 +136,78 @@ void test_negative_vendor_fail_fast() {
                          "ort_runtime_load_failed", "cpu missing runtime");
 }
 
+void test_server_backend_spelling_and_capabilities() {
+    struct SpellingRow {
+        std::string_view spelling;
+        holos::ServerBackend canonical;
+        std::optional<holos::OrtProvider> ort_provider;
+        std::string_view canonical_cli;
+        bool is_local_ort;
+        bool is_local_cpu;
+        bool is_remote_triton;
+        bool is_triton_cuda;
+        bool supports_prepared_addons;
+        bool supports_supertonic;
+        bool supports_operator_local_emotion;
+        bool supports_decoder_batch;
+    };
+
+    const SpellingRow rows[] = {
+        {"cpu", holos::ServerBackend::ort_cpu, holos::OrtProvider::cpu, "cpu",
+         true, true, false, false, true, true, true, false},
+        {"ort-cpu", holos::ServerBackend::ort_cpu, holos::OrtProvider::cpu, "cpu",
+         true, true, false, false, true, true, true, false},
+        {"cuda", holos::ServerBackend::ort_cuda, holos::OrtProvider::cuda, "cuda",
+         true, false, false, false, true, false, false, false},
+        {"ort-cuda", holos::ServerBackend::ort_cuda, holos::OrtProvider::cuda, "cuda",
+         true, false, false, false, true, false, false, false},
+        {"openvino-gpu", holos::ServerBackend::ort_openvino_gpu, holos::OrtProvider::openvino_gpu, "openvino-gpu",
+         true, false, false, false, true, false, false, false},
+        {"ort-openvino-gpu", holos::ServerBackend::ort_openvino_gpu, holos::OrtProvider::openvino_gpu, "openvino-gpu",
+         true, false, false, false, true, false, false, false},
+        {"migraphx", holos::ServerBackend::ort_migraphx, holos::OrtProvider::migraphx, "migraphx",
+         true, false, false, false, true, false, false, false},
+        {"ort-migraphx", holos::ServerBackend::ort_migraphx, holos::OrtProvider::migraphx, "migraphx",
+         true, false, false, false, true, false, false, false},
+        {"triton", holos::ServerBackend::triton_cpu, std::nullopt, "triton",
+         false, false, true, false, false, false, false, false},
+        {"triton-cuda", holos::ServerBackend::triton_cuda, std::nullopt, "triton-cuda",
+         false, false, true, true, true, false, false, true},
+    };
+
+    for (const auto& row : rows) {
+        const auto parsed = holos::parse_server_backend(row.spelling);
+        require(parsed == row.canonical, "canonical backend mismatch for " + std::string(row.spelling));
+        const auto caps = holos::describe_server_backend(parsed);
+        require(caps.backend == row.canonical, "caps.backend mismatch for " + std::string(row.spelling));
+        require(caps.ort_provider == row.ort_provider, "ort_provider mismatch for " + std::string(row.spelling));
+        require(caps.canonical_cli == row.canonical_cli, "canonical_cli mismatch for " + std::string(row.spelling));
+        require(caps.is_local_ort == row.is_local_ort, "is_local_ort mismatch for " + std::string(row.spelling));
+        require(caps.is_local_cpu == row.is_local_cpu, "is_local_cpu mismatch for " + std::string(row.spelling));
+        require(caps.is_remote_triton == row.is_remote_triton, "is_remote_triton mismatch for " + std::string(row.spelling));
+        require(caps.is_triton_cuda == row.is_triton_cuda, "is_triton_cuda mismatch for " + std::string(row.spelling));
+        require(caps.supports_prepared_addons == row.supports_prepared_addons,
+                "supports_prepared_addons mismatch for " + std::string(row.spelling));
+        require(caps.supports_supertonic == row.supports_supertonic,
+                "supports_supertonic mismatch for " + std::string(row.spelling));
+        require(caps.supports_operator_local_emotion == row.supports_operator_local_emotion,
+                "supports_operator_local_emotion mismatch for " + std::string(row.spelling));
+        require(caps.supports_decoder_batch == row.supports_decoder_batch,
+                "supports_decoder_batch mismatch for " + std::string(row.spelling));
+    }
+
+    for (std::string_view invalid : {"", "directml", "rocm", "CPU", "ORT-CPU", "triton-ort", "triton-ort-cuda"}) {
+        expect_runtime_error([&] { (void)holos::parse_server_backend(invalid); },
+                             "invalid_backend", "invalid server backend " + std::string(invalid));
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         test_provider_parsing_and_labels();
+        test_server_backend_spelling_and_capabilities();
         test_negative_vendor_fail_fast();
         std::cout << "ORT provider selector contract checks passed\n";
         return 0;

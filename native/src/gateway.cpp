@@ -271,6 +271,16 @@ struct StaleRecipe {};
 using VoiceCatalog = std::vector<std::shared_ptr<Engine>>;
 constexpr std::string_view voice_plan_prefix = "holos-adaptive-voice-plan-v1\n";
 
+std::string_view bounded_device_label(std::string_view raw) noexcept {
+    if (raw.empty() || raw.size() > 64) return "unknown";
+    for (unsigned char c : raw) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':' || c == '.';
+        if (!ok) return "unknown";
+    }
+    return raw;
+}
+
 bool valid_adaptive_id(std::string_view id) {
     constexpr std::string_view allowed="abcdefghijklmnopqrstuvwxyz0123456789-_.";
     return !id.empty() && id.size()<=96 && id.find_first_not_of(allowed)==id.npos;
@@ -352,6 +362,7 @@ public:
     std::string_view recipe() const noexcept override { return recipe_; }
     std::string_view model_id() const noexcept override { return source_->model_id(); }
     std::string_view backend() const noexcept override { return source_->backend(); }
+    std::string_view device() const noexcept override { return source_->device(); }
     int rate() const noexcept override { return 48000; }
     bool supports_prepared_text() const noexcept override { return source_->supports_prepared_text(); }
     bool valid_prepared_text(std::string_view text) const override { return source_->valid_prepared_text(text); }
@@ -1281,7 +1292,8 @@ struct GatewayState {
             using Json=nlohmann::json;
             auto describe=[](const Engine& selected, bool is_live = false) {
                 Json descriptor{{"voice",selected.voice()},{"recipe",selected.recipe()},{"sampleRate",selected.rate()},
-                            {"backend",selected.backend()},{"channels",1},{"format","pcm_s16le"}};
+                            {"backend",selected.backend()},{"device",bounded_device_label(selected.device())},
+                            {"channels",1},{"format","pcm_s16le"}};
                 if (selected.supports_prepared_text()) descriptor["textModes"]={prepared_text_mode};
                 descriptor["timing"] = to_json(default_timing_capability(is_live));
 #ifdef HOLOS_OGG_OPUS
@@ -1390,7 +1402,14 @@ struct GatewayState {
                 depth = jobs->queue_depth();
             }
             const int active_play = running.test(std::memory_order_relaxed) ? 1 : 0;
-            return wire.json(200, timings->snapshot(active_play, depth).dump());
+            auto snapshot = timings->snapshot(active_play, depth);
+            snapshot["backend"] = engine->backend();
+            snapshot["device"] = bounded_device_label(engine->device());
+            if (jobs) {
+                snapshot["offlineBackend"] = jobs->engine().backend();
+                snapshot["offlineDevice"] = bounded_device_label(jobs->engine().device());
+            }
+            return wire.json(200, snapshot.dump());
         }
         if (request.path == "/v1/voices" && request.method == "GET") {
             nlohmann::json voice{{"id",engine->voice()},{"language","uk-UA"},{"sample_rate",engine->rate()},

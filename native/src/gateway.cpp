@@ -1128,16 +1128,28 @@ struct GatewayState {
                 }
             } catch (const JobSpoolError&) {
                 if (timings) {
+                    timings->record_spool_unavailable();
                     timings->record(TimingEvent{
                         .operation = TimingOperation::save,
                         .queued = true,
                         .outcome = TimingOutcome::failed,
+                        .synthesis_status = TimingSynthesisStatus::not_started,
+                        .delivery_status = TimingDeliveryStatus::not_started,
                         .queue_wait_ms = 0.0,
                         .server_first_pcm_ms = std::nullopt,
                         .synthesis_ms = 0.0,
                         .total_ms = 0.0,
                         .pcm_frames = 0,
                         .sample_rate = (selected_job_voice ? selected_job_voice : job_engine)->rate(),
+                        .addons = TimingAddonStages{
+                            .prepared_text = prepared,
+                            .adaptive_voice = adaptive,
+                            .flashsr = flashsr,
+                            .ogg_opus = ogg_opus,
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                            .emotion_pacing = static_cast<bool>(pacing || paragraph_pacing),
+#endif
+                        },
                     });
                 }
                 return wire.error(503, "job_spool_unavailable");
@@ -1148,12 +1160,23 @@ struct GatewayState {
                         .operation = TimingOperation::save,
                         .queued = true,
                         .outcome = TimingOutcome::rejected_queue_full,
+                        .synthesis_status = TimingSynthesisStatus::not_started,
+                        .delivery_status = TimingDeliveryStatus::not_started,
                         .queue_wait_ms = 0.0,
                         .server_first_pcm_ms = std::nullopt,
                         .synthesis_ms = 0.0,
                         .total_ms = 0.0,
                         .pcm_frames = 0,
                         .sample_rate = (selected_job_voice ? selected_job_voice : job_engine)->rate(),
+                        .addons = TimingAddonStages{
+                            .prepared_text = prepared,
+                            .adaptive_voice = adaptive,
+                            .flashsr = flashsr,
+                            .ogg_opus = ogg_opus,
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                            .emotion_pacing = static_cast<bool>(pacing || paragraph_pacing),
+#endif
+                        },
                     });
                 }
                 return wire.error(503,"queue_full","Retry-After: 1\r\n");
@@ -1238,6 +1261,7 @@ struct GatewayState {
         lock.unlock();
         if (downloads.fetch_add(1)>=2) {
             downloads.fetch_sub(1);
+            if (timings) timings->record_download_rejected();
             return wire.error(503,"downloads_busy","Retry-After: 1\r\n");
         }
         struct ReleaseDownload {
@@ -1554,13 +1578,16 @@ struct GatewayState {
         }
         if (request.path == "/v1/diagnostics/timings" && request.method == "GET") {
             if (!timings) return wire.error(404, "not_found");
-            std::size_t depth = 0;
+            TimingRuntimeState runtime_state;
+            runtime_state.active_play_slots = running.test(std::memory_order_relaxed) ? 1 : 0;
+            runtime_state.max_play_slots = 1;
+            runtime_state.active_download_slots = downloads.load(std::memory_order_relaxed);
+            runtime_state.max_download_slots = 2;
             if (jobs) {
                 std::lock_guard lock(jobs->mutex);
-                depth = jobs->queue_depth();
+                jobs->fill_runtime_state(runtime_state);
             }
-            const int active_play = running.test(std::memory_order_relaxed) ? 1 : 0;
-            return wire.json(200, timings->snapshot(active_play, depth).dump());
+            return wire.json(200, timings->snapshot(runtime_state).dump());
         }
         if (request.path == "/v1/voices" && request.method == "GET") {
             nlohmann::json voice{{"id",engine->voice()},{"language","uk-UA"},{"sample_rate",engine->rate()},
@@ -1591,12 +1618,20 @@ struct GatewayState {
                     .operation = TimingOperation::play,
                     .queued = false,
                     .outcome = TimingOutcome::rejected_busy,
+                    .synthesis_status = TimingSynthesisStatus::not_started,
+                    .delivery_status = TimingDeliveryStatus::not_started,
                     .queue_wait_ms = 0.0,
                     .server_first_pcm_ms = std::nullopt,
                     .synthesis_ms = 0.0,
                     .total_ms = duration_ms(clock_type::now() - accepted_at),
                     .pcm_frames = 0,
                     .sample_rate = parsed->engine->rate(),
+                    .addons = TimingAddonStages{
+                        .prepared_text = parsed->prepared,
+                        .adaptive_voice = parsed->adaptive,
+                        .flashsr = parsed->flashsr,
+                        .ogg_opus = parsed->ogg_opus,
+                    },
                 });
             }
             return wire.error(503, "synthesis_busy", "Retry-After: 1\r\n");
@@ -1712,6 +1747,12 @@ struct GatewayState {
                 .total_ms = duration_ms(ended - accepted_at),
                 .pcm_frames = pcm_frames,
                 .sample_rate = parsed->engine->rate(),
+                .addons = TimingAddonStages{
+                    .prepared_text = parsed->prepared,
+                    .adaptive_voice = parsed->adaptive,
+                    .flashsr = parsed->flashsr,
+                    .ogg_opus = parsed->ogg_opus,
+                },
             });
         };
         if (result == EngineResult::cancelled || (result != EngineResult::completed && sink.cancelled())) {

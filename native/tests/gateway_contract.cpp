@@ -463,6 +463,35 @@ void run_timing_diagnostics() {
     require(job2_ev.at("totalMs").get<double>() >=
             job2_ev.at("queueWaitMs").get<double>() + job2_ev.at("synthesisMs").get<double>() - 1.0,
             "totalMs must cover queueWaitMs + synthesisMs");
+    require(job2_ev.at("generatedAudioMs").get<double>() > 0.0, "generatedAudioMs positive");
+    require(job2_ev.at("addons").is_object(), "event addons object present");
+
+    // Verify cumulative monotonic counters correlate exactly with the 6 events above.
+    const auto& counters = diag.at("counters");
+    require(counters.at("recordedEvents").get<std::uint64_t>() == 6, "recordedEvents == 6");
+    require(counters.at("retainedEvents").get<std::uint64_t>() == 6, "retainedEvents == 6");
+    require(counters.at("evictedEvents").get<std::uint64_t>() == 0, "evictedEvents == 0");
+    require(counters.at("play").at("total").get<std::uint64_t>() == 2, "play.total == 2");
+    require(counters.at("play").at("completed").get<std::uint64_t>() == 1, "play.completed == 1");
+    require(counters.at("play").at("cancelled").get<std::uint64_t>() == 1, "play.cancelled == 1");
+    require(counters.at("save").at("total").get<std::uint64_t>() == 4, "save.total == 4");
+    require(counters.at("save").at("completed").get<std::uint64_t>() == 2, "save.completed == 2");
+    require(counters.at("save").at("cancelled").get<std::uint64_t>() == 1, "save.cancelled == 1");
+    require(counters.at("save").at("failed").get<std::uint64_t>() == 1, "save.failed == 1");
+    require(counters.at("totalPcmFrames").get<std::uint64_t>() > 0, "totalPcmFrames > 0");
+    require(counters.at("totalGeneratedAudioMs").get<double>() > 0.0, "totalGeneratedAudioMs > 0");
+
+    // Verify slots and spool runtime state are present and sanitized.
+    const auto& slots = diag.at("slots");
+    require(slots.at("maxPlay").get<int>() == 1, "slots.maxPlay == 1");
+    require(slots.at("maxDownloads").get<std::size_t>() == 2, "slots.maxDownloads == 2");
+    require(slots.at("maxSaveJobs").get<std::size_t>() == 4, "slots.maxSaveJobs == 4");
+    const auto& spool = diag.at("spool");
+    require(spool.at("enabled").get<bool>() == true, "spool.enabled");
+    require(spool.at("writable").get<bool>() == true, "spool.writable");
+    require(spool.at("activeJobs").get<std::size_t>() == 0, "spool.activeJobs == 0 after deletes");
+    require(spool.at("spooledBytes").get<std::uint64_t>() == 0, "spool.spooledBytes == 0 after deletes");
+    require(!spool.at("freeBytes").is_null() && !spool.at("capacityBytes").is_null(), "spool capacity reported");
 }
 
 void run_spool_failure_recovery() {
@@ -536,6 +565,24 @@ void run_spool_failure_recovery() {
     auto r_lookup = Client(gateway.port(), req("/v1/jobs/" + jkey)).rest();
     status(r_lookup, 404);
 
+    // Verify /v1/diagnostics/timings reports spool.writable == false, spoolUnavailableErrors == 2,
+    // and zero spool directory path leakage.
+    {
+        auto diag_resp = Client(gateway.port(), req("/v1/diagnostics/timings")).rest();
+        status(diag_resp, 200);
+        const auto diag_raw = json_body(diag_resp);
+        require(diag_raw.find("holos-s45-spool-test") == std::string::npos &&
+                diag_raw.find("holos-chapters") == std::string::npos,
+                "diagnostics must not leak spool path");
+        const auto diag = nlohmann::json::parse(diag_raw);
+        require(diag.at("spool").at("enabled").get<bool>() == true, "spool enabled");
+        require(diag.at("spool").at("writable").get<bool>() == false, "spool writable false while chmod 0500");
+        require(diag.at("counters").at("spoolUnavailableErrors").get<std::uint64_t>() == 2,
+                "spoolUnavailableErrors == 2");
+        require(diag.at("counters").at("save").at("failed").get<std::uint64_t>() == 2,
+                "save.failed == 2");
+    }
+
     // 3) Recover spool permissions -> exact same keyed PUT succeeds once and reaches ready.
     require(chmod(spool_dir.c_str(), 0700) == 0, "chmod 0700 failed");
     auto r_put_ok = Client(gateway.port(), put_req("/v1/jobs/" + jkey, job_body)).rest();
@@ -548,6 +595,15 @@ void run_spool_failure_recovery() {
         std::this_thread::sleep_for(5ms);
     }
     require(reached_ready, "recovered keyed job must reach ready");
+    {
+        auto diag_resp = Client(gateway.port(), req("/v1/diagnostics/timings")).rest();
+        status(diag_resp, 200);
+        const auto diag = nlohmann::json::parse(json_body(diag_resp));
+        require(diag.at("spool").at("writable").get<bool>() == true, "spool writable restored");
+        require(diag.at("spool").at("activeJobs").get<std::size_t>() == 1, "spool activeJobs == 1");
+        require(diag.at("spool").at("spooledBytes").get<std::uint64_t>() > 0, "spool spooledBytes > 0 while ready");
+        require(diag.at("counters").at("save").at("completed").get<std::uint64_t>() == 1, "save.completed == 1");
+    }
     status(Client(gateway.port(), delete_req("/v1/jobs/" + jkey)).rest(), 202);
 }
 
@@ -1035,6 +1091,131 @@ void run_compressed_save_contract() {
 #endif
 }
 
+void run_operator_metrics_correlation() {
+    auto live = std::make_shared<Fake>();
+    auto offline = std::make_shared<DelayedFake>();
+    holos::AudioAddonEngines addons;
+    addons.timing_diagnostics = true;
+    holos::Gateway gateway("127.0.0.1", 0, key, live, offline, {}, std::move(addons));
+    std::thread worker([&] { gateway.serve(); });
+    struct StopGuard {
+        holos::Gateway& g;
+        std::thread& t;
+        ~StopGuard() { g.stop(); t.join(); }
+    } guard{gateway, worker};
+
+    // 1. Anonymous /healthz must remain minimal (exact 2 keys: status, backend).
+    {
+        auto hz = Client(gateway.port(), req("/healthz", "", "")).rest();
+        status(hz, 200);
+        const auto body = nlohmann::json::parse(json_body(hz));
+        require(body.size() == 2 && body.at("status") == "ready" && body.at("backend") == "onnx-test",
+                "anonymous /healthz must stay minimal");
+    }
+
+    // 2. Play capacity rejection (503 synthesis_busy) while Play slot is held.
+    live->mode = Fake::after;
+    {
+        Client active_play(gateway.port(), req("/v1/synthesize", R"({"text":"SENTINEL_PLAY_HOLD"})"));
+        status(active_play.until("\r\n\r\n"), 200);
+        active_play.until(std::string_view("\xFE\xFF\r\n", 4));
+        counter(live->entered, 1);
+
+        // Snapshot during active Play must show activePlay == 1.
+        auto mid_diag = nlohmann::json::parse(json_body(
+            Client(gateway.port(), req("/v1/diagnostics/timings")).rest()));
+        require(mid_diag.at("activePlaySlots").get<int>() == 1, "activePlaySlots == 1 while busy");
+        require(mid_diag.at("slots").at("activePlay").get<int>() == 1, "slots.activePlay == 1 while busy");
+
+        // Second concurrent Play must return 503 synthesis_busy and increment play.rejected_busy.
+        auto busy = Client(gateway.port(), req("/v1/synthesize", R"({"text":"SENTINEL_PLAY_REJECT"})")).rest();
+        status(busy, 503);
+    }
+    counter(live->cancelled, 1);
+    std::this_thread::sleep_for(15ms);
+    live->mode = Fake::normal;
+
+    // 3. Save queue_full (503) when 4 jobs are held, plus ring-buffer eviction check (>64 Play events).
+    {
+        std::lock_guard lock(offline->mu);
+        offline->hold_first = true;
+        offline->first_entered = false;
+    }
+    const std::string body_hold = R"({"blocks":[{"id":1,"text":"HOLD_FIRST_SAVE"}]})";
+    const std::string body_save = R"({"blocks":[{"id":1,"text":"SENTINEL_QUEUE_SAVE"}]})";
+    std::vector<std::string> job_ids;
+    for (int i = 0; i < 4; ++i) {
+        auto r = Client(gateway.port(), req("/v1/jobs", i == 0 ? body_hold : body_save)).rest();
+        status(r, 202);
+        job_ids.push_back(nlohmann::json::parse(json_body(r)).at("id").get<std::string>());
+        if (i == 0) {
+            std::unique_lock lock(offline->mu);
+            require(offline->cv.wait_for(lock, 2s, [&] { return offline->first_entered; }), "job 0 entered worker");
+        }
+    }
+    // 5th Save must return 503 queue_full.
+    auto qfull = Client(gateway.port(), req("/v1/jobs", body_save)).rest();
+    status(qfull, 503);
+
+    {
+        auto mid_diag = nlohmann::json::parse(json_body(
+            Client(gateway.port(), req("/v1/diagnostics/timings")).rest()));
+        require(mid_diag.at("slots").at("activeSaveJobs").get<std::size_t>() == 4, "activeSaveJobs == 4");
+        require(mid_diag.at("slots").at("renderingSaveJobs").get<std::size_t>() == 1, "renderingSaveJobs == 1");
+        require(mid_diag.at("slots").at("saveQueueDepth").get<std::size_t>() == 3, "saveQueueDepth == 3");
+        require(mid_diag.at("counters").at("save").at("rejected_queue_full").get<std::uint64_t>() == 1,
+                "save.rejected_queue_full == 1");
+    }
+
+    // Cancel the 3 queued jobs and release job 0 so it completes.
+    for (size_t i = 1; i < job_ids.size(); ++i) {
+        status(Client(gateway.port(), delete_req("/v1/jobs/" + job_ids[i])).rest(), 202);
+    }
+    {
+        std::lock_guard lock(offline->mu);
+        offline->hold_first = false;
+    }
+    offline->cv.notify_all();
+    for (int i = 0; i < 200; ++i) {
+        auto poll = Client(gateway.port(), req("/v1/jobs/" + job_ids[0])).rest();
+        status(poll, 200);
+        if (nlohmann::json::parse(json_body(poll)).at("state") == "ready") break;
+        std::this_thread::sleep_for(5ms);
+    }
+    status(Client(gateway.port(), delete_req("/v1/jobs/" + job_ids[0])).rest(), 202);
+
+    // 4. Exceed 64-event ring buffer with 65 Play requests and verify cumulative counters stay exact.
+    for (int i = 0; i < 65; ++i) {
+        auto r = Client(gateway.port(), req("/v1/synthesize", R"({"text":"SENTINEL_RING_PLAY"})")).rest();
+        status(r, 200);
+    }
+
+    auto final_resp = Client(gateway.port(), req("/v1/diagnostics/timings")).rest();
+    status(final_resp, 200);
+    const auto final_raw = json_body(final_resp);
+    require(final_raw.find("SENTINEL_") == std::string::npos, "no synthetic sentinel text in diagnostics");
+    require(final_raw.find(std::string(key)) == std::string::npos, "no bearer token in diagnostics");
+    require(final_raw.find("holos-uk") == std::string::npos, "no voice id in diagnostics");
+
+    const auto diag = nlohmann::json::parse(final_raw);
+    const auto& c = diag.at("counters");
+    // Play: 1 cancelled + 1 rejected_busy + 65 completed = 67
+    require(c.at("play").at("total").get<std::uint64_t>() == 67, "play.total == 67");
+    require(c.at("play").at("completed").get<std::uint64_t>() == 65, "play.completed == 65");
+    require(c.at("play").at("cancelled").get<std::uint64_t>() == 1, "play.cancelled == 1");
+    require(c.at("play").at("rejected_busy").get<std::uint64_t>() == 1, "play.rejected_busy == 1");
+    // Save: 1 completed + 3 cancelled + 1 rejected_queue_full = 5
+    require(c.at("save").at("total").get<std::uint64_t>() == 5, "save.total == 5");
+    require(c.at("save").at("completed").get<std::uint64_t>() == 1, "save.completed == 1");
+    require(c.at("save").at("cancelled").get<std::uint64_t>() == 3, "save.cancelled == 3");
+    require(c.at("save").at("rejected_queue_full").get<std::uint64_t>() == 1, "save.rejected_queue_full == 1");
+    // Ring buffer: 72 recorded, 64 retained, 8 evicted.
+    require(c.at("recordedEvents").get<std::uint64_t>() == 72, "recordedEvents == 72");
+    require(c.at("retainedEvents").get<std::uint64_t>() == 64, "retainedEvents == 64");
+    require(c.at("evictedEvents").get<std::uint64_t>() == 8, "evictedEvents == 8");
+    require(diag.at("events").size() == 64, "events ring size == 64");
+}
+
 int main() {
     try {
         run_contract();
@@ -1045,6 +1226,7 @@ int main() {
         run_live_final_write_diagnostics();
         run_slow_delivery_and_stuck_reader();
         run_compressed_save_contract();
+        run_operator_metrics_correlation();
         std::cout << "Gateway socket contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

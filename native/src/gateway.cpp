@@ -7,6 +7,7 @@
 
 #include "json.hpp"
 #include "jobs.hpp"
+#include "timing_contract.hpp"
 #include "picohttpparser.h"
 
 #include <algorithm>
@@ -1282,7 +1283,7 @@ struct GatewayState {
                 Json descriptor{{"voice",selected.voice()},{"recipe",selected.recipe()},{"sampleRate",selected.rate()},
                             {"backend",selected.backend()},{"channels",1},{"format","pcm_s16le"}};
                 if (selected.supports_prepared_text()) descriptor["textModes"]={prepared_text_mode};
-                (void)is_live;
+                descriptor["timing"] = to_json(default_timing_capability(is_live));
 #ifdef HOLOS_OGG_OPUS
                 if (selected.rate() == 24000 || selected.rate() == 48000) {
                     descriptor["audioFormats"] = {"pcm_s16le", "ogg_opus"};

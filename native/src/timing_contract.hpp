@@ -1,0 +1,228 @@
+#pragma once
+
+#include <cstdint>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace holos {
+
+// Versioned narration timing contract (#30, HolosReader #222).
+// Additive over API v1 and v2 offline chapter caches: legacy readers ignore
+// `timing` capability fields and optional sidecar files; new readers validate
+// generation, sample rate, monotonicity, and bounds with clean block fallback.
+enum class TimingGranularity { block, sentence, word };
+
+constexpr std::string_view to_string(TimingGranularity g) noexcept {
+    switch (g) {
+        case TimingGranularity::block: return "block";
+        case TimingGranularity::sentence: return "sentence";
+        case TimingGranularity::word: return "word";
+    }
+    return "block";
+}
+
+inline std::optional<TimingGranularity> parse_timing_granularity(std::string_view value) noexcept {
+    if (value == "block") return TimingGranularity::block;
+    if (value == "sentence") return TimingGranularity::sentence;
+    if (value == "word") return TimingGranularity::word;
+    return std::nullopt;
+}
+
+struct TimingCapability {
+    int version = 1;
+    TimingGranularity granularity = TimingGranularity::block;
+    std::string coordinate_space = "decoded_presentation_frames";
+    std::string text_units = "utf16_original";
+    std::string sidecar_artifact; // non-empty for offline Save Audio descriptors
+};
+
+inline nlohmann::json to_json(const TimingCapability& cap) {
+    nlohmann::json out{
+        {"version", cap.version},
+        {"granularity", to_string(cap.granularity)},
+        {"coordinateSpace", cap.coordinate_space},
+        {"textUnits", cap.text_units},
+    };
+    if (!cap.sidecar_artifact.empty()) {
+        out["sidecar"] = cap.sidecar_artifact;
+    }
+    return out;
+}
+
+inline TimingCapability default_timing_capability(bool is_live) {
+    TimingCapability cap;
+    cap.version = 1;
+    // Current HolosTTS streaming and Supertonic 3 engines emit block-level
+    // audio boundaries without externally verified per-word timestamps.
+    cap.granularity = TimingGranularity::block;
+    if (!is_live) {
+        cap.sidecar_artifact = "chapter.wav.timing.v1.json";
+    }
+    return cap;
+}
+
+struct TimedSpan {
+    std::size_t utf16_start = 0;
+    std::size_t utf16_end = 0;
+    std::uint64_t start_frame = 0;
+    std::uint64_t end_frame = 0;
+};
+
+struct BlockTiming {
+    int block_id = -1;
+    TimingGranularity granularity = TimingGranularity::block;
+    std::uint64_t start_frame = 0;
+    std::uint64_t speech_frames = 0;
+    std::vector<TimedSpan> spans;
+};
+
+struct ChapterTimingSidecar {
+    int version = 1;
+    std::string generation;
+    unsigned sample_rate = 0;
+    std::uint64_t data_bytes = 0;
+    std::size_t block_count = 0;
+    std::vector<BlockTiming> blocks;
+};
+
+struct ExpectedBlockTiming {
+    int block_id = -1;
+    std::uint64_t start_frame = 0;
+    std::uint64_t speech_frames = 0;
+    std::size_t original_utf16_len = 0;
+};
+
+inline std::uint64_t scale_presentation_frames(std::uint64_t frames, unsigned from_rate, unsigned to_rate) noexcept {
+    if (from_rate == 0 || to_rate == 0) return 0;
+    if (from_rate == to_rate) return frames;
+    return (frames * static_cast<std::uint64_t>(to_rate)) / static_cast<std::uint64_t>(from_rate);
+}
+
+inline std::optional<ChapterTimingSidecar> parse_chapter_timing_json(std::string_view raw) {
+    const auto doc = nlohmann::json::parse(raw, nullptr, false);
+    if (doc.is_discarded() || !doc.is_object()) return std::nullopt;
+    if (!doc.contains("version") || !doc["version"].is_number_integer()) return std::nullopt;
+    if (!doc.contains("generation") || !doc["generation"].is_string()) return std::nullopt;
+    if (!doc.contains("sampleRate") || !doc["sampleRate"].is_number_unsigned()) return std::nullopt;
+    if (!doc.contains("dataBytes") || !doc["dataBytes"].is_number_unsigned()) return std::nullopt;
+    if (!doc.contains("blockCount") || !doc["blockCount"].is_number_unsigned()) return std::nullopt;
+    if (!doc.contains("blocks") || !doc["blocks"].is_array()) return std::nullopt;
+
+    ChapterTimingSidecar sidecar;
+    sidecar.version = doc["version"].get<int>();
+    sidecar.generation = doc["generation"].get<std::string>();
+    sidecar.sample_rate = doc["sampleRate"].get<unsigned>();
+    sidecar.data_bytes = doc["dataBytes"].get<std::uint64_t>();
+    sidecar.block_count = doc["blockCount"].get<std::size_t>();
+
+    for (const auto& item : doc["blocks"]) {
+        if (!item.is_object()) return std::nullopt;
+        if (!item.contains("blockId") || !item["blockId"].is_number_integer()) return std::nullopt;
+        if (!item.contains("granularity") || !item["granularity"].is_string()) return std::nullopt;
+        if (!item.contains("startFrame") || !item["startFrame"].is_number_unsigned()) return std::nullopt;
+        if (!item.contains("speechFrames") || !item["speechFrames"].is_number_unsigned()) return std::nullopt;
+        const auto gran = parse_timing_granularity(item["granularity"].get<std::string_view>());
+        if (!gran) return std::nullopt;
+
+        BlockTiming blk;
+        blk.block_id = item["blockId"].get<int>();
+        blk.granularity = *gran;
+        blk.start_frame = item["startFrame"].get<std::uint64_t>();
+        blk.speech_frames = item["speechFrames"].get<std::uint64_t>();
+
+        if (item.contains("spans")) {
+            if (!item["spans"].is_array()) return std::nullopt;
+            for (const auto& sp : item["spans"]) {
+                if (!sp.is_object()) return std::nullopt;
+                if (!sp.contains("utf16Start") || !sp["utf16Start"].is_number_unsigned()) return std::nullopt;
+                if (!sp.contains("utf16End") || !sp["utf16End"].is_number_unsigned()) return std::nullopt;
+                if (!sp.contains("startFrame") || !sp["startFrame"].is_number_unsigned()) return std::nullopt;
+                if (!sp.contains("endFrame") || !sp["endFrame"].is_number_unsigned()) return std::nullopt;
+                blk.spans.push_back(TimedSpan{
+                    sp["utf16Start"].get<std::size_t>(),
+                    sp["utf16End"].get<std::size_t>(),
+                    sp["startFrame"].get<std::uint64_t>(),
+                    sp["endFrame"].get<std::uint64_t>(),
+                });
+            }
+        }
+        sidecar.blocks.push_back(std::move(blk));
+    }
+    return sidecar;
+}
+
+// Validates a parsed chapter timing sidecar against the verified chapter audio.
+// Returns std::nullopt on chapter-level contract violation (wrong version,
+// generation, sample rate, byte length, or block coverage/truncation).
+// For individual blocks whose spans are untrustworthy or invalid (non-monotonic,
+// out-of-bounds frames, or invalid UTF-16 ranges), cleanly downgrades that block
+// to TimingGranularity::block with empty spans while keeping sibling blocks valid.
+inline std::optional<ChapterTimingSidecar> validate_chapter_timing(
+    const ChapterTimingSidecar& input,
+    std::string_view expected_generation,
+    unsigned expected_rate,
+    std::uint64_t expected_data_bytes,
+    const std::vector<ExpectedBlockTiming>& expected_blocks) {
+    if (input.version != 1) return std::nullopt;
+    if (expected_generation.empty() || input.generation != expected_generation) return std::nullopt;
+    if (expected_rate == 0 || input.sample_rate != expected_rate) return std::nullopt;
+    if (expected_data_bytes == 0 || input.data_bytes != expected_data_bytes) return std::nullopt;
+    if (input.block_count != expected_blocks.size() || input.blocks.size() != expected_blocks.size()) {
+        return std::nullopt;
+    }
+
+    ChapterTimingSidecar validated;
+    validated.version = input.version;
+    validated.generation = input.generation;
+    validated.sample_rate = input.sample_rate;
+    validated.data_bytes = input.data_bytes;
+    validated.block_count = input.block_count;
+    validated.blocks.reserve(expected_blocks.size());
+
+    for (std::size_t i = 0; i < expected_blocks.size(); ++i) {
+        const auto& exp = expected_blocks[i];
+        const auto& blk = input.blocks[i];
+        if (blk.block_id != exp.block_id ||
+            blk.start_frame != exp.start_frame ||
+            blk.speech_frames != exp.speech_frames) {
+            return std::nullopt;
+        }
+        BlockTiming out;
+        out.block_id = blk.block_id;
+        out.start_frame = blk.start_frame;
+        out.speech_frames = blk.speech_frames;
+
+        if (blk.granularity == TimingGranularity::block || blk.spans.empty()) {
+            out.granularity = TimingGranularity::block;
+            validated.blocks.push_back(std::move(out));
+            continue;
+        }
+
+        bool spans_valid = true;
+        std::uint64_t prev_end_frame = 0;
+        for (const auto& sp : blk.spans) {
+            if (sp.utf16_end <= sp.utf16_start || sp.utf16_end > exp.original_utf16_len) {
+                spans_valid = false;
+                break;
+            }
+            if (sp.end_frame <= sp.start_frame || sp.start_frame < prev_end_frame || sp.end_frame > exp.speech_frames) {
+                spans_valid = false;
+                break;
+            }
+            prev_end_frame = sp.end_frame;
+        }
+        if (spans_valid) {
+            out.granularity = blk.granularity;
+            out.spans = blk.spans;
+        } else {
+            out.granularity = TimingGranularity::block;
+        }
+        validated.blocks.push_back(std::move(out));
+    }
+    return validated;
+}
+
+} // namespace holos

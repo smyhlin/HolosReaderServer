@@ -716,6 +716,7 @@ std::optional<std::string> read_body(const Request& request, const Connection& w
 
 struct GatewayState {
     std::shared_ptr<Engine> engine;
+    std::unique_ptr<ProfileRegistry> profiles;
     std::optional<Auth> auth;
     std::shared_ptr<TimingDiagnostics> timings;
     std::unique_ptr<Jobs> jobs;
@@ -929,7 +930,8 @@ struct GatewayState {
             bool book=false;
             bool prepared=false;
             bool adaptive=false, flashsr=false, ogg_opus=false;
-            auto job_engine=jobs->engine_handle();
+            const auto active_gen = profiles->active();
+            auto job_engine = active_gen->offline ? active_gen->offline : jobs->engine_handle();
             std::string recipe(job_engine->recipe()), voice_plan;
             double speed=1.0;
             EngineHandle selected_job_voice;
@@ -1123,21 +1125,34 @@ struct GatewayState {
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
                                     ,std::move(pacing),std::move(paragraph_pacing)
 #endif
+                                    ,active_gen
                                     );
                     if (!id.empty()) job=jobs->lookup(id);
                 }
             } catch (const JobSpoolError&) {
                 if (timings) {
+                    timings->record_spool_unavailable();
                     timings->record(TimingEvent{
                         .operation = TimingOperation::save,
                         .queued = true,
                         .outcome = TimingOutcome::failed,
+                        .synthesis_status = TimingSynthesisStatus::not_started,
+                        .delivery_status = TimingDeliveryStatus::not_started,
                         .queue_wait_ms = 0.0,
                         .server_first_pcm_ms = std::nullopt,
                         .synthesis_ms = 0.0,
                         .total_ms = 0.0,
                         .pcm_frames = 0,
                         .sample_rate = (selected_job_voice ? selected_job_voice : job_engine)->rate(),
+                        .addons = TimingAddonStages{
+                            .prepared_text = prepared,
+                            .adaptive_voice = adaptive,
+                            .flashsr = flashsr,
+                            .ogg_opus = ogg_opus,
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                            .emotion_pacing = static_cast<bool>(pacing || paragraph_pacing),
+#endif
+                        },
                     });
                 }
                 return wire.error(503, "job_spool_unavailable");
@@ -1148,12 +1163,23 @@ struct GatewayState {
                         .operation = TimingOperation::save,
                         .queued = true,
                         .outcome = TimingOutcome::rejected_queue_full,
+                        .synthesis_status = TimingSynthesisStatus::not_started,
+                        .delivery_status = TimingDeliveryStatus::not_started,
                         .queue_wait_ms = 0.0,
                         .server_first_pcm_ms = std::nullopt,
                         .synthesis_ms = 0.0,
                         .total_ms = 0.0,
                         .pcm_frames = 0,
                         .sample_rate = (selected_job_voice ? selected_job_voice : job_engine)->rate(),
+                        .addons = TimingAddonStages{
+                            .prepared_text = prepared,
+                            .adaptive_voice = adaptive,
+                            .flashsr = flashsr,
+                            .ogg_opus = ogg_opus,
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                            .emotion_pacing = static_cast<bool>(pacing || paragraph_pacing),
+#endif
+                        },
                     });
                 }
                 return wire.error(503,"queue_full","Retry-After: 1\r\n");
@@ -1245,6 +1271,7 @@ struct GatewayState {
         lock.unlock();
         if (downloads.fetch_add(1)>=2) {
             downloads.fetch_sub(1);
+            if (timings) timings->record_download_rejected();
             return wire.error(503,"downloads_busy","Retry-After: 1\r\n");
         }
         struct ReleaseDownload {
@@ -1285,7 +1312,8 @@ struct GatewayState {
             const auto& list=body.at("segments");
             if (!std::isfinite(speed) || speed<.5 || speed>2.5 || !list.is_array() || list.empty() || list.size()>16)
                 throw InvalidPayload{};
-            for (const auto& segment:list) segments.push_back(checked_text(segment.get<std::string>(),*engine,true));
+            const auto active_live = profiles->active()->live;
+            for (const auto& segment:list) segments.push_back(checked_text(segment.get<std::string>(),*active_live,true));
         } catch (const StaleRecipe&) {
             return wire.error(412,"recipe_changed");
         } catch (...) {
@@ -1406,7 +1434,7 @@ struct GatewayState {
         if (!auth && !local_host(host)) return wire.error(403, "loopback_host_required");
         if (request.path == "/healthz" && request.method == "GET") {
             // Backend is a fixed implementation label, not request metadata.
-            return wire.json(200, nlohmann::json{{"status","ready"},{"backend",engine->backend()}}.dump());
+            return wire.json(200, nlohmann::json{{"status","ready"},{"backend",profiles->active()->live->backend()}}.dump());
         }
         if (is_opds_path(request.path)) {
             if (auth && !authorized_opds(request, *auth)) {
@@ -1471,11 +1499,14 @@ struct GatewayState {
 #endif
                 return descriptor;
             };
-            Json live_desc = describe(*engine, true);
+            const auto active_gen = profiles->active();
+            const auto& active_live = active_gen->live ? active_gen->live : engine;
+            Json live_desc = describe(*active_live, true);
             Json result{{"apiVersion",1},{"maxTextCodePoints",max_text},{"live",std::move(live_desc)}};
             result["offline"]=nullptr;
             if (jobs) {
-                result["offline"]=describe(jobs->engine());
+                const auto& active_off = active_gen->offline ? active_gen->offline : jobs->engine_handle();
+                result["offline"]=describe(*active_off);
                 result["offline"].update(Json{{"cacheVersion",2},{"pauseMs",260},{"maxRequestBytes",2*1024*1024},
                                              {"maxChapters",256},{"maxBlocksPerChapter",1024},{"maxSegmentsPerBlock",16}});
             }
@@ -1565,16 +1596,55 @@ struct GatewayState {
         }
         if (request.path == "/v1/diagnostics/timings" && request.method == "GET") {
             if (!timings) return wire.error(404, "not_found");
-            std::size_t depth = 0;
+            TimingRuntimeState runtime_state;
+            runtime_state.active_play_slots = running.test(std::memory_order_relaxed) ? 1 : 0;
+            runtime_state.max_play_slots = 1;
+            runtime_state.active_download_slots = downloads.load(std::memory_order_relaxed);
+            runtime_state.max_download_slots = 2;
             if (jobs) {
                 std::lock_guard lock(jobs->mutex);
-                depth = jobs->queue_depth();
+                jobs->fill_runtime_state(runtime_state);
+            }
+            return wire.json(200, timings->snapshot(runtime_state).dump());
+        }
+        if (request.path == "/v1/diagnostics/models" && request.method == "GET") {
+            if (!timings) return wire.error(404, "not_found");
+            std::size_t active_jobs = 0;
+            if (jobs) {
+                std::lock_guard lock(jobs->mutex);
+                active_jobs = jobs->active_job_count();
             }
             const int active_play = running.test(std::memory_order_relaxed) ? 1 : 0;
-            return wire.json(200, timings->snapshot(active_play, depth).dump());
+            const auto snap = profiles->diagnostics([](const ProfileGeneration& gen) {
+                return std::pair<std::string, std::string>{
+                    gen.live ? std::string(gen.live->recipe()) : std::string{},
+                    gen.offline ? std::string(gen.offline->recipe()) : std::string{}
+                };
+            });
+            nlohmann::json doc{
+                {"generation", snap.generation},
+                {"profileId", snap.profile_id},
+                {"ready", snap.ready},
+                {"warmed", snap.warmed},
+                {"initMs", snap.init_ms},
+                {"warmupMs", snap.warmup_ms},
+                {"liveRecipe", snap.live_recipe},
+                {"offlineRecipe", snap.offline_recipe.empty() ? nlohmann::json(nullptr) : nlohmann::json(snap.offline_recipe)},
+                {"activePlay", active_play},
+                {"activeJobs", active_jobs},
+                {"retiredPinnedGenerations", snap.retired_pinned_generations},
+                {"failedActivations", snap.failed_activations},
+                {"rssBytes", snap.rss_bytes},
+                {"peakRssBytes", snap.peak_rss_bytes},
+                {"memoryBudgetBytes", snap.memory_budget_bytes},
+                {"withinBudget", snap.within_budget},
+            };
+            return wire.json(200, doc.dump());
         }
         if (request.path == "/v1/voices" && request.method == "GET") {
-            nlohmann::json voice{{"id",engine->voice()},{"language","uk-UA"},{"sample_rate",engine->rate()},
+            const auto active_gen = profiles->active();
+            const auto& active_live = active_gen->live ? active_gen->live : engine;
+            nlohmann::json voice{{"id",active_live->voice()},{"language","uk-UA"},{"sample_rate",active_live->rate()},
                                  {"format","pcm_s16le"},{"channels",1}};
             return wire.json(200,nlohmann::json{{"voices",{voice}}}.dump());
         }
@@ -1582,10 +1652,12 @@ struct GatewayState {
             return wire.error(404, "not_found");
         const auto body = read_body(request, wire);
         if (!body) return;
+        const auto active_gen = profiles->active();
+        const auto& active_live = active_gen->live ? active_gen->live : engine;
         std::optional<Payload> parsed;
         try {
-            const auto profiles=private_profiles(enrolled_voices(),false);
-            parsed=parse_payload(*body,engine,adaptive_live,addons.flash_live,flash_adaptive_live,mixed_live,mixed_flash_live,profiles);
+            const auto enrolled=private_profiles(enrolled_voices(),false);
+            parsed=parse_payload(*body,active_live,adaptive_live,addons.flash_live,flash_adaptive_live,mixed_live,mixed_flash_live,enrolled);
         }
         catch (const UnsupportedTextMode&) { return wire.error(422,"unsupported_text_mode"); }
         catch (const UnsupportedAdaptiveVoice&) { return wire.error(422,"adaptive_voice_unavailable"); }
@@ -1602,12 +1674,20 @@ struct GatewayState {
                     .operation = TimingOperation::play,
                     .queued = false,
                     .outcome = TimingOutcome::rejected_busy,
+                    .synthesis_status = TimingSynthesisStatus::not_started,
+                    .delivery_status = TimingDeliveryStatus::not_started,
                     .queue_wait_ms = 0.0,
                     .server_first_pcm_ms = std::nullopt,
                     .synthesis_ms = 0.0,
                     .total_ms = duration_ms(clock_type::now() - accepted_at),
                     .pcm_frames = 0,
                     .sample_rate = parsed->engine->rate(),
+                    .addons = TimingAddonStages{
+                        .prepared_text = parsed->prepared,
+                        .adaptive_voice = parsed->adaptive,
+                        .flashsr = parsed->flashsr,
+                        .ogg_opus = parsed->ogg_opus,
+                    },
                 });
             }
             return wire.error(503, "synthesis_busy", "Retry-After: 1\r\n");
@@ -1723,6 +1803,12 @@ struct GatewayState {
                 .total_ms = duration_ms(ended - accepted_at),
                 .pcm_frames = pcm_frames,
                 .sample_rate = parsed->engine->rate(),
+                .addons = TimingAddonStages{
+                    .prepared_text = parsed->prepared,
+                    .adaptive_voice = parsed->adaptive,
+                    .flashsr = parsed->flashsr,
+                    .ogg_opus = parsed->ogg_opus,
+                },
             });
         };
         if (result == EngineResult::cancelled || (result != EngineResult::completed && sink.cancelled())) {
@@ -1893,6 +1979,20 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
     if (!state_->auth && (!state_->adaptive_offline.empty() || state_->addons.flash_offline))
         throw std::invalid_argument("optional jobs require auth");
     if (state_->addons.timing_diagnostics) state_->timings = std::make_shared<TimingDiagnostics>();
+    ProfileGeneration initial_profile;
+    initial_profile.profile_id = state_->addons.profile_id.empty()
+        ? std::string(state_->engine->recipe())
+        : state_->addons.profile_id;
+    initial_profile.live = state_->engine;
+    initial_profile.offline = (offline && state_->auth) ? offline : nullptr;
+    initial_profile.warmed = state_->addons.warmed;
+    initial_profile.init_ms = state_->addons.init_ms;
+    initial_profile.warmup_ms = state_->addons.warmup_ms;
+    ProfileBudgetPolicy budget_policy;
+    budget_policy.memory_budget_bytes = state_->addons.memory_budget_bytes;
+    budget_policy.memory_reader = state_->addons.memory_reader;
+    state_->profiles = std::make_unique<ProfileRegistry>(std::move(initial_profile), std::move(budget_policy));
+    state_->engine.reset();
     if (offline && state_->auth) state_->jobs = std::make_unique<Jobs>(std::move(offline), state_->timings);
     Fd fd(::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     if (fd.get() < 0) throw std::system_error(errno, std::generic_category(), "socket setup failed");
@@ -1918,6 +2018,31 @@ Gateway::~Gateway() {
 std::uint16_t Gateway::port() const noexcept { return port_; }
 void Gateway::stop() noexcept {
     state_->stopped.store(true, std::memory_order_release);
+}
+
+std::shared_ptr<const ProfileGeneration> Gateway::active_profile() const {
+    return state_->profiles->active();
+}
+
+std::shared_ptr<const ProfileGeneration> Gateway::stage_and_activate(
+    std::function<ProfileGeneration()> loader) {
+    auto next = state_->profiles->stage_and_activate(std::move(loader));
+    if (state_->jobs && next && next->offline) state_->jobs->set_engine(next->offline);
+    return next;
+}
+
+std::size_t Gateway::retire_under_pressure() {
+    if (state_->jobs) state_->jobs->purge_expired();
+    return state_->profiles->retire_under_pressure();
+}
+
+ProfileDiagnosticsSnapshot Gateway::profile_diagnostics() const {
+    return state_->profiles->diagnostics([](const ProfileGeneration& gen) {
+        return std::pair<std::string, std::string>{
+            gen.live ? std::string(gen.live->recipe()) : std::string{},
+            gen.offline ? std::string(gen.offline->recipe()) : std::string{}
+        };
+    });
 }
 
 void Gateway::serve() {

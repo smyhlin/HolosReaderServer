@@ -29,7 +29,7 @@ class OrtCpu final : public Runtime {
     Ort::Env env_{ORT_LOGGING_LEVEL_FATAL, "holos-ort"};
     std::vector<Ort::Session> sessions_;
 public:
-    OrtCpu(const std::filesystem::path& assets, unsigned threads, int gpu_id) {
+    OrtCpu(const std::filesystem::path& assets, unsigned threads, int gpu_id, bool int8 = false) {
         env_.DisableTelemetryEvents();
         Ort::SessionOptions options;
         options.SetIntraOpNumThreads(static_cast<int>(threads));
@@ -48,7 +48,7 @@ public:
             options.AppendExecutionProvider_CUDA_V2(*provider);
         }
         for (const auto* name: {"encoder.onnx","prosody.onnx","source.onnx","decoder_window.onnx"}) {
-            verify_asset(assets,name);
+            verify_holos_asset(assets,name,int8);
             sessions_.emplace_back(env_,(assets/name).c_str(),options);
         }
     }
@@ -94,9 +94,9 @@ public:
 };
 }
 std::unique_ptr<Runtime> open_ort_cpu(const std::filesystem::path& assets,
-                                    const std::filesystem::path& lib,unsigned threads) {
+                                    const std::filesystem::path& lib,unsigned threads,bool int8) {
     bind_api(lib);
-    try { return std::make_unique<OrtCpu>(assets,threads,-1); }
+    try { return std::make_unique<OrtCpu>(assets,threads,-1,int8); }
     catch (const Ort::Exception&) { throw RuntimeError("ort_model_setup_failed"); }
 }
 std::unique_ptr<Runtime> open_ort_cuda(const std::filesystem::path& assets,

@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 #include <cstdlib>
+#include <unistd.h>
 #include <openssl/evp.h>
 
 namespace holos {
@@ -137,6 +138,7 @@ public:
         Clock::duration synthesis_time{};
         uint64_t timing_pcm_frames = 0;
         bool timing_recorded = false;
+        std::shared_ptr<const void> generation_pin;
         std::atomic<size_t> active_downloads{0};
         Clock::time_point ended{};
         ~Job() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
@@ -195,6 +197,15 @@ private:
         job.timing_recorded = true;
         std::optional<double> first_pcm_ms;
         if (job.first_pcm_at) first_pcm_ms = duration_ms(*job.first_pcm_at - job.created_at);
+        TimingAddonStages addons{
+            .prepared_text = job.prepared,
+            .adaptive_voice = !job.voice_plan.empty(),
+            .flashsr = job.flashsr,
+            .ogg_opus = job.ogg_opus,
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+            .emotion_pacing = static_cast<bool>(job.pacing || job.paragraph_pacing),
+#endif
+        };
         timings_->record(TimingEvent{
             .operation = TimingOperation::save,
             .queued = true,
@@ -207,6 +218,7 @@ private:
             .total_ms = duration_ms(ended - job.created_at),
             .pcm_frames = job.timing_pcm_frames,
             .sample_rate = job.rate,
+            .addons = addons,
         });
     }
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
@@ -465,6 +477,10 @@ public:
     }
     const Engine& engine() const noexcept { return *engine_; }
     const std::shared_ptr<Engine>& engine_handle() const noexcept { return engine_; }
+    void set_engine(std::shared_ptr<Engine> next) {
+        std::lock_guard lock(mutex);
+        engine_ = std::move(next);
+    }
     // Caller holds mutex for all operations below.
     std::string create(std::vector<Chapter> chapters, bool book, double speed, bool prepared, std::string id, std::string fingerprint,
                        std::string recipe, std::string voice_plan, int rate, bool flashsr, bool ogg_opus = false
@@ -472,6 +488,7 @@ public:
                        ,std::shared_ptr<research::PacingJob> pacing={},
                        std::shared_ptr<research::ParagraphPacing> paragraph_pacing={}
 #endif
+                       ,std::shared_ptr<const void> generation_pin = {}
                        ) {
         const auto now = now_();
         purge_expired_locked(now);
@@ -494,6 +511,7 @@ public:
         job->rate=rate;
         job->flashsr=flashsr;
         job->ogg_opus=ogg_opus;
+        job->generation_pin=std::move(generation_pin);
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
         job->pacing=std::move(pacing);
         job->paragraph_pacing=std::move(paragraph_pacing);
@@ -521,7 +539,33 @@ public:
         purge_expired_locked(now_());
         return jobs_.size();
     }
+    void purge_expired() {
+        std::lock_guard lock(mutex);
+        purge_expired_locked(now_());
+    }
     size_t queue_depth() const noexcept { return queue_.size(); }
+    void fill_runtime_state(TimingRuntimeState& state) {
+        purge_expired_locked(now_());
+        state.save_queue_depth = queue_.size();
+        state.active_save_jobs = jobs_.size();
+        state.max_save_jobs = 4;
+        state.rendering_save_jobs = 0;
+        state.spooled_bytes = 0;
+        for (const auto& [_, job] : jobs_) {
+            if (job->state == "rendering") ++state.rendering_save_jobs;
+            for (const auto& chapter : job->chapters) {
+                for (const auto& artifact : chapter.artifacts) state.spooled_bytes += artifact.bytes;
+            }
+        }
+        state.spool_enabled = true;
+        state.spool_writable = (::access(root_.c_str(), W_OK | X_OK) == 0);
+        std::error_code ec;
+        const auto space = std::filesystem::space(root_, ec);
+        if (!ec) {
+            state.spool_free_bytes = space.available;
+            state.spool_capacity_bytes = space.capacity;
+        }
+    }
     void erase(const std::string& id, const Handle& job) {
         job->cancel = true;
         if (job->state == "rendering") return;

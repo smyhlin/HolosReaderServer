@@ -70,12 +70,12 @@ struct SpeechModel::State {
     bool prepared_phrases=false;
 };
 SpeechModel::SpeechModel(const std::filesystem::path& assets,std::unique_ptr<Runtime> runtime,
-                         bool fixed_width,bool use_stress,bool load_adaptive,bool load_all)
+                         bool fixed_width,bool use_stress,bool load_adaptive,bool load_all,bool int8)
 :state_(std::make_unique<State>()) {
     state_->runtime=std::move(runtime);
     state_->fixed_width=fixed_width;
     state_->prepared_phrases=true;
-    const auto manifest=checked_asset(assets,"holos_onnx.json");
+    const auto manifest=checked_holos_asset(assets,"holos_onnx.json",int8);
     const auto m=nlohmann::json::parse(manifest,nullptr,false);
     if(m.is_discarded()||m.at("format")!="holos-onnx"||m.at("format_version")!=2
        ||m.at("sample_rate")!=SAMPLE_RATE||m.at("samples_per_frame")!=STEP

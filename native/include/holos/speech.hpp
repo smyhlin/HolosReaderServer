@@ -17,7 +17,7 @@ public:
     using SpanEmit = std::function<void(std::size_t utf16_start, std::size_t utf16_end,
                                         std::uint64_t start_frame, std::uint64_t end_frame)>;
     SpeechModel(const std::filesystem::path& assets,std::unique_ptr<Runtime> runtime,
-                bool fixed_width,bool use_stress,bool load_adaptive=false,bool load_all=false);
+                bool fixed_width,bool use_stress,bool load_adaptive=false,bool load_all=false,bool int8=false);
     ~SpeechModel();
     SpeechModel(const SpeechModel&)=delete;
     void render(std::string_view text,float speed,const Cancel&,const Emit&,bool prepared=false,

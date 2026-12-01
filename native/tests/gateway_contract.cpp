@@ -853,6 +853,19 @@ void run_compressed_save_contract() {
     const auto caps = nlohmann::json::parse(json_body(caps_resp));
     const auto& off_caps = caps.at("offline");
     const auto recipe = off_caps.at("recipe").get<std::string>();
+    const auto& live_caps = caps.at("live");
+    require(live_caps.contains("timing") && live_caps.at("timing").at("version") == 1 &&
+            live_caps.at("timing").at("granularity") == "block" &&
+            live_caps.at("timing").at("coordinateSpace") == "decoded_presentation_frames" &&
+            live_caps.at("timing").at("textUnits") == "utf16_original" &&
+            !live_caps.at("timing").contains("sidecar"),
+            "live capabilities must advertise separate v1 timing descriptor");
+    require(off_caps.contains("timing") && off_caps.at("timing").at("version") == 1 &&
+            off_caps.at("timing").at("granularity") == "block" &&
+            off_caps.at("timing").at("coordinateSpace") == "decoded_presentation_frames" &&
+            off_caps.at("timing").at("textUnits") == "utf16_original" &&
+            off_caps.at("timing").at("sidecar") == "chapter.wav.timing.v1.json",
+            "offline capabilities must advertise separate v1 timing descriptor with sidecar");
 #ifdef HOLOS_OGG_OPUS
     require(off_caps.contains("audioFormats") && off_caps.at("audioFormats") == nlohmann::json({"pcm_s16le", "ogg_opus"}),
             "offline capabilities must advertise pcm_s16le and ogg_opus");

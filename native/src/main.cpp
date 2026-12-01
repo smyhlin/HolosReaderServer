@@ -126,7 +126,7 @@ public:
     std::string_view voice() const noexcept override { return voice_id_; }
     std::string_view recipe() const noexcept override { return recipe_id_; }
     std::string_view backend() const noexcept override { return backend_id_; }
-    std::string_view device() const noexcept { return device_id_; }
+    std::string_view device() const noexcept override { return device_id_; }
     bool supports_prepared_text() const noexcept override { return true; }
     bool valid_prepared_text(std::string_view text) const override {
         return !holos::frontend::has_literal_digits(text);
@@ -381,9 +381,9 @@ int main(int argc,char** argv) {
                 provider_cfg.device_id = static_cast<int>(number(device_id_raw, 0, 64));
                 provider_cfg.openvino_device_type = openvino_device;
                 runtime = holos::open_ort_runtime(asset, lib, thread_count, provider_cfg);
-                runtime_backend = std::string(runtime->backend_label());
-                runtime_device = std::string(runtime->device_label());
             }
+            runtime_backend = std::string(runtime->backend_label());
+            runtime_device = std::string(runtime->device_label());
             const auto live_model=std::make_shared<holos::SpeechModel>(asset,std::move(runtime),remote_model,stress,adaptive,all_voices);
             const auto holos_engine=std::make_shared<HolosEngine>(live_model,holos::HolosPreset::speaker84,runtime_backend,stress,nullptr,all_voices,runtime_device);
             // Do not claim readiness before synthetic PCM has traversed each configured preset.
@@ -424,8 +424,9 @@ int main(int argc,char** argv) {
                 std::unique_ptr<holos::Runtime> save_runtime;
                 if (gpu) save_runtime=remote_runtime(decoder_batch);
                 else save_runtime=holos::open_ort_cpu(asset,lib,1);
+                const auto save_device=std::string(save_runtime->device_label());
                 const auto jobs_model=std::make_shared<holos::SpeechModel>(asset,std::move(save_runtime),gpu,stress,adaptive,all_voices);
-                auto primary=std::make_shared<HolosEngine>(jobs_model,holos::HolosPreset::speaker84,save_backend,stress,nullptr,all_voices);
+                auto primary=std::make_shared<HolosEngine>(jobs_model,holos::HolosPreset::speaker84,save_backend,stress,nullptr,all_voices,save_device);
                 if (adaptive || gpu) primary->probe(false);
                 add_voices(jobs_model,catalog.offline,save_backend);
                 register_supertonic(catalog.offline,1);

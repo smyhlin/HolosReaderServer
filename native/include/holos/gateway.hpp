@@ -47,6 +47,8 @@ public:
     virtual ~Engine() = default;
     // Return a fixed, non-sensitive provider label. Do not log input or derived data.
     virtual std::string_view backend() const noexcept = 0;
+    // Return a bounded, non-sensitive effective execution device label (e.g. "cpu", "triton-cuda").
+    virtual std::string_view device() const noexcept { return "cpu"; }
     // A successful run without output returns HTTP 422.
     virtual bool supports_prepared_text() const noexcept { return false; }
     virtual bool valid_prepared_text(std::string_view) const { return false; }

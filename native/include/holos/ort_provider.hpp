@@ -26,6 +26,10 @@ struct OrtProviderConfig {
     // Must target a GPU device; CPU/AUTO/HETERO values are rejected to prevent silent CPU fallback.
     std::string openvino_device_type = "GPU";
     bool enable_fp16 = false;
+    // Enable OpenVINO dynamic shapes by default: all four HolosTTS ONNX graphs
+    // (encoder, prosody, source, decoder_window) use symbolic dynamic sequence,
+    // frame, and streaming-window dimensions that vary per utterance and window.
+    bool openvino_enable_dynamic_shapes = true;
 };
 
 inline OrtProvider parse_ort_provider(std::string_view name) {
@@ -64,6 +68,10 @@ constexpr bool provider_compiled_in(OrtProvider provider) noexcept {
 #endif
     }
     return false;
+}
+
+constexpr unsigned char openvino_dynamic_shapes_flag(const OrtProviderConfig& config) noexcept {
+    return config.openvino_enable_dynamic_shapes ? 1 : 0;
 }
 
 inline bool valid_openvino_gpu_device(std::string_view device) noexcept {

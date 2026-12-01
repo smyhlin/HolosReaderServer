@@ -137,7 +137,11 @@ UnicodeString phonemize_word(const UnicodeString& word) {
     UnicodeString value(u"#");
     value.append(word).append(u'#');
     apply_stage(value, 0);
+    // Remap all Ukrainian apostrophe variants to '%' for parity with Reader UkrainianIpa.kt (#228 / Server #37)
     value.findAndReplace(UnicodeString(u"'"), UnicodeString(u"%"));
+    value.findAndReplace(UnicodeString(u"’"), UnicodeString(u"%"));
+    value.findAndReplace(UnicodeString(u"ʼ"), UnicodeString(u"%"));
+    value.findAndReplace(UnicodeString(u"`"), UnicodeString(u"%"));
     apply_stage(value, 1);
     value = substituted(*stress, value, UnicodeString(u"$2$1"));
     for (size_t stage : {2, 3, 4}) {

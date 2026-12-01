@@ -1,0 +1,810 @@
+{
+  "schemaVersion": "uk-pronunciation-corpus-v1",
+  "preparedTextMode": "reader-prepared-v1",
+  "preparationRevision": "uk-reader-stress-v3",
+  "license": "CC0-1.0",
+  "description": "Shared versioned synthetic/redistributable Ukrainian pronunciation regression corpus for HolosReader (#228) and HolosReaderServer (#37).",
+  "normalizationCases": [
+    {
+      "id": "num_cardinal_grouped",
+      "category": "numbers",
+      "mode": "uk",
+      "input": "У залі було 1 000 глядачів.",
+      "inputRange": {
+        "start": 12,
+        "end": 17,
+        "targetSpan": "1 000"
+      },
+      "expectedNormalized": "У залі було одна тисяча глядачів.",
+      "expectedPrepared": "У залі було одна тисяча глядачів.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "ʊ zɐlʲi bʊɫɔ ɔdnɐ tɪsʲɐt͡ʃɐ ɦlʲɐdɐt͡ʃʲiu̯.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "У залі було оди́н нуль нуль нуль глядачів.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "num_floor_locative",
+      "category": "numbers",
+      "mode": "uk",
+      "input": "На 3 поверсі кімната 42.",
+      "inputRange": {
+        "start": 0,
+        "end": 12,
+        "targetSpan": "На 3 поверсі"
+      },
+      "expectedNormalized": "На третьому поверсі кімната сорок два.",
+      "expectedPrepared": "На третьому поверсі кімната сорок два.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "nɐ tretʲɔmʊ pɔʋersʲi kʲimnɐtɐ sɔrɔk dʋɐ.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "На три поверсі кімната чоти́ри два.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "num_ordinal_hyphenated",
+      "category": "numbers",
+      "mode": "uk",
+      "input": "Це 1-й, 2-га і 3-тє завдання.",
+      "inputRange": {
+        "start": 3,
+        "end": 19,
+        "targetSpan": "1-й, 2-га і 3-тє"
+      },
+      "expectedNormalized": "Це перший, друга і третє завдання.",
+      "expectedPrepared": "Це перший, друга і третє завдання.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "t͡se perʃɪi̯, drʊɦɐ i tretʲe zɐu̯dɐnʲːɐ.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Це оди́н-й, два-га і три-тє завдання.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "date_dotted_genitive",
+      "category": "date_declensions",
+      "mode": "uk",
+      "input": "Подія відбулася 22.08.2025.",
+      "inputRange": {
+        "start": 16,
+        "end": 26,
+        "targetSpan": "22.08.2025"
+      },
+      "expectedNormalized": "Подія відбулася двадцять другого серпня дві тисячі двадцять п'ятого року.",
+      "expectedPrepared": "Подія відбулася двадцять другого серпня дві тисячі двадцять п'ятого року.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "pɔdʲijɐ ʋʲidbʊɫɐsʲɐ dʋɐd͡zʲt͡sʲɐtʲ drʊɦɔɦɔ serpnʲɐ dʲʋʲi tɪsʲɐt͡ʃʲi dʋɐd͡zʲt͡sʲɐtʲ pjɐtɔɦɔ rɔkʊ.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Подія відбулася два два.нуль ві́сім.два нуль два п’ять.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "date_day_month_october",
+      "category": "date_declensions",
+      "mode": "uk",
+      "input": "Зустріч 15 жовтня.",
+      "inputRange": {
+        "start": 8,
+        "end": 17,
+        "targetSpan": "15 жовтня"
+      },
+      "expectedNormalized": "Зустріч п'ятнадцятого жовтня.",
+      "expectedPrepared": "Зустріч п'ятнадцятого жовтня.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "zʊstʲrʲit͡ʃ pjɐtnɐd͡zʲt͡sʲɐtɔɦɔ ʒɔu̯tʲnʲɐ.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Зустріч оди́н п’ять жовтня.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "date_locative_year",
+      "category": "date_declensions",
+      "mode": "uk",
+      "input": "У 2077 році почався новий етап.",
+      "inputRange": {
+        "start": 0,
+        "end": 11,
+        "targetSpan": "У 2077 році"
+      },
+      "expectedNormalized": "У дві тисячі сімдесят сьомому році почався новий етап.",
+      "expectedPrepared": "У дві тисячі сімдесят сьомому році почався новий етап.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "ʊ dʲʋʲi tɪsʲɐt͡ʃʲi sʲimdesʲɐt sʲɔmɔmʊ rɔt͡sʲi pɔt͡ʃɐu̯sʲɐ nɔʋɪi̯ etɐp.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "У два нуль сім сім році почався новий етап.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "date_expiry_month_year",
+      "category": "date_declensions",
+      "mode": "uk",
+      "input": "Термін дії до 12.2027.",
+      "inputRange": {
+        "start": 14,
+        "end": 21,
+        "targetSpan": "12.2027"
+      },
+      "expectedNormalized": "Термін дії до грудня дві тисячі двадцять сьомого року.",
+      "expectedPrepared": "Термін дії до грудня дві тисячі двадцять сьомого року.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "termʲin dʲiji dɔ ɦrʊdʲnʲɐ dʲʋʲi tɪsʲɐt͡ʃʲi dʋɐd͡zʲt͡sʲɐtʲ sʲɔmɔɦɔ rɔkʊ.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Термін дії до оди́н два.два нуль два сім.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "signed_decimal_negative_comma",
+      "category": "signed_decimals",
+      "mode": "uk",
+      "input": "Температура −12,5 °C.",
+      "inputRange": {
+        "start": 12,
+        "end": 20,
+        "targetSpan": "−12,5 °C"
+      },
+      "expectedNormalized": "Температура мінус дванадцять цілих п'ять десятих градусів Цельсія.",
+      "expectedPrepared": "Температура мінус дванадцять цілих п'ять десятих градусів Цельсія.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "temperɐtʊrɐ mʲinʊs dʋɐnɐd͡zʲt͡sʲɐtʲ t͡sʲiɫɪx pjɐtʲ desʲɐtɪx ɦrɐdʊsʲiu̯ t͡selʲsʲijɐ.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Температура −оди́н два,п’ять °C.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "signed_decimal_positive_percent",
+      "category": "signed_decimals",
+      "mode": "uk",
+      "input": "Приріст склав +2% за рік.",
+      "inputRange": {
+        "start": 14,
+        "end": 17,
+        "targetSpan": "+2%"
+      },
+      "expectedNormalized": "Приріст склав плюс два відсотки за рік.",
+      "expectedPrepared": "Приріст склав плюс два відсотки за рік.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "prɪrʲist skɫɐu̯ plʲʊs dʋɐ ʋʲid͡zsɔtkɪ zɐ rʲik.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Приріст склав +два% за рік.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "signed_decimal_negative_percent",
+      "category": "signed_decimals",
+      "mode": "uk",
+      "input": "Відхилення −5% від норми.",
+      "inputRange": {
+        "start": 11,
+        "end": 14,
+        "targetSpan": "−5%"
+      },
+      "expectedNormalized": "Відхилення мінус п'ять відсотків від норми.",
+      "expectedPrepared": "Відхилення мінус п'ять відсотків від норми.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "ʋʲidxɪɫenʲːɐ mʲinʊs pjɐtʲ ʋʲid͡zsɔtʲkʲiu̯ ʋʲid nɔrmɪ.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Відхилення −п’ять% від норми.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "time_hh_mm_leading_zero",
+      "category": "time",
+      "mode": "uk",
+      "input": "Поїзд прибуває о 9:05.",
+      "inputRange": {
+        "start": 17,
+        "end": 21,
+        "targetSpan": "9:05"
+      },
+      "expectedNormalized": "Поїзд прибуває о дев'ять годин нуль п'ять хвилин.",
+      "expectedPrepared": "Поїзд прибуває о дев'ять годин нуль п'ять хвилин.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "pɔjizd prɪbʊʋɐje ɔ deʋjɐtʲ ɦɔdɪn nʊlʲ pjɐtʲ xʋɪɫɪn.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Поїзд прибуває о де́в’ять:нуль п’ять.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "time_hh_mm_ss",
+      "category": "time",
+      "mode": "uk",
+      "input": "Таймер зафіксував 12:30:45.",
+      "inputRange": {
+        "start": 18,
+        "end": 26,
+        "targetSpan": "12:30:45"
+      },
+      "expectedNormalized": "Таймер зафіксував дванадцять годин тридцять хвилин сорок п'ять секунд.",
+      "expectedPrepared": "Таймер зафіксував дванадцять годин тридцять хвилин сорок п'ять секунд.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "tɐi̯mer zɐfʲiksʊʋɐu̯ dʋɐnɐd͡zʲt͡sʲɐtʲ ɦɔdɪn trɪd͡zʲt͡sʲɐtʲ xʋɪɫɪn sɔrɔk pjɐtʲ sekʊnd.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Таймер зафіксував оди́н два:три нуль:чоти́ри п’ять.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "currency_signed_uah_decimal",
+      "category": "currencies",
+      "mode": "uk",
+      "input": "Баланс змінився на -12,50₴.",
+      "inputRange": {
+        "start": 19,
+        "end": 26,
+        "targetSpan": "-12,50₴"
+      },
+      "expectedNormalized": "Баланс змінився на мінус дванадцять цілих п'ятдесят сотих гривні.",
+      "expectedPrepared": "Баланс змінився на мінус дванадцять цілих п'ятдесят сотих гривні.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "bɐɫɐns zʲmʲinɪu̯sʲɐ nɐ mʲinʊs dʋɐnɐd͡zʲt͡sʲɐtʲ t͡sʲiɫɪx pjɐddesʲɐt sɔtɪx ɦrɪu̯nʲi.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Баланс змінився на -оди́н два,п’ять нуль₴.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "currency_signed_usd_eur",
+      "category": "currencies",
+      "mode": "uk",
+      "input": "Різниця -$100 і +€50.",
+      "inputRange": {
+        "start": 8,
+        "end": 20,
+        "targetSpan": "-$100 і +€50"
+      },
+      "expectedNormalized": "Різниця мінус сто доларів і плюс п'ятдесят євро.",
+      "expectedPrepared": "Різниця мінус сто доларів і плюс п'ятдесят євро.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "rʲiznɪt͡sʲɐ mʲinʊs stɔ dɔɫɐrʲiu̯ i plʲʊs pjɐddesʲɐt jeu̯rɔ.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Різниця -$оди́н нуль нуль і +€п’ять нуль.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "apostrophes_variants",
+      "category": "apostrophes",
+      "mode": "uk",
+      "input": "П'ять м’ятних обʼєктів на подвір'ї.",
+      "inputRange": {
+        "start": 6,
+        "end": 22,
+        "targetSpan": "м’ятних обʼєктів"
+      },
+      "expectedNormalized": "П'ять м’ятних обʼєктів на подвір'ї.",
+      "expectedPrepared": "П'ять м’ятних обʼєктів на подвір'ї.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "pjɐtʲ mjɐtnɪx ɔbjektʲiu̯ nɐ pɔdʲʋʲirji.",
+      "serverContract": {
+        "rawHasDigits": false,
+        "rawSpelledFallback": "П'ять м’ятних обʼєктів на подвір'ї.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "acronyms_pdf_usb",
+      "category": "acronyms",
+      "mode": "uk",
+      "input": "Файл PDF через USB.",
+      "inputRange": {
+        "start": 5,
+        "end": 18,
+        "targetSpan": "PDF через USB"
+      },
+      "expectedNormalized": "Файл пі-ді-еф через ю-ес-бі.",
+      "expectedPrepared": "Файл пі-ді-еф через ю-ес-бі.",
+      "expectIdempotent": false,
+      "doubleNormalizationNote": "Second normalizer pass collapses hyphenated acronym syllables; proves server must not re-normalize prepared text.",
+      "expectNoDigits": true,
+      "expectedIpa": "fɐi̯ɫ pʲi dʲi ef t͡ʃerez jʊ es bʲi.",
+      "serverContract": {
+        "rawHasDigits": false,
+        "rawSpelledFallback": "Файл PDF через USB.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "acronyms_gps_ai",
+      "category": "acronyms",
+      "mode": "uk",
+      "input": "Навігатор GPS та AI.",
+      "inputRange": {
+        "start": 10,
+        "end": 19,
+        "targetSpan": "GPS та AI"
+      },
+      "expectedNormalized": "Навігатор джі-пі-ес та ей-ай.",
+      "expectedPrepared": "Навігатор джі-пі-ес та ей-ай.",
+      "expectIdempotent": false,
+      "doubleNormalizationNote": "Second normalizer pass collapses hyphenated acronym syllables; proves server must not re-normalize prepared text.",
+      "expectNoDigits": true,
+      "expectedIpa": "nɐʋʲiɦɐtɔr d͡ʒʲi pʲi es tɐ ei̯ ɐi̯.",
+      "serverContract": {
+        "rawHasDigits": false,
+        "rawSpelledFallback": "Навігатор GPS та AI.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "authored_accents_inline_plus_and_acute",
+      "category": "authored_accents",
+      "mode": "uk",
+      "input": "Му+дрого короля чекав за́мок.",
+      "inputRange": {
+        "start": 0,
+        "end": 8,
+        "targetSpan": "Му+дрого"
+      },
+      "expectedNormalized": "Му́дрого короля чекав за́мок.",
+      "expectedPrepared": "Му́дрого короля чекав за́мок.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "ˈmudrɔɦɔ kɔrɔlʲɐ t͡ʃekɐu̯ ˈzamɔk.",
+      "serverContract": {
+        "rawHasDigits": false,
+        "rawSpelledFallback": "Му+дрого короля чекав за́мок.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "literal_plus_signed_number_not_stress",
+      "category": "literal_plus_vs_stress",
+      "mode": "uk",
+      "input": "Бонус +50 до сили.",
+      "inputRange": {
+        "start": 6,
+        "end": 9,
+        "targetSpan": "+50"
+      },
+      "expectedNormalized": "Бонус плюс п'ятдесят до сили.",
+      "expectedPrepared": "Бонус плюс п'ятдесят до сили.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "bɔnʊs plʲʊs pjɐddesʲɐt dɔ sɪɫɪ.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Бонус +п’ять нуль до сили.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "alphanumeric_code_parenthetic_f0",
+      "category": "alphanumeric_codes",
+      "mode": "uk",
+      "input": "Калібрований розділ 1 (F0)",
+      "inputRange": {
+        "start": 23,
+        "end": 25,
+        "targetSpan": "F0"
+      },
+      "expectedNormalized": "Калібрований розділ один (е́ф нуль)",
+      "expectedPrepared": "Калібрований розділ один (е́ф нуль).",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "kɐlʲibrɔʋɐnɪi̯ rɔzʲdʲiɫ ɔdɪn (ˈɛf nʊlʲ).",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Калібрований розділ оди́н (F нуль)",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "alphanumeric_code_parenthetic_f3",
+      "category": "alphanumeric_codes",
+      "mode": "uk",
+      "input": "Калібрований розділ 4 (F3)",
+      "inputRange": {
+        "start": 23,
+        "end": 25,
+        "targetSpan": "F3"
+      },
+      "expectedNormalized": "Калібрований розділ чотири (е́ф три)",
+      "expectedPrepared": "Калібрований розділ чотири (е́ф три).",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "kɐlʲibrɔʋɐnɪi̯ rɔzʲdʲiɫ t͡ʃɔtɪrɪ (ˈɛf trɪ).",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Калібрований розділ чоти́ри (F три)",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "alphanumeric_code_sector_f0_f3",
+      "category": "alphanumeric_codes",
+      "mode": "uk",
+      "input": "Сектор F0 і F3 готові.",
+      "inputRange": {
+        "start": 7,
+        "end": 14,
+        "targetSpan": "F0 і F3"
+      },
+      "expectedNormalized": "Сектор е́ф нуль і е́ф три готові.",
+      "expectedPrepared": "Сектор е́ф нуль і е́ф три готові.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "sektɔr ˈɛf nʊlʲ i ˈɛf trɪ ɦɔtɔʋʲi.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Сектор F нуль і F три готові.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "alphanumeric_code_block_b2",
+      "category": "alphanumeric_codes",
+      "mode": "uk",
+      "input": "Блок B2 активний.",
+      "inputRange": {
+        "start": 5,
+        "end": 7,
+        "targetSpan": "B2"
+      },
+      "expectedNormalized": "Блок бі́ два активний.",
+      "expectedPrepared": "Блок бі́ два активний.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "expectedIpa": "bɫɔk ˈbʲi dʋɐ ɐktɪu̯nɪi̯.",
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Блок B два активний.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "punct_guillemets_emdash_ellipsis_initial",
+      "category": "punctuation",
+      "mode": "uk",
+      "input": "Пані Г. сказала: «Місто прокинулося!» — і пішла далі…",
+      "inputRange": {
+        "start": 0,
+        "end": 7,
+        "targetSpan": "Пані Г."
+      },
+      "expectedNormalized": "Пані Г. сказала: Місто прокинулося!: і пішла далі…",
+      "expectedPrepared": "Пані Г. сказала: Місто прокинулося!: і пішла далі…",
+      "expectedIpa": "pɐnʲi ɦ. skɐzɐɫɐ: mʲistɔ prɔkɪnʊɫɔsʲɐ!: i pʲiʃɫɐ dɐlʲi…",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "serverContract": {
+        "rawHasDigits": false,
+        "rawSpelledFallback": "Пані Г. сказала: «Місто прокинулося!» — і пішла далі…",
+        "preparedSkipsDoubleNormalization": true
+      }
+    },
+    {
+      "id": "punct_parenthesized_diphthong_and_ranks",
+      "category": "punctuation",
+      "mode": "uk",
+      "input": "Пункт (F0), блок (B2) — готово.",
+      "inputRange": {
+        "start": 6,
+        "end": 10,
+        "targetSpan": "(F0)"
+      },
+      "expectedNormalized": "Пункт (е́ф нуль), блок (бі́ два): готово.",
+      "expectedPrepared": "Пункт (е́ф нуль), блок (бі́ два): готово.",
+      "expectedIpa": "pʊnkt (ˈɛf nʊlʲ), bɫɔk (ˈbʲi dʋɐ): ɦɔtɔwɔ.",
+      "expectIdempotent": true,
+      "expectNoDigits": true,
+      "serverContract": {
+        "rawHasDigits": true,
+        "rawSpelledFallback": "Пункт (F нуль), блок (B два) — готово.",
+        "preparedSkipsDoubleNormalization": true
+      }
+    }
+  ],
+  "englishControlCases": [
+    {
+      "id": "en_control_supertonic_shadow_step",
+      "input": "Він активував Shadow Step миттєво.",
+      "expectedEnSpans": [
+        "Shadow Step"
+      ]
+    },
+    {
+      "id": "en_control_supertonic_level_up",
+      "input": "Система показала Level Up! Далі — новий рівень.",
+      "expectedEnSpans": [
+        "Level Up!"
+      ]
+    }
+  ],
+  "plusAccentControls": [
+    {
+      "id": "plus_after_vowel",
+      "input": "ка+ва",
+      "expected": "ка́ва"
+    },
+    {
+      "id": "plus_before_vowel",
+      "input": "к+ава",
+      "expected": "ка́ва"
+    },
+    {
+      "id": "plus_with_apostrophe_after_vowel",
+      "input": "з'ї+сти",
+      "expected": "з'ї́сти"
+    },
+    {
+      "id": "plus_with_apostrophe_before_vowel",
+      "input": "об'+єкт",
+      "expected": "об'є́кт"
+    }
+  ],
+  "stressAndOverrideCases": [
+    {
+      "id": "stress_authored_acute_protected",
+      "category": "authored_accents",
+      "input": "На горі стояв за́мок.",
+      "overridesText": "",
+      "contextualWord": null,
+      "contextualVowelOrdinal": null,
+      "expectedContains": [
+        "за́мок"
+      ],
+      "expectedSpans": [
+        {
+          "surface": "за́мок",
+          "origin": "AUTHOR"
+        }
+      ],
+      "expectedPreparedWithStress": "На горі стояв за́мок.",
+      "expectedIpa": "nɐ ɦɔrʲi stɔjɐu̯ ˈzamɔk."
+    },
+    {
+      "id": "stress_authored_grave_protected",
+      "category": "authored_accents",
+      "input": "Вѐликого короля.",
+      "overridesText": "",
+      "contextualWord": null,
+      "contextualVowelOrdinal": null,
+      "expectedContains": [
+        "Вѐликого"
+      ],
+      "expectedSpans": [
+        {
+          "surface": "Вѐликого",
+          "origin": "AUTHOR"
+        }
+      ],
+      "expectedPreparedWithStress": "Вѐликого короля.",
+      "expectedIpa": "ˌʋɛɫɪkɔɦɔ kɔrɔlʲɐ."
+    },
+    {
+      "id": "stress_word_override_plus_formats",
+      "category": "word_override",
+      "input": "Свіжа кава і за́мок.",
+      "overridesText": "к+ава\nзамок=замо́к",
+      "contextualWord": null,
+      "contextualVowelOrdinal": null,
+      "expectedContains": [
+        "ка́ва",
+        "замо́к"
+      ],
+      "expectedSpans": [
+        {
+          "surface": "ка́ва",
+          "origin": "EXACT_OVERRIDE"
+        },
+        {
+          "surface": "замо́к",
+          "origin": "EXACT_OVERRIDE"
+        }
+      ],
+      "expectedPreparedWithStress": "Свіжа ка́ва і замо́к.",
+      "expectedIpa": "sʲʋʲiʒɐ ˈkaʋɐ i zɐˈmɔk."
+    },
+    {
+      "id": "stress_apostrophe_word_override",
+      "category": "apostrophes",
+      "input": "Свіжа м’ята на столі.",
+      "overridesText": "м'ята=м'я+та",
+      "contextualWord": null,
+      "contextualVowelOrdinal": null,
+      "expectedContains": [
+        "м'я́та"
+      ],
+      "expectedSpans": [
+        {
+          "surface": "м'я́та",
+          "origin": "EXACT_OVERRIDE"
+        }
+      ],
+      "expectedPreparedWithStress": "Свіжа м'я́та на столі.",
+      "expectedIpa": "sʲʋʲiʒɐ ˈmjatɐ nɐ stɔlʲi."
+    },
+    {
+      "id": "stress_phrase_override_protected",
+      "category": "phrase_override",
+      "input": "Біля дороги старий замок.",
+      "overridesText": "старий замок=стари+й за+мок",
+      "contextualWord": null,
+      "contextualVowelOrdinal": null,
+      "expectedContains": [
+        "стари́й за́мок"
+      ],
+      "expectedSpans": [
+        {
+          "surface": "стари́й",
+          "origin": "PHRASE_OVERRIDE"
+        },
+        {
+          "surface": "за́мок",
+          "origin": "PHRASE_OVERRIDE"
+        }
+      ],
+      "expectedPreparedWithStress": "Біля дороги стари́й за́мок.",
+      "expectedIpa": "bʲilʲɐ dɔrɔɦɪ stɐˈrɪi̯ ˈzamɔk."
+    },
+    {
+      "id": "stress_contextual_homograph_resolved",
+      "category": "contextual_stress",
+      "input": "На дверях висів замок.",
+      "overridesText": "",
+      "contextualWord": "замок",
+      "contextualVowelOrdinal": 1,
+      "expectedContains": [
+        "замо́к"
+      ],
+      "expectedSpans": [
+        {
+          "surface": "за́мок",
+          "origin": "AMBIGUOUS_AUTOMATIC",
+          "allowed": [
+            "за́мок",
+            "замо́к"
+          ],
+          "applyCandidate": "замо́к"
+        }
+      ],
+      "expectedPreparedWithStress": "На дверях висів замо́к.",
+      "expectedIpa": "nɐ dʋerʲɐx ʋɪsʲiu̯ zɐˈmɔk."
+    }
+  ],
+  "expectedUnsupportedCases": [
+    {
+      "id": "gap_leading_zero_code_sequence",
+      "category": "numbers",
+      "status": "known_gap",
+      "input": "Код 007.",
+      "currentBehavior": "Код сім.",
+      "desiredFutureBehavior": "Код нуль нуль сім.",
+      "notes": "Explicitly identified digit sequences with leading zeros are tracked as a known gap in #228."
+    }
+  ],
+  "passageContextCases": [
+    {
+      "id": "passage_ukrainian_initial_and_guillemets",
+      "category": "punctuation",
+      "input": "Пані Г. сказала: «Місто прокинулося!» Мандрівники пішли далі.",
+      "preparedLimit": 180,
+      "expectedPreparedSpanCount": 2,
+      "expectedFirstSpanContains": "Пані Г. сказала:",
+      "rawLimit": 100
+    },
+    {
+      "id": "passage_long_clause_with_combining_stress",
+      "category": "punctuation",
+      "input": "Коли́ тума́н розсі́явся довко́ла ньо́го, він стоя́в уже́ на зо́всім і́ншій діля́нці ма́пи, де пові́тря було́ насті́льки густи́м від пи́лу та ди́му, що його́ буква́льно відчува́лося на язику́.",
+      "preparedLimit": 180,
+      "expectedPreparedSpanCount": 1,
+      "expectedFirstSpanContains": "на язику́.",
+      "rawLimit": 100,
+      "expectRawSplitsFurther": true
+    }
+  ],
+  "negativeControlCases": {
+    "prose": [
+      {
+        "id": "neg_token_af3",
+        "category": "negative_tokens",
+        "input": "AF3",
+        "expectedNormalized": "афтри",
+        "expectedPrepared": "афтри.",
+        "expectedIpa": "ɐftrɪ.",
+        "rawHasDigits": true
+      },
+      {
+        "id": "neg_token_f30",
+        "category": "negative_tokens",
+        "input": "F30",
+        "expectedNormalized": "фтридцять",
+        "expectedPrepared": "фтридцять.",
+        "expectedIpa": "ftrɪd͡zʲt͡sʲɐtʲ.",
+        "rawHasDigits": true
+      },
+      {
+        "id": "neg_token_f100",
+        "category": "negative_tokens",
+        "input": "F100",
+        "expectedNormalized": "фсто",
+        "expectedPrepared": "фсто.",
+        "expectedIpa": "fstɔ.",
+        "rawHasDigits": true
+      },
+      {
+        "id": "neg_token_ffd",
+        "category": "negative_tokens",
+        "input": "FFD",
+        "expectedNormalized": "ффд",
+        "expectedPrepared": "ффд.",
+        "expectedIpa": "fːd.",
+        "rawHasDigits": false
+      },
+      {
+        "id": "neg_url_f3",
+        "category": "negative_urls",
+        "input": "https://example.org/F3",
+        "expectedNormalized": "хттпс://ексампле.орґ/фтри",
+        "expectedPrepared": "хттпс://ексампле.орґ/фтри.",
+        "expectedIpa": "xtːps://eksɐmpɫe.ɔrɡ/ftrɪ.",
+        "rawHasDigits": true
+      },
+      {
+        "id": "neg_url_ab",
+        "category": "negative_urls",
+        "input": "https://example.org/A/B",
+        "expectedNormalized": "хттпс://ексампле.орґ/а/б",
+        "expectedPrepared": "хттпс://ексампле.орґ/а/б.",
+        "expectedIpa": "xtːps://eksɐmpɫe.ɔrɡ/ɐ/b.",
+        "rawHasDigits": false
+      },
+      {
+        "id": "neg_single_letter_non_rank",
+        "category": "negative_tokens",
+        "input": "опис (S)",
+        "expectedNormalized": "опис (с)",
+        "expectedPrepared": "опис (с).",
+        "expectedIpa": "ɔpɪs (s).",
+        "rawHasDigits": false
+      }
+    ],
+    "metadataIds": [
+      "holos_fp32",
+      "F1",
+      "B2",
+      "reader-prepared-v1",
+      "uk-reader-stress-v3"
+    ]
+  }
+}

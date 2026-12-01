@@ -122,6 +122,7 @@ public:
     std::string_view voice() const noexcept override { return voice_id_; }
     std::string_view recipe() const noexcept override { return recipe_id_; }
     std::string_view backend() const noexcept override {return backend_;}
+    std::string_view offline_timing_granularity() const noexcept override { return "sentence"; }
     bool supports_prepared_text() const noexcept override { return true; }
     bool valid_prepared_text(std::string_view text) const override {
         return !holos::frontend::has_literal_digits(text);
@@ -140,14 +141,26 @@ private:
     holos::EngineResult render(std::string_view text,float speed,holos::PcmSink& sink,bool prepared) {
         try {
             auto cancelled=[&]{return sink.cancelled();};
+            const auto out_rate = static_cast<std::uint64_t>(rate());
+            auto on_span = [&](std::size_t u16_start, std::size_t u16_end,
+                               std::uint64_t start_24k, std::uint64_t end_24k) {
+                const auto scale = [&](std::uint64_t f) -> std::uint64_t {
+                    return out_rate == static_cast<std::uint64_t>(holos::sample_rate)
+                        ? f
+                        : (f * out_rate) / static_cast<std::uint64_t>(holos::sample_rate);
+                };
+                sink.emit_span(holos::TimingSpan{u16_start, u16_end, scale(start_24k), scale(end_24k)});
+            };
             if (flash_) {
                 if (!prepared) return holos::EngineResult::failed;
                 holos::FlashSrPcmStream stream(*flash_,cancelled,[&](auto samples){return sink.send(samples);});
-                model_->render_float(text,speed,cancelled,[&](auto samples){return stream.push(samples);},true,preset_,speaker_.get());
+                model_->render_float(text,speed,cancelled,[&](auto samples){return stream.push(samples);},
+                                     true,preset_,speaker_.get(),on_span);
                 if (!stream.finish() && !cancelled()) return holos::EngineResult::failed;
             } else {
                 model_->render(text,speed,cancelled,
-                               [&](const auto samples){return sink.send(samples);},prepared,preset_,speaker_.get());
+                               [&](const auto samples){return sink.send(samples);},
+                               prepared,preset_,speaker_.get(),on_span);
             }
             return sink.cancelled()?holos::EngineResult::cancelled:holos::EngineResult::completed;
         } catch(...) {

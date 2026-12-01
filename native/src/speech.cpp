@@ -112,19 +112,20 @@ SpeechModel::SpeechModel(const std::filesystem::path& assets,std::unique_ptr<Run
 SpeechModel::~SpeechModel()=default;
 
 void SpeechModel::render(std::string_view text,float speed,const Cancel& stop,const Emit& emit,bool prepared,HolosPreset preset,
-                         const SpeakerEmbedding* speaker) {
+                         const SpeakerEmbedding* speaker,const SpanEmit& span_emit) {
     render_float(text,speed,stop,[&](auto normalized) {
         std::vector<std::int16_t> pcm;
         pcm.reserve(normalized.size());
         for (float sample:normalized)
             pcm.push_back(static_cast<std::int16_t>(std::nearbyint(32767.0f*sample)));
         return emit(pcm);
-    },prepared,preset,speaker);
+    },prepared,preset,speaker,span_emit);
 }
 
 void SpeechModel::render_float(std::string_view text,float speed,const Cancel& stop,const FloatEmit& emit,
-                               bool prepared,HolosPreset preset,const SpeakerEmbedding* speaker) {
-    render_float_impl(text,speed,stop,emit,prepared,preset,true,speaker);
+                               bool prepared,HolosPreset preset,const SpeakerEmbedding* speaker,
+                               const SpanEmit& span_emit) {
+    render_float_impl(text,speed,stop,emit,prepared,preset,true,speaker,span_emit);
 }
 
 void SpeechModel::render_prepared_no_implicit_pause(std::string_view text,float speed,const Cancel& stop,
@@ -135,12 +136,12 @@ void SpeechModel::render_prepared_no_implicit_pause(std::string_view text,float 
         pcm.reserve(normalized.size());
         for(float x:normalized) pcm.push_back(static_cast<std::int16_t>(std::nearbyint(32767.0f*x)));
         return emit(pcm);
-    },true,preset,false,nullptr);
+    },true,preset,false,nullptr,{});
 }
 
 void SpeechModel::render_float_impl(std::string_view text,float speed,const Cancel& stop,const FloatEmit& emit,
                                     bool prepared,HolosPreset preset,bool implicit_pauses,
-                                    const SpeakerEmbedding* speaker) {
+                                    const SpeakerEmbedding* speaker,const SpanEmit& span_emit) {
     if(!std::isfinite(speed) || speed<0.5f || speed>2.5f)
         throw RuntimeError("invalid_speed");
     auto& state=*state_;
@@ -154,12 +155,15 @@ void SpeechModel::render_float_impl(std::string_view text,float speed,const Canc
     const auto limit=long_phrases
         ? static_cast<std::size_t>(std::clamp(static_cast<int>(180.f*std::clamp(speed,.6f,1.5f)),90,220))
         : std::size_t{100};
-    auto spans=frontend::plan_speech_spans(prepared ? std::string(text) : frontend::spell_literal_digits(text),limit,long_phrases);
-    struct Phrase { std::string text; frontend::SpanBreak brk; std::size_t limit; };
+    const std::string planned_input = prepared ? std::string(text) : frontend::spell_literal_digits(text);
+    const bool exact_u16 = prepared || (planned_input == text);
+    auto spans=frontend::plan_speech_spans(planned_input,limit,long_phrases);
+    struct Phrase { std::string text; frontend::SpanBreak brk; std::size_t limit; std::size_t utf16_start; std::size_t utf16_end; };
     std::deque<Phrase> pending;
-    for (auto& item : spans) pending.push_back({std::move(item.text),item.break_before,limit});
+    for (auto& item : spans) pending.push_back({std::move(item.text),item.break_before,limit,item.utf16_start,item.utf16_end});
+    std::uint64_t emitted_frames = 0;
     while (!pending.empty()) {
-        auto [span,brk,bound]=std::move(pending.front());
+        auto [span,brk,bound,u16_start,u16_end]=std::move(pending.front());
         pending.pop_front();
         const auto shorten=[&] {
             if (!long_phrases || bound<=50) return false;
@@ -168,7 +172,9 @@ void SpeechModel::render_float_impl(std::string_view text,float speed,const Canc
             if (pieces.size()<=1) return false;
             for (size_t idx = pieces.size(); idx-- > 0;) {
                 const auto piece_brk = (idx == 0) ? brk : pieces[idx].break_before;
-                pending.push_front({std::move(pieces[idx].text), piece_brk, smaller});
+                pending.push_front({std::move(pieces[idx].text), piece_brk, smaller,
+                                    u16_start + pieces[idx].utf16_start,
+                                    u16_start + pieces[idx].utf16_end});
             }
             return true;
         };
@@ -205,6 +211,8 @@ void SpeechModel::render_float_impl(std::string_view text,float speed,const Canc
         const auto src=run(r,Stage::source,{{"f0",pros[0]}},{"source"});
         const auto& source=float_data(src[0],{1,STEP*frames});
         bool first=true;
+        std::uint64_t span_start_frame = 0;
+        std::uint64_t span_frames = 0;
         struct WindowBounds { int begin, end, lo, width; };
         const auto window_limit=std::clamp(r.decoder_window_limit(),1U,8U);
         std::vector<WindowBounds> bounds;
@@ -262,15 +270,23 @@ void SpeechModel::render_float_impl(std::string_view text,float speed,const Canc
                     if (brk == frontend::SpanBreak::Sentence) {
                         static constexpr float pause[SAMPLE_RATE/10]{};
                         if(!emit(pause)) return;
+                        emitted_frames += SAMPLE_RATE / 10;
                     } else if (brk == frontend::SpanBreak::Clause) {
                         static constexpr float clause_pause[(SAMPLE_RATE * 35) / 1000]{};
                         if(!emit(clause_pause)) return;
+                        emitted_frames += (SAMPLE_RATE * 35) / 1000;
                     }
                 }
+                if (first) span_start_frame = emitted_frames;
                 if(!emit(pcm)) return;
+                emitted_frames += pcm.size();
+                span_frames += pcm.size();
                 first=false;
                 emitted=true;
             }
+        }
+        if (span_emit && exact_u16 && span_frames > 0 && u16_end > u16_start) {
+            span_emit(u16_start, u16_end, span_start_frame, span_start_frame + span_frames);
         }
     }
 }

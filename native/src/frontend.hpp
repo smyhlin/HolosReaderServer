@@ -19,6 +19,8 @@ enum class SpanBreak { None, Forced, Clause, Sentence };
 struct SpeechSpan {
     std::string text;
     SpanBreak break_before{SpanBreak::None};
+    std::size_t utf16_start{0};
+    std::size_t utf16_end{0};
 };
 
 [[nodiscard]] std::vector<SpeechSpan> plan_speech_spans(

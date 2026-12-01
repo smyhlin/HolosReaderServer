@@ -1253,14 +1253,21 @@ struct GatewayState {
         }
         const auto& names = artifact_names_for(job->ogg_opus);
         auto artifact=std::find(names.begin(),names.end(),name);
-        if (artifact==names.end()) { lock.unlock(); return wire.error(404,"not_found"); }
+        const bool is_timing_sidecar = (artifact == names.end() && name == timing_sidecar_name);
+        if (artifact==names.end() && !is_timing_sidecar) { lock.unlock(); return wire.error(404,"not_found"); }
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
         if(job->pacing && job->state!="ready") {lock.unlock();return wire.error(409,"chapter_unavailable");}
 #endif
         if (index>=job->completed_chapters) { lock.unlock(); return wire.error(409,"chapter_unavailable"); }
+        if (is_timing_sidecar && !job->chapters[index].timing_artifact.has_value()) {
+            lock.unlock();
+            return wire.error(404,"not_found");
+        }
         auto lease = jobs->admit_download(job);
         auto dir = lease.job()->dir / std::to_string(lease.job()->chapters[index].id);
-        auto receipt = lease.job()->chapters[index].artifacts[artifact - names.begin()];
+        auto receipt = is_timing_sidecar
+            ? *lease.job()->chapters[index].timing_artifact
+            : lease.job()->chapters[index].artifacts[artifact - names.begin()];
         lock.unlock();
         if (downloads.fetch_add(1)>=2) {
             downloads.fetch_sub(1);
@@ -1274,7 +1281,9 @@ struct GatewayState {
         auto path = dir / name;
         std::ifstream file(path,std::ios::binary);
         if (!file) return wire.error(500,"artifact_unavailable");
-        auto type = name=="chapter.wav" ? "audio/wav" : (name=="chapter.ogg" ? "audio/ogg" : "text/plain");
+        auto type = name=="chapter.wav" ? "audio/wav"
+            : (name=="chapter.ogg" ? "audio/ogg"
+            : (is_timing_sidecar ? "application/json" : "text/plain"));
         if (!wire.write(std::string("HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: ")+type+
             "\r\nContent-Length: "+std::to_string(receipt.bytes)+"\r\nX-Holos-Content-SHA256: "+receipt.sha256+"\r\n\r\n",
             false)) return;
@@ -1473,7 +1482,9 @@ struct GatewayState {
                 Json descriptor{{"voice",selected.voice()},{"recipe",selected.recipe()},{"sampleRate",selected.rate()},
                             {"backend",selected.backend()},{"channels",1},{"format","pcm_s16le"}};
                 if (selected.supports_prepared_text()) descriptor["textModes"]={prepared_text_mode};
-                descriptor["timing"] = to_json(default_timing_capability(is_live));
+                const auto offline_gran = parse_timing_granularity(selected.offline_timing_granularity())
+                    .value_or(TimingGranularity::block);
+                descriptor["timing"] = to_json(default_timing_capability(is_live, offline_gran));
 #ifdef HOLOS_OGG_OPUS
                 if (selected.rate() == 24000 || selected.rate() == 48000) {
                     descriptor["audioFormats"] = {"pcm_s16le", "ogg_opus"};
@@ -1850,11 +1861,15 @@ struct GatewayState {
     }
 };
 
-PcmSink::PcmSink(std::function<bool()> cancelled, std::function<bool(std::span<const std::int16_t>)> send)
-    : cancelled_(std::move(cancelled)), send_(std::move(send)) {}
+PcmSink::PcmSink(std::function<bool()> cancelled, std::function<bool(std::span<const std::int16_t>)> send,
+                 std::function<void(TimingSpan)> on_span)
+    : cancelled_(std::move(cancelled)), send_(std::move(send)), on_span_(std::move(on_span)) {}
 bool PcmSink::cancelled() const { return cancelled_(); }
 bool PcmSink::send(std::span<const std::int16_t> samples) {
     return !cancelled() && send_(samples);
+}
+void PcmSink::emit_span(TimingSpan span) {
+    if (on_span_ && !cancelled()) on_span_(span);
 }
 
 Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view token, std::shared_ptr<Engine> engine, std::shared_ptr<Engine> offline,

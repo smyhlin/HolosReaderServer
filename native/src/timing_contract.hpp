@@ -52,12 +52,14 @@ inline nlohmann::json to_json(const TimingCapability& cap) {
     return out;
 }
 
-inline TimingCapability default_timing_capability(bool is_live) {
+inline TimingCapability default_timing_capability(
+    bool is_live, TimingGranularity offline_granularity = TimingGranularity::block) {
     TimingCapability cap;
     cap.version = 1;
-    // Current HolosTTS streaming and Supertonic 3 engines emit block-level
-    // audio boundaries without externally verified per-word timestamps.
-    cap.granularity = TimingGranularity::block;
+    // Live Play streams raw PCM/Ogg Opus without wire timestamps (block baseline).
+    // Offline Save advertises the verified granularity of the selected engine profile
+    // (e.g. "sentence" for HolosTTS speech-span emission; "block" for Supertonic 3).
+    cap.granularity = is_live ? TimingGranularity::block : offline_granularity;
     if (!is_live) {
         cap.sidecar_artifact = "chapter.wav.timing.v1.json";
     }
@@ -85,8 +87,41 @@ struct ChapterTimingSidecar {
     unsigned sample_rate = 0;
     std::uint64_t data_bytes = 0;
     std::size_t block_count = 0;
+    std::string text_units = "utf16_original";
     std::vector<BlockTiming> blocks;
 };
+
+inline nlohmann::json to_json(const ChapterTimingSidecar& sidecar) {
+    nlohmann::json blocks = nlohmann::json::array();
+    for (const auto& blk : sidecar.blocks) {
+        nlohmann::json spans = nlohmann::json::array();
+        for (const auto& sp : blk.spans) {
+            spans.push_back({
+                {"utf16Start", sp.utf16_start},
+                {"utf16End", sp.utf16_end},
+                {"startFrame", sp.start_frame},
+                {"endFrame", sp.end_frame},
+            });
+        }
+        blocks.push_back({
+            {"blockId", blk.block_id},
+            {"granularity", to_string(blk.granularity)},
+            {"startFrame", blk.start_frame},
+            {"speechFrames", blk.speech_frames},
+            {"spans", std::move(spans)},
+        });
+    }
+    nlohmann::json out{
+        {"version", sidecar.version},
+        {"generation", sidecar.generation},
+        {"sampleRate", sidecar.sample_rate},
+        {"dataBytes", sidecar.data_bytes},
+        {"blockCount", sidecar.block_count},
+        {"textUnits", sidecar.text_units.empty() ? "utf16_original" : sidecar.text_units},
+        {"blocks", std::move(blocks)},
+    };
+    return out;
+}
 
 struct ExpectedBlockTiming {
     int block_id = -1;
@@ -117,6 +152,9 @@ inline std::optional<ChapterTimingSidecar> parse_chapter_timing_json(std::string
     sidecar.sample_rate = doc["sampleRate"].get<unsigned>();
     sidecar.data_bytes = doc["dataBytes"].get<std::uint64_t>();
     sidecar.block_count = doc["blockCount"].get<std::size_t>();
+    if (doc.contains("textUnits") && doc["textUnits"].is_string()) {
+        sidecar.text_units = doc["textUnits"].get<std::string>();
+    }
 
     for (const auto& item : doc["blocks"]) {
         if (!item.is_object()) return std::nullopt;

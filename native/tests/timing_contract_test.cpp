@@ -1,3 +1,4 @@
+#include "frontend.hpp"
 #include "timing_contract.hpp"
 #include <cassert>
 #include <iostream>
@@ -106,6 +107,69 @@ int main() {
     assert(scale_presentation_frames(24000, 24000, 48000) == 48000);
     assert(scale_presentation_frames(48000, 48000, 24000) == 24000);
     assert(scale_presentation_frames(30240, 24000, 48000) == 60480);
+
+    // 6. Real frontend::plan_speech_spans UTF-16 exactness on repeated words, accents, and CRLF
+    {
+        // "Крок за кроком, крок! Друге речення." -> 2 sentences
+        const std::string text = "Крок за кроком, крок! Друге речення.";
+        const auto spans = frontend::plan_speech_spans(text, 180, true);
+        assert(spans.size() == 2);
+        assert(spans[0].text == "Крок за кроком, крок!");
+        assert(spans[0].utf16_start == 0);
+        assert(spans[0].utf16_end == 21);
+        assert(spans[1].text == "Друге речення.");
+        assert(spans[1].break_before == frontend::SpanBreak::Sentence);
+        assert(spans[1].utf16_start == 22);
+        assert(spans[1].utf16_end == 36);
+
+        // Combining acute accent (U+0301 is 1 UTF-16 unit) + CRLF normalization
+        const std::string accented = "Му\xCC\x81дрого!\r\n\r\nВе\xCC\x80ликого.";
+        const auto acc_spans = frontend::plan_speech_spans(accented, 180, true);
+        assert(acc_spans.size() == 2);
+        assert(acc_spans[0].utf16_start == 0);
+        assert(acc_spans[0].utf16_end == 9);
+        assert(acc_spans[1].utf16_start == 13);
+        assert(acc_spans[1].utf16_end == 23);
+    }
+
+    // 7. Serializer round-trip with utf16_prepared textUnits and sentence granularity
+    {
+        const auto sent_cap = to_json(default_timing_capability(false, TimingGranularity::sentence));
+        assert(sent_cap.at("granularity") == "sentence");
+        assert(sent_cap.at("sidecar") == "chapter.wav.timing.v1.json");
+        const auto live_cap_still_block = to_json(default_timing_capability(true, TimingGranularity::sentence));
+        assert(live_cap_still_block.at("granularity") == "block");
+        assert(!live_cap_still_block.contains("sidecar"));
+
+        ChapterTimingSidecar out;
+        out.version = 1;
+        out.generation = "0123456789abcdef0123456789abcdef01234567";
+        out.sample_rate = 48000;
+        out.data_bytes = 240000;
+        out.block_count = 1;
+        out.text_units = "utf16_prepared";
+        out.blocks.push_back(BlockTiming{
+            .block_id = 3,
+            .granularity = TimingGranularity::sentence,
+            .start_frame = 0,
+            .speech_frames = 95040,
+            .spans = {
+                TimedSpan{0, 21, 0, 48000},
+                TimedSpan{22, 36, 52800, 95040},
+            },
+        });
+        const auto dumped = to_json(out).dump();
+        const auto reparsed = parse_chapter_timing_json(dumped);
+        assert(reparsed.has_value());
+        assert(reparsed->text_units == "utf16_prepared");
+        assert(reparsed->blocks.size() == 1);
+        assert(reparsed->blocks[0].granularity == TimingGranularity::sentence);
+        assert(reparsed->blocks[0].spans.size() == 2);
+        const std::vector<ExpectedBlockTiming> exp{{3, 0, 95040, 36}};
+        const auto val = validate_chapter_timing(*reparsed, out.generation, 48000, 240000, exp);
+        assert(val.has_value());
+        assert(val->blocks[0].granularity == TimingGranularity::sentence);
+    }
 
     std::cout << "timing_contract_test passed\n";
     return 0;

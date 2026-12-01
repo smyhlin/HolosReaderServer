@@ -1,4 +1,6 @@
+#include "frontend.hpp"
 #include "holos/gateway.hpp"
+#include "timing_contract.hpp"
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
 #ifdef HOLOS_OGG_OPUS
@@ -463,6 +465,35 @@ void run_timing_diagnostics() {
     require(job2_ev.at("totalMs").get<double>() >=
             job2_ev.at("queueWaitMs").get<double>() + job2_ev.at("synthesisMs").get<double>() - 1.0,
             "totalMs must cover queueWaitMs + synthesisMs");
+    require(job2_ev.at("generatedAudioMs").get<double>() > 0.0, "generatedAudioMs positive");
+    require(job2_ev.at("addons").is_object(), "event addons object present");
+
+    // Verify cumulative monotonic counters correlate exactly with the 6 events above.
+    const auto& counters = diag.at("counters");
+    require(counters.at("recordedEvents").get<std::uint64_t>() == 6, "recordedEvents == 6");
+    require(counters.at("retainedEvents").get<std::uint64_t>() == 6, "retainedEvents == 6");
+    require(counters.at("evictedEvents").get<std::uint64_t>() == 0, "evictedEvents == 0");
+    require(counters.at("play").at("total").get<std::uint64_t>() == 2, "play.total == 2");
+    require(counters.at("play").at("completed").get<std::uint64_t>() == 1, "play.completed == 1");
+    require(counters.at("play").at("cancelled").get<std::uint64_t>() == 1, "play.cancelled == 1");
+    require(counters.at("save").at("total").get<std::uint64_t>() == 4, "save.total == 4");
+    require(counters.at("save").at("completed").get<std::uint64_t>() == 2, "save.completed == 2");
+    require(counters.at("save").at("cancelled").get<std::uint64_t>() == 1, "save.cancelled == 1");
+    require(counters.at("save").at("failed").get<std::uint64_t>() == 1, "save.failed == 1");
+    require(counters.at("totalPcmFrames").get<std::uint64_t>() > 0, "totalPcmFrames > 0");
+    require(counters.at("totalGeneratedAudioMs").get<double>() > 0.0, "totalGeneratedAudioMs > 0");
+
+    // Verify slots and spool runtime state are present and sanitized.
+    const auto& slots = diag.at("slots");
+    require(slots.at("maxPlay").get<int>() == 1, "slots.maxPlay == 1");
+    require(slots.at("maxDownloads").get<std::size_t>() == 2, "slots.maxDownloads == 2");
+    require(slots.at("maxSaveJobs").get<std::size_t>() == 4, "slots.maxSaveJobs == 4");
+    const auto& spool = diag.at("spool");
+    require(spool.at("enabled").get<bool>() == true, "spool.enabled");
+    require(spool.at("writable").get<bool>() == true, "spool.writable");
+    require(spool.at("activeJobs").get<std::size_t>() == 0, "spool.activeJobs == 0 after deletes");
+    require(spool.at("spooledBytes").get<std::uint64_t>() == 0, "spool.spooledBytes == 0 after deletes");
+    require(!spool.at("freeBytes").is_null() && !spool.at("capacityBytes").is_null(), "spool capacity reported");
 }
 
 void run_spool_failure_recovery() {
@@ -536,6 +567,24 @@ void run_spool_failure_recovery() {
     auto r_lookup = Client(gateway.port(), req("/v1/jobs/" + jkey)).rest();
     status(r_lookup, 404);
 
+    // Verify /v1/diagnostics/timings reports spool.writable == false, spoolUnavailableErrors == 2,
+    // and zero spool directory path leakage.
+    {
+        auto diag_resp = Client(gateway.port(), req("/v1/diagnostics/timings")).rest();
+        status(diag_resp, 200);
+        const auto diag_raw = json_body(diag_resp);
+        require(diag_raw.find("holos-s45-spool-test") == std::string::npos &&
+                diag_raw.find("holos-chapters") == std::string::npos,
+                "diagnostics must not leak spool path");
+        const auto diag = nlohmann::json::parse(diag_raw);
+        require(diag.at("spool").at("enabled").get<bool>() == true, "spool enabled");
+        require(diag.at("spool").at("writable").get<bool>() == false, "spool writable false while chmod 0500");
+        require(diag.at("counters").at("spoolUnavailableErrors").get<std::uint64_t>() == 2,
+                "spoolUnavailableErrors == 2");
+        require(diag.at("counters").at("save").at("failed").get<std::uint64_t>() == 2,
+                "save.failed == 2");
+    }
+
     // 3) Recover spool permissions -> exact same keyed PUT succeeds once and reaches ready.
     require(chmod(spool_dir.c_str(), 0700) == 0, "chmod 0700 failed");
     auto r_put_ok = Client(gateway.port(), put_req("/v1/jobs/" + jkey, job_body)).rest();
@@ -548,6 +597,15 @@ void run_spool_failure_recovery() {
         std::this_thread::sleep_for(5ms);
     }
     require(reached_ready, "recovered keyed job must reach ready");
+    {
+        auto diag_resp = Client(gateway.port(), req("/v1/diagnostics/timings")).rest();
+        status(diag_resp, 200);
+        const auto diag = nlohmann::json::parse(json_body(diag_resp));
+        require(diag.at("spool").at("writable").get<bool>() == true, "spool writable restored");
+        require(diag.at("spool").at("activeJobs").get<std::size_t>() == 1, "spool activeJobs == 1");
+        require(diag.at("spool").at("spooledBytes").get<std::uint64_t>() > 0, "spool spooledBytes > 0 while ready");
+        require(diag.at("counters").at("save").at("completed").get<std::uint64_t>() == 1, "save.completed == 1");
+    }
     status(Client(gateway.port(), delete_req("/v1/jobs/" + jkey)).rest(), 202);
 }
 
@@ -1035,6 +1093,369 @@ void run_compressed_save_contract() {
 #endif
 }
 
+void run_operator_metrics_correlation() {
+    auto live = std::make_shared<Fake>();
+    auto offline = std::make_shared<DelayedFake>();
+    holos::AudioAddonEngines addons;
+    addons.timing_diagnostics = true;
+    holos::Gateway gateway("127.0.0.1", 0, key, live, offline, {}, std::move(addons));
+    std::thread worker([&] { gateway.serve(); });
+    struct StopGuard {
+        holos::Gateway& g;
+        std::thread& t;
+        ~StopGuard() { g.stop(); t.join(); }
+    } guard{gateway, worker};
+
+    // 1. Anonymous /healthz must remain minimal (exact 2 keys: status, backend).
+    {
+        auto hz = Client(gateway.port(), req("/healthz", "", "")).rest();
+        status(hz, 200);
+        const auto body = nlohmann::json::parse(json_body(hz));
+        require(body.size() == 2 && body.at("status") == "ready" && body.at("backend") == "onnx-test",
+                "anonymous /healthz must stay minimal");
+    }
+
+    // 2. Play capacity rejection (503 synthesis_busy) while Play slot is held.
+    live->mode = Fake::after;
+    {
+        Client active_play(gateway.port(), req("/v1/synthesize", R"({"text":"SENTINEL_PLAY_HOLD"})"));
+        status(active_play.until("\r\n\r\n"), 200);
+        active_play.until(std::string_view("\xFE\xFF\r\n", 4));
+        counter(live->entered, 1);
+
+        // Snapshot during active Play must show activePlay == 1.
+        auto mid_diag = nlohmann::json::parse(json_body(
+            Client(gateway.port(), req("/v1/diagnostics/timings")).rest()));
+        require(mid_diag.at("activePlaySlots").get<int>() == 1, "activePlaySlots == 1 while busy");
+        require(mid_diag.at("slots").at("activePlay").get<int>() == 1, "slots.activePlay == 1 while busy");
+
+        // Second concurrent Play must return 503 synthesis_busy and increment play.rejected_busy.
+        auto busy = Client(gateway.port(), req("/v1/synthesize", R"({"text":"SENTINEL_PLAY_REJECT"})")).rest();
+        status(busy, 503);
+    }
+    counter(live->cancelled, 1);
+    std::this_thread::sleep_for(15ms);
+    live->mode = Fake::normal;
+
+    // 3. Save queue_full (503) when 4 jobs are held, plus ring-buffer eviction check (>64 Play events).
+    {
+        std::lock_guard lock(offline->mu);
+        offline->hold_first = true;
+        offline->first_entered = false;
+    }
+    const std::string body_hold = R"({"blocks":[{"id":1,"text":"HOLD_FIRST_SAVE"}]})";
+    const std::string body_save = R"({"blocks":[{"id":1,"text":"SENTINEL_QUEUE_SAVE"}]})";
+    std::vector<std::string> job_ids;
+    for (int i = 0; i < 4; ++i) {
+        auto r = Client(gateway.port(), req("/v1/jobs", i == 0 ? body_hold : body_save)).rest();
+        status(r, 202);
+        job_ids.push_back(nlohmann::json::parse(json_body(r)).at("id").get<std::string>());
+        if (i == 0) {
+            std::unique_lock lock(offline->mu);
+            require(offline->cv.wait_for(lock, 2s, [&] { return offline->first_entered; }), "job 0 entered worker");
+        }
+    }
+    // 5th Save must return 503 queue_full.
+    auto qfull = Client(gateway.port(), req("/v1/jobs", body_save)).rest();
+    status(qfull, 503);
+
+    {
+        auto mid_diag = nlohmann::json::parse(json_body(
+            Client(gateway.port(), req("/v1/diagnostics/timings")).rest()));
+        require(mid_diag.at("slots").at("activeSaveJobs").get<std::size_t>() == 4, "activeSaveJobs == 4");
+        require(mid_diag.at("slots").at("renderingSaveJobs").get<std::size_t>() == 1, "renderingSaveJobs == 1");
+        require(mid_diag.at("slots").at("saveQueueDepth").get<std::size_t>() == 3, "saveQueueDepth == 3");
+        require(mid_diag.at("counters").at("save").at("rejected_queue_full").get<std::uint64_t>() == 1,
+                "save.rejected_queue_full == 1");
+    }
+
+    // Cancel the 3 queued jobs and release job 0 so it completes.
+    for (size_t i = 1; i < job_ids.size(); ++i) {
+        status(Client(gateway.port(), delete_req("/v1/jobs/" + job_ids[i])).rest(), 202);
+    }
+    {
+        std::lock_guard lock(offline->mu);
+        offline->hold_first = false;
+    }
+    offline->cv.notify_all();
+    for (int i = 0; i < 200; ++i) {
+        auto poll = Client(gateway.port(), req("/v1/jobs/" + job_ids[0])).rest();
+        status(poll, 200);
+        if (nlohmann::json::parse(json_body(poll)).at("state") == "ready") break;
+        std::this_thread::sleep_for(5ms);
+    }
+    status(Client(gateway.port(), delete_req("/v1/jobs/" + job_ids[0])).rest(), 202);
+
+    // 4. Exceed 64-event ring buffer with 65 Play requests and verify cumulative counters stay exact.
+    for (int i = 0; i < 65; ++i) {
+        auto r = Client(gateway.port(), req("/v1/synthesize", R"({"text":"SENTINEL_RING_PLAY"})")).rest();
+        status(r, 200);
+    }
+
+    auto final_resp = Client(gateway.port(), req("/v1/diagnostics/timings")).rest();
+    status(final_resp, 200);
+    const auto final_raw = json_body(final_resp);
+    require(final_raw.find("SENTINEL_") == std::string::npos, "no synthetic sentinel text in diagnostics");
+    require(final_raw.find(std::string(key)) == std::string::npos, "no bearer token in diagnostics");
+    require(final_raw.find("holos-uk") == std::string::npos, "no voice id in diagnostics");
+
+    const auto diag = nlohmann::json::parse(final_raw);
+    const auto& c = diag.at("counters");
+    // Play: 1 cancelled + 1 rejected_busy + 65 completed = 67
+    require(c.at("play").at("total").get<std::uint64_t>() == 67, "play.total == 67");
+    require(c.at("play").at("completed").get<std::uint64_t>() == 65, "play.completed == 65");
+    require(c.at("play").at("cancelled").get<std::uint64_t>() == 1, "play.cancelled == 1");
+    require(c.at("play").at("rejected_busy").get<std::uint64_t>() == 1, "play.rejected_busy == 1");
+    // Save: 1 completed + 3 cancelled + 1 rejected_queue_full = 5
+    require(c.at("save").at("total").get<std::uint64_t>() == 5, "save.total == 5");
+    require(c.at("save").at("completed").get<std::uint64_t>() == 1, "save.completed == 1");
+    require(c.at("save").at("cancelled").get<std::uint64_t>() == 3, "save.cancelled == 3");
+    require(c.at("save").at("rejected_queue_full").get<std::uint64_t>() == 1, "save.rejected_queue_full == 1");
+    // Ring buffer: 72 recorded, 64 retained, 8 evicted.
+    require(c.at("recordedEvents").get<std::uint64_t>() == 72, "recordedEvents == 72");
+    require(c.at("retainedEvents").get<std::uint64_t>() == 64, "retainedEvents == 64");
+    require(c.at("evictedEvents").get<std::uint64_t>() == 8, "evictedEvents == 8");
+    require(diag.at("events").size() == 64, "events ring size == 64");
+}
+
+
+void run_timing_sidecar_emission_contract() {
+    // Deterministic sentence-span engine mimicking HolosTTS SpeechModel span boundaries
+    // (100 ms inter-sentence silence, speed-scaled deterministic frame lengths, 24 kHz & 48 kHz).
+    class SentenceSpanFake final : public holos::Engine {
+        std::string voice_id_;
+        std::string recipe_id_;
+        int sample_rate_;
+    public:
+        SentenceSpanFake(std::string voice, std::string recipe, int rate)
+            : voice_id_(std::move(voice)), recipe_id_(std::move(recipe)), sample_rate_(rate) {}
+        std::string_view voice() const noexcept override { return voice_id_; }
+        std::string_view recipe() const noexcept override { return recipe_id_; }
+        std::string_view model_id() const noexcept override { return "holos-tts"; }
+        int rate() const noexcept override { return sample_rate_; }
+        std::string_view backend() const noexcept override { return "fake-holos-span"; }
+        std::string_view offline_timing_granularity() const noexcept override { return "sentence"; }
+        bool supports_prepared_text() const noexcept override { return true; }
+        bool valid_prepared_text(std::string_view text) const override {
+            return !holos::frontend::has_literal_digits(text);
+        }
+        holos::EngineResult synthesize(std::string_view text, float speed, holos::PcmSink& sink) override {
+            return render_spans(text, speed, sink, false);
+        }
+        holos::EngineResult synthesize_prepared(std::string_view text, float speed, holos::PcmSink& sink) override {
+            return render_spans(text, speed, sink, true);
+        }
+    private:
+        holos::EngineResult render_spans(std::string_view text, float speed, holos::PcmSink& sink, bool prepared) {
+            const auto spans = holos::frontend::plan_speech_spans(text, 180, prepared);
+            std::uint64_t emitted = 0;
+            bool any = false;
+            const std::size_t sentence_pause = static_cast<std::size_t>(sample_rate_ / 10); // 100 ms
+            const std::size_t clause_pause = static_cast<std::size_t>((sample_rate_ * 35) / 1000); // 35 ms
+            for (const auto& sp : spans) {
+                if (sink.cancelled()) return holos::EngineResult::cancelled;
+                if (any && sp.break_before == holos::frontend::SpanBreak::Sentence) {
+                    std::vector<std::int16_t> sil(sentence_pause, 0);
+                    if (!sink.send(sil)) return holos::EngineResult::cancelled;
+                    emitted += sentence_pause;
+                } else if (any && sp.break_before == holos::frontend::SpanBreak::Clause) {
+                    std::vector<std::int16_t> sil(clause_pause, 0);
+                    if (!sink.send(sil)) return holos::EngineResult::cancelled;
+                    emitted += clause_pause;
+                }
+                const std::uint64_t start_f = emitted;
+                // Deterministic speech duration proportional to UTF-16 length and inverse speed
+                const std::size_t base_frames = std::max<std::size_t>(
+                    static_cast<std::size_t>(sample_rate_ / 20),
+                    static_cast<std::size_t>((sp.utf16_end - sp.utf16_start) * (sample_rate_ / 100) / speed));
+                std::vector<std::int16_t> pcm(base_frames, 700);
+                if (!sink.send(pcm)) return holos::EngineResult::cancelled;
+                emitted += base_frames;
+                sink.emit_span(holos::TimingSpan{sp.utf16_start, sp.utf16_end, start_f, emitted});
+                any = true;
+            }
+            return any ? holos::EngineResult::completed : holos::EngineResult::failed;
+        }
+    };
+
+    auto live24 = std::make_shared<SentenceSpanFake>("holos-uk", "holos-fp32-speaker84-r4", 24000);
+    auto off24 = std::make_shared<SentenceSpanFake>("holos-uk", "holos-fp32-speaker84-r4", 24000);
+    auto alt24 = std::make_shared<SentenceSpanFake>("holos-uk-speaker43", "holos-fp32-speaker43-r4", 24000);
+    auto flash48 = std::make_shared<SentenceSpanFake>("holos-uk", "holos-fp32-speaker84-flashsr-pcm16-r3", 48000);
+    auto alt48 = std::make_shared<SentenceSpanFake>("holos-uk-speaker43", "holos-fp32-speaker43-flashsr-pcm16-r3", 48000);
+
+    holos::AdaptiveEngines adaptive;
+    adaptive.live = {alt24};
+    adaptive.offline = {alt24};
+    holos::AudioAddonEngines addons;
+    addons.flash_live = flash48;
+    addons.flash_offline = flash48;
+    addons.flash_adaptive.live = {alt48};
+    addons.flash_adaptive.offline = {alt48};
+
+    holos::Gateway gateway("127.0.0.1", 0, key, live24, off24, std::move(adaptive), std::move(addons));
+    std::thread worker([&] { gateway.serve(); });
+    struct StopGuard {
+        holos::Gateway& g;
+        std::thread& t;
+        ~StopGuard() { g.stop(); t.join(); }
+    } stop{gateway, worker};
+
+    // 1. Capabilities truthfully advertise live=block (no sidecar) and offline=sentence (with sidecar)
+    auto caps_resp = Client(gateway.port(), req("/v1/capabilities")).rest();
+    status(caps_resp, 200);
+    const auto caps = nlohmann::json::parse(json_body(caps_resp));
+    require(caps.at("live").at("timing").at("granularity") == "block" &&
+            !caps.at("live").at("timing").contains("sidecar"), "live timing stays block");
+    require(caps.at("offline").at("timing").at("granularity") == "sentence" &&
+            caps.at("offline").at("timing").at("sidecar") == "chapter.wav.timing.v1.json",
+            "offline HolosTTS advertises sentence granularity + sidecar");
+
+    auto run_and_verify_sidecar = [&](const std::string& job_key, const std::string& payload,
+                                      int expected_rate, int expected_blocks, int expected_spans_block0) {
+        const std::string put_req =
+            "PUT /v1/jobs/" + job_key + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " +
+            std::string(key) + "\r\nContent-Type: application/json\r\nContent-Length: " +
+            std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
+        auto sub = Client(gateway.port(), put_req).rest();
+        status(sub, 202);
+        const auto sub_json = nlohmann::json::parse(json_body(sub));
+        const auto recipe = sub_json.at("recipe").get<std::string>();
+        const auto req_sha = sub_json.at("requestSha256").get<std::string>();
+
+        for (int i = 0; i < 200; ++i) {
+            auto st = Client(gateway.port(), req("/v1/jobs/" + job_key)).rest();
+            status(st, 200);
+            auto sj = nlohmann::json::parse(json_body(st));
+            if (sj.at("state") == "ready") break;
+            require(sj.at("state") != "failed", "sidecar job must not fail");
+            std::this_thread::sleep_for(10ms);
+        }
+
+        // Download chapter.wav.ready, chapter.wav.idx, and chapter.wav.timing.v1.json
+        auto ready_resp = Client(gateway.port(), req("/v1/jobs/" + job_key + "/chapters/7/chapter.wav.ready")).rest();
+        status(ready_resp, 200);
+        auto idx_resp = Client(gateway.port(), req("/v1/jobs/" + job_key + "/chapters/7/chapter.wav.idx")).rest();
+        status(idx_resp, 200);
+        auto sidecar_resp = Client(gateway.port(), req("/v1/jobs/" + job_key + "/chapters/7/chapter.wav.timing.v1.json")).rest();
+        status(sidecar_resp, 200);
+        require(sidecar_resp.find("Content-Type: application/json") != std::string::npos, "sidecar content-type");
+        require(sidecar_resp.find("X-Holos-Content-SHA256: ") != std::string::npos, "sidecar sha256 header");
+
+        const auto sidecar_body = json_body(sidecar_resp);
+        const auto parsed = holos::parse_chapter_timing_json(sidecar_body);
+        require(parsed.has_value(), "sidecar parses cleanly");
+        require(parsed->version == 1, "sidecar version");
+        require(parsed->sample_rate == static_cast<unsigned>(expected_rate), "sidecar sampleRate");
+        require(parsed->text_units == "utf16_prepared", "sidecar textUnits");
+        require(parsed->blocks.size() == static_cast<std::size_t>(expected_blocks), "sidecar block count");
+        require(parsed->generation.size() == 40, "sidecar generation 40 hex");
+
+        // Parse ready dataBytes and idx entries to verify 0-frame mismatch
+        std::uint64_t ready_data_bytes = 0;
+        {
+            std::istringstream iss(json_body(ready_resp));
+            std::string line;
+            while (std::getline(iss, line)) {
+                if (line.rfind("dataBytes=", 0) == 0) ready_data_bytes = std::stoull(line.substr(10));
+            }
+        }
+        require(parsed->data_bytes == ready_data_bytes, "sidecar dataBytes matches ready");
+
+        std::vector<holos::ExpectedBlockTiming> expected_timings;
+        {
+            std::istringstream iss(json_body(idx_resp));
+            int bid = 0;
+            std::uint64_t sframe = 0, sspeech = 0;
+            while (iss >> bid >> sframe >> sspeech) {
+                expected_timings.push_back({bid, sframe, sspeech, 4096});
+            }
+        }
+        const auto validated = holos::validate_chapter_timing(
+            *parsed, parsed->generation, static_cast<unsigned>(expected_rate), ready_data_bytes, expected_timings);
+        require(validated.has_value(), "sidecar validates against idx+ready");
+        require(validated->blocks[0].granularity == holos::TimingGranularity::sentence, "block 0 sentence granularity");
+        require(validated->blocks[0].spans.size() == static_cast<std::size_t>(expected_spans_block0), "block 0 span count");
+
+        // Verify exact 260 ms trailing block pause between block 0 and block 1
+        if (expected_blocks >= 2) {
+            const std::uint64_t expected_pause = static_cast<std::uint64_t>(expected_rate) * 260 / 1000;
+            const std::uint64_t actual_pause = validated->blocks[1].start_frame -
+                (validated->blocks[0].start_frame + validated->blocks[0].speech_frames);
+            require(actual_pause == expected_pause, "exact 260ms trailing pause between blocks");
+        }
+        // Verify exact inter-span gap (100 ms within a segment or 0 between adjacent mixed-voice segments)
+        if (validated->blocks[0].spans.size() >= 2) {
+            const std::uint64_t gap = validated->blocks[0].spans[1].start_frame - validated->blocks[0].spans[0].end_frame;
+            require(gap == static_cast<std::uint64_t>(expected_rate / 10) || gap == 0, "exact inter-span gap");
+        }
+        // Verify final span ends cleanly at speechFrames (0 frame drift)
+        require(validated->blocks[0].spans.back().end_frame == validated->blocks[0].speech_frames,
+                "zero-frame end drift");
+
+        status(Client(gateway.port(), delete_req("/v1/jobs/" + job_key)).rest(), 202);
+        return validated->blocks[0].speech_frames;
+    };
+
+    // Anchored fixture: repeated words + expanded date/time + combining accents across 2 blocks
+    const std::string pcm24_payload =
+        R"({"config":{"recipe":"holos-fp32-speaker84-r4","speed":1.0,"textMode":"reader-prepared-v1"},)"
+        R"("chapters":[{"id":7,"blocks":[)"
+        R"({"id":2,"text":"Крок за кроком, крок у темряву. Зустріч двадцять другого серпня!"},)"
+        R"({"id":5,"text":"Му́дрого ве́чора! Повто́римо сло́во і зно́ву сло́во."}]}]})";
+    const auto frames_1x = run_and_verify_sidecar("11111111111111111111111111111111", pcm24_payload, 24000, 2, 2);
+
+    // Rate change (speed 1.35x) produces shorter speech frames with 0-frame alignment error
+    const std::string fast24_payload =
+        R"({"config":{"recipe":"holos-fp32-speaker84-r4","speed":1.35,"textMode":"reader-prepared-v1"},)"
+        R"("chapters":[{"id":7,"blocks":[)"
+        R"({"id":2,"text":"Крок за кроком, крок у темряву. Зустріч двадцять другого серпня!"},)"
+        R"({"id":5,"text":"Му́дрого ве́чора! Повто́римо сло́во і зно́ву сло́во."}]}]})";
+    const auto frames_fast = run_and_verify_sidecar("22222222222222222222222222222222", fast24_payload, 24000, 2, 2);
+    require(frames_fast < frames_1x, "1.35x speed produces shorter presentation timeline");
+
+    // 48 kHz FlashSR PCM
+    const std::string flash48_payload =
+        R"({"config":{"recipe":"holos-fp32-speaker84-flashsr-pcm16-r3","speed":1.0,"textMode":"reader-prepared-v1","audioAddonVersion":1,"audioAddons":["flashsr"]},)"
+        R"("chapters":[{"id":7,"blocks":[)"
+        R"({"id":2,"text":"Крок за кроком, крок у темряву. Зустріч двадцять другого серпня!"},)"
+        R"({"id":5,"text":"Му́дрого ве́чора! Повто́римо сло́во і зно́ву сло́во."}]}]})";
+    const auto frames_48k = run_and_verify_sidecar("33333333333333333333333333333333", flash48_payload, 48000, 2, 2);
+    require(frames_48k == frames_1x * 2, "48 kHz FlashSR timeline matches exact 2x 24 kHz frames");
+
+#ifdef HOLOS_OGG_OPUS
+    // 24 kHz trimmed Ogg Opus
+    const std::string opus24_payload =
+        R"({"config":{"recipe":"holos-fp32-speaker84-r4","speed":1.0,"textMode":"reader-prepared-v1","audioFormat":"ogg_opus"},)"
+        R"("chapters":[{"id":7,"blocks":[)"
+        R"({"id":2,"text":"Крок за кроком, крок у темряву. Зустріч двадцять другого серпня!"},)"
+        R"({"id":5,"text":"Му́дрого ве́чора! Повто́римо сло́во і зно́ву сло́во."}]}]})";
+    const auto frames_opus24 = run_and_verify_sidecar("44444444444444444444444444444444", opus24_payload, 24000, 2, 2);
+    require(frames_opus24 == frames_1x, "24 kHz Opus sidecar matches 24 kHz PCM timeline");
+
+    // 48 kHz FlashSR trimmed Ogg Opus
+    const std::string opus48_payload =
+        R"({"config":{"recipe":"holos-fp32-speaker84-flashsr-pcm16-r3","speed":1.0,"textMode":"reader-prepared-v1","audioAddonVersion":1,"audioAddons":["flashsr"],"audioFormat":"ogg_opus"},)"
+        R"("chapters":[{"id":7,"blocks":[)"
+        R"({"id":2,"text":"Крок за кроком, крок у темряву. Зустріч двадцять другого серпня!"},)"
+        R"({"id":5,"text":"Му́дрого ве́чора! Повто́римо сло́во і зно́ву сло́во."}]}]})";
+    const auto frames_opus48 = run_and_verify_sidecar("55555555555555555555555555555555", opus48_payload, 48000, 2, 2);
+    require(frames_opus48 == frames_48k, "48 kHz Opus sidecar matches 48 kHz PCM timeline");
+#endif
+
+    // Mixed adaptive voices (2 segments in block 2 with different voices)
+    const std::string mixed_recipe = caps.at("adaptiveVoices").at("offlineRecipe").get<std::string>();
+    const std::string mixed_payload =
+        R"({"config":{"recipe":")" + mixed_recipe + R"(","speed":1.0,"textMode":"reader-prepared-v1","adaptiveVoiceVersion":1},)"
+        R"("chapters":[{"id":7,"blocks":[)"
+        R"({"id":2,"segments":[)"
+        R"({"text":"Він сказав:","voice":"holos-uk","recipe":"holos-fp32-speaker84-r4"},)"
+        R"({"text":"Привіт, друже!","voice":"holos-uk-speaker43","recipe":"holos-fp32-speaker43-r4"}]},)"
+        R"({"id":5,"segments":[)"
+        R"({"text":"Другий абзац.","voice":"holos-uk","recipe":"holos-fp32-speaker84-r4"}]}]}]})";
+    run_and_verify_sidecar("66666666666666666666666666666666", mixed_payload, 24000, 2, 2);
+}
+
 int main() {
     try {
         run_contract();
@@ -1045,6 +1466,8 @@ int main() {
         run_live_final_write_diagnostics();
         run_slow_delivery_and_stuck_reader();
         run_compressed_save_contract();
+        run_operator_metrics_correlation();
+        run_timing_sidecar_emission_contract();
         std::cout << "Gateway socket contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

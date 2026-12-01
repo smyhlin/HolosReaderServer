@@ -162,11 +162,106 @@ void run_fake_clock_expiry() {
     require(!std::filesystem::exists(leased_dir), "expired job dir cleaned up after download lease release");
 }
 
+
+void run_fake_clock_expiry_while_worker_busy() {
+    const auto base = holos::Jobs::Clock::now();
+    std::atomic<std::int64_t> offset_sec{0};
+    auto fake_clock = [&]() { return base + std::chrono::seconds(offset_sec.load(std::memory_order_acquire)); };
+
+    auto engine = std::make_shared<ControllableEngine>();
+    holos::Jobs jobs(engine, {}, fake_clock);
+
+    // 1. Complete a terminal ("ready") job at t = 0 and admit a download lease on it.
+    std::string done_id;
+    {
+        std::lock_guard lock(jobs.mutex);
+        done_id = jobs.create(make_chapter(engine, "ready"), false, 1.0, false,
+                              "job-done", "fp-done", "r1", "", engine->rate(), false);
+        require(!done_id.empty(), "create done job");
+    }
+    wait_for_state(jobs, done_id, "ready");
+
+    holos::Jobs::DownloadLease lease;
+    std::filesystem::path leased_dir;
+    std::filesystem::path leased_wav;
+    uint64_t expected_bytes = 0;
+    {
+        std::lock_guard lock(jobs.mutex);
+        auto jdone = jobs.lookup(done_id);
+        require(jdone != nullptr && jdone->state == "ready", "job-done ready");
+        lease = jobs.admit_download(jdone);
+        require(static_cast<bool>(lease), "download lease admitted on job-done");
+        leased_dir = jdone->dir;
+        leased_wav = jdone->dir / "1" / "chapter.wav";
+        expected_bytes = jdone->chapters[0].artifacts[0].bytes;
+        require(expected_bytes > 0 && std::filesystem::exists(leased_wav), "job-done wav exists");
+    }
+
+    // 2. Occupy the worker thread with a deliberately long render ("hold") and fill capacity (4/4).
+    std::string busy_id;
+    {
+        std::lock_guard lock(jobs.mutex);
+        busy_id = jobs.create(make_chapter(engine, "hold"), false, 1.0, false,
+                              "job-busy", "fp-busy", "r1", "", engine->rate(), false);
+        require(!busy_id.empty(), "create busy job");
+        for (int i = 1; i <= 2; ++i) {
+            auto qid = jobs.create(make_chapter(engine, "ready"), false, 1.0, false,
+                                   "job-q" + std::to_string(i), "fp-q" + std::to_string(i),
+                                   "r1", "", engine->rate(), false);
+            require(!qid.empty(), "create queued job while busy");
+        }
+        require(jobs.active_job_count() == 4, "capacity 4/4 before expiry");
+        auto rejected = jobs.create(make_chapter(engine, "overflow"), false, 1.0, false,
+                                    "job-overflow-busy", "fp-overflow-busy", "r1", "", engine->rate(), false);
+        require(rejected.empty(), "capacity full before expiry while worker is busy");
+    }
+    const auto enter_deadline = std::chrono::steady_clock::now() + 5s;
+    while (!engine->entered_first.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < enter_deadline) {
+        std::this_thread::sleep_for(2ms);
+    }
+    require(engine->entered_first.load(std::memory_order_acquire), "worker occupied by job-busy");
+
+    // 3. While the worker is STILL blocked inside job-busy, advance fake clock past 15m retention.
+    offset_sec.store(15 * 60, std::memory_order_release);
+    {
+        std::lock_guard lock(jobs.mutex);
+        require(jobs.lookup(done_id) == nullptr, "terminal job must expire on lookup while worker is busy");
+        require(jobs.lookup(busy_id) != nullptr, "active rendering job must remain visible");
+        require(jobs.active_job_count() == 3, "expired terminal job must free capacity while worker is busy");
+        auto admitted = jobs.create(make_chapter(engine, "ready"), false, 1.0, false,
+                                    "job-admitted-while-busy", "fp-admitted-while-busy",
+                                    "r1", "", engine->rate(), false);
+        require(!admitted.empty(), "new job must be admitted after expired job is purged while worker is busy");
+        require(jobs.active_job_count() == 4, "capacity back to 4/4 after admission");
+    }
+
+    // 4. Already-admitted download handle on expired job-done must remain readable while worker is still busy.
+    require(lease.job()->active_downloads.load(std::memory_order_acquire) == 1, "busy lease refcount preserved");
+    require(std::filesystem::exists(leased_wav), "leased wav preserved past expiry while worker busy");
+    {
+        std::ifstream in(leased_wav, std::ios::binary | std::ios::ate);
+        require(static_cast<bool>(in), "open leased wav while worker busy");
+        require(static_cast<uint64_t>(in.tellg()) == expected_bytes, "leased wav bytes intact while worker busy");
+    }
+
+    // Releasing the lease cleans up the expired spool directory even while worker is still busy.
+    lease.release();
+    require(!std::filesystem::exists(leased_dir), "expired job-done dir removed on lease release while worker busy");
+
+    // 5. Release worker and verify all remaining jobs complete cleanly.
+    engine->hold_first.store(false, std::memory_order_release);
+    for (const auto& id : {busy_id, std::string("job-q1"), std::string("job-q2"), std::string("job-admitted-while-busy")}) {
+        wait_for_state(jobs, id, "ready");
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         run_fake_clock_expiry();
+        run_fake_clock_expiry_while_worker_busy();
         std::cout << "Jobs fake-clock expiry contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

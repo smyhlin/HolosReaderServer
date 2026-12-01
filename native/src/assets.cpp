@@ -62,6 +62,18 @@ constexpr Spec specs[] = {
     {"flashsr.onnx", 498624, "e255c76b227f16f7f392cc43677c38bd2c5aa129f042a2ba3eb03fb29e470c7a"},
     {"stress.native.tsv", 0, "576a94a599f826b022d45c257e6e43ca779dbe1655e25f2c9709d85f5228010d"},
 };
+// Upstream patriotyk/HolosTTS@5d40fbaa99e55ebd3359a161bc86728ffdbd5c5f onnx-int8/
+constexpr Spec int8_specs[] = {
+    {"holos_onnx.json", 2725, "a9480fa95168180683d5502694227ffa6518743f3ef2352ae02aac46bb6c407d"},
+    {"encoder.onnx", 217064975, "1dbb302b305c57c40a77d08b512214fa1714561aba9dda188b45da2e79d1b1a9"},
+    {"prosody.onnx", 23338460, "2d2b33b32bf5584c837af24c4c8b4cf4f7a0370256ea72908a4cc3216d2f650c"},
+    {"source.onnx", 2467810, "ced5242be197382289663f8a0b2760c92593b7c8a4dfedb976e43b0420aeac6b"},
+    {"decoder_window.onnx", 80254452, "e31ddf2efa9f340db2941076365a8166e84512dcb6ae1e8e92c62c974ae75e26"},
+};
+const Spec& lookup_int8(std::string_view name) {
+    for (const auto& spec : int8_specs) if (spec.name == name) return spec;
+    throw RuntimeError("model_asset_unknown");
+}
 const Spec& lookup(std::string_view name) {
     for (const auto& spec : specs) if (spec.name == name) return spec;
     throw RuntimeError("model_asset_unknown");
@@ -105,6 +117,17 @@ std::vector<unsigned char> checked_asset(const std::filesystem::path& dir, std::
     std::vector<unsigned char> data;
     data.reserve(spec.bytes);
     read_verified(dir,spec,&data);
+    return data;
+}
+void verify_holos_asset(const std::filesystem::path& dir, std::string_view name, bool int8) {
+    read_verified(dir, int8 ? lookup_int8(name) : lookup(name), nullptr);
+}
+std::vector<unsigned char> checked_holos_asset(const std::filesystem::path& dir, std::string_view name, bool int8) {
+    const auto& spec = int8 ? lookup_int8(name) : lookup(name);
+    if (spec.bytes>1024*1024 || !spec.bytes) throw RuntimeError("model_asset_too_large");
+    std::vector<unsigned char> data;
+    data.reserve(spec.bytes);
+    read_verified(dir, spec, &data);
     return data;
 }
 }

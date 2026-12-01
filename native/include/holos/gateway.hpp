@@ -8,6 +8,7 @@
 #include <span>
 #include <string_view>
 #include <vector>
+#include "holos/profile_registry.hpp"
 
 namespace holos {
 
@@ -25,13 +26,23 @@ enum class EngineResult { completed, cancelled, failed };
 struct GatewayState;
 namespace research { struct EmotionExperiment; class ParagraphPacing; }
 
+struct TimingSpan {
+    std::size_t utf16_start = 0;
+    std::size_t utf16_end = 0;
+    std::uint64_t start_frame = 0;
+    std::uint64_t end_frame = 0;
+};
+
 class PcmSink {
 public:
-    PcmSink(std::function<bool()> cancelled, std::function<bool(std::span<const std::int16_t>)> send);
+    PcmSink(std::function<bool()> cancelled, std::function<bool(std::span<const std::int16_t>)> send,
+            std::function<void(TimingSpan)> on_span = {});
     bool cancelled() const;
     // Submit one nonempty PCM frame, up to 8 seconds, in native int16_t.
     // Call cancelled() between native windows; false from send() ends the job.
     bool send(std::span<const std::int16_t> samples);
+    // Optional exact timing span emitted by engines that synthesize discrete speech spans.
+    void emit_span(TimingSpan span);
     PcmSink(const PcmSink&) = delete;
     PcmSink& operator=(const PcmSink&) = delete;
 private:
@@ -39,6 +50,7 @@ private:
     friend class Jobs;
     std::function<bool()> cancelled_;
     std::function<bool(std::span<const std::int16_t>)> send_;
+    std::function<void(TimingSpan)> on_span_;
 };
 
 class Engine {
@@ -50,6 +62,8 @@ public:
     virtual ~Engine() = default;
     // Return a fixed, non-sensitive provider label. Do not log input or derived data.
     virtual std::string_view backend() const noexcept = 0;
+    // Verified offline Save timing granularity advertised in /v1/capabilities ("block", "sentence", "word").
+    virtual std::string_view offline_timing_granularity() const noexcept { return "block"; }
     // A successful run without output returns HTTP 422.
     virtual bool supports_prepared_text() const noexcept { return false; }
     virtual bool valid_prepared_text(std::string_view) const { return false; }
@@ -87,6 +101,13 @@ struct AudioAddonEngines {
     // Zero keeps production defaults (10s stall timeout, 120s connection deadline).
     std::uint32_t io_timeout_ms = 0;
     std::uint32_t connection_timeout_ms = 0;
+    // Model activation, warmup, and memory budget metadata for ProfileRegistry.
+    std::string profile_id;
+    bool warmed = true;
+    double init_ms = 0.0;
+    double warmup_ms = 0.0;
+    std::uint64_t memory_budget_bytes = 0;
+    std::function<MemorySnapshot()> memory_reader;
 };
 
 class Gateway {
@@ -102,6 +123,10 @@ public:
     // Thread-safe; not async-signal-safe. The caller must join the serving
     // thread before destroying the Gateway.
     void stop() noexcept;
+    std::shared_ptr<const ProfileGeneration> active_profile() const;
+    std::shared_ptr<const ProfileGeneration> stage_and_activate(std::function<ProfileGeneration()> loader);
+    std::size_t retire_under_pressure();
+    ProfileDiagnosticsSnapshot profile_diagnostics() const;
 private:
     int listener_ = -1;
     std::uint16_t port_ = 0;

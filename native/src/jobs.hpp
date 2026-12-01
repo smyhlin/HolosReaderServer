@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 #include <cstdlib>
+#include <unistd.h>
 #include <openssl/evp.h>
 
 namespace holos {
@@ -29,8 +30,37 @@ inline constexpr std::array<std::string_view,3> artifact_names{
 inline constexpr std::array<std::string_view,3> opus_artifact_names{
     "chapter.ogg", "chapter.wav.idx", "chapter.wav.ready"
 };
+inline constexpr std::string_view timing_sidecar_name = "chapter.wav.timing.v1.json";
 inline constexpr const std::array<std::string_view,3>& artifact_names_for(bool ogg_opus) noexcept {
     return ogg_opus ? opus_artifact_names : artifact_names;
+}
+
+inline std::size_t utf16_len_of_utf8(std::string_view text) noexcept {
+    std::size_t units = 0;
+    for (unsigned char c : text) {
+        if ((c & 0xC0u) == 0x80u) continue;
+        units += (c >= 0xF0u) ? 2u : 1u;
+    }
+    return units;
+}
+
+inline std::string sha256_hex_string(std::string_view input) {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!hash || EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr) != 1 ||
+        EVP_DigestUpdate(hash.get(), input.data(), input.size()) != 1)
+        throw std::runtime_error("artifact_hash");
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned size = 0;
+    if (EVP_DigestFinal_ex(hash.get(), digest.data(), &size) != 1 || size != 32)
+        throw std::runtime_error("artifact_hash");
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (unsigned i = 0; i < size; ++i) {
+        out.push_back(hex[digest[i] >> 4]);
+        out.push_back(hex[digest[i] & 15]);
+    }
+    return out;
 }
 
 inline std::string hex_digest(std::span<const unsigned char> bytes) {
@@ -70,6 +100,7 @@ struct Chapter {
     int id;
     std::vector<Block> blocks;
     std::array<Artifact,artifact_names.size()> artifacts{};
+    std::optional<Artifact> timing_artifact;
 };
 struct JobSpoolError : std::runtime_error { using std::runtime_error::runtime_error; };
 
@@ -94,6 +125,7 @@ public:
         int rate = 0;
         double speed = 1.0;
         std::atomic_bool cancel{false};
+        std::string id;
         std::string fingerprint;
         std::string recipe;
         std::string voice_plan;
@@ -109,6 +141,7 @@ public:
         Clock::duration synthesis_time{};
         uint64_t timing_pcm_frames = 0;
         bool timing_recorded = false;
+        std::shared_ptr<const void> generation_pin;
         std::atomic<size_t> active_downloads{0};
         Clock::time_point ended{};
         ~Job() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
@@ -167,6 +200,15 @@ private:
         job.timing_recorded = true;
         std::optional<double> first_pcm_ms;
         if (job.first_pcm_at) first_pcm_ms = duration_ms(*job.first_pcm_at - job.created_at);
+        TimingAddonStages addons{
+            .prepared_text = job.prepared,
+            .adaptive_voice = !job.voice_plan.empty(),
+            .flashsr = job.flashsr,
+            .ogg_opus = job.ogg_opus,
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+            .emotion_pacing = static_cast<bool>(job.pacing || job.paragraph_pacing),
+#endif
+        };
         timings_->record(TimingEvent{
             .operation = TimingOperation::save,
             .queued = true,
@@ -179,6 +221,7 @@ private:
             .total_ms = duration_ms(ended - job.created_at),
             .pcm_frames = job.timing_pcm_frames,
             .sample_rate = job.rate,
+            .addons = addons,
         });
     }
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
@@ -228,16 +271,23 @@ private:
             bool ok = false;
             std::string_view failure = "stage_unavailable";
             std::array<Artifact,artifact_names.size()> artifacts;
+            std::optional<Artifact> timing_artifact;
             try {
                 auto& chapter = job->chapters.at(job->completed_chapters);
                 auto path = job->dir / std::to_string(chapter.id);
                 ChapterWriter writer(path,job->rate,job->ogg_opus);
+                const auto generation = sha256_hex_string(job->recipe + ":" + job->fingerprint + ":" + job->id).substr(0, 40);
+                writer.configure_timing(generation, job->prepared ? "utf16_prepared" : "utf16_original");
                 size_t rendered = 0;
                 constexpr uint64_t book_limit = 1024ULL * 1024 * 1024;
                 for (const auto& block : chapter.blocks) {
                     if (job->cancel) break;
                     writer.begin(block.id);
                     const auto block_start = job->pcm_bytes;
+                    std::size_t block_utf16_offset = 0;
+                    std::uint64_t seg_start_frame = 0;
+                    std::vector<TimedSpan> block_spans;
+                    bool all_segments_sentence = !block.segments.empty();
                     failure = "synthesis_failed";
                     PcmSink sink([&]{ return job->cancel.load(); }, [&](auto pcm){
                         if (timings_ && !pcm.empty()) {
@@ -253,6 +303,13 @@ private:
                         failure = "synthesis_failed";
                         job->pcm_bytes += pcm.size_bytes();
                         return true;
+                    }, [&](TimingSpan sp) {
+                        block_spans.push_back(TimedSpan{
+                            block_utf16_offset + sp.utf16_start,
+                            block_utf16_offset + sp.utf16_end,
+                            seg_start_frame + sp.start_frame,
+                            seg_start_frame + sp.end_frame,
+                        });
                     });
                     bool complete = true;
                     auto speed=static_cast<float>(job->speed);
@@ -272,15 +329,21 @@ private:
 #endif
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
                     if(job->pacing) {
+                        all_segments_sentence = false;
                         failure="emotion_pacing_failed";
                         job->pacing->render(chapter.id,block.id,[&]{return sink.cancelled();},
                                             [&](auto pcm){return sink.send(pcm);});
                     } else
 #endif
-                    for (const auto& segment : block.segments) {
+                    for (std::size_t si = 0; si < block.segments.size(); ++si) {
+                        const auto& segment = block.segments[si];
                         if (job->cancel) { complete = false; break; }
                         if (!segment.engine || segment.engine->rate()!=job->rate)
                             throw std::logic_error("incompatible segment engine");
+                        if (segment.engine->offline_timing_granularity() != "sentence") {
+                            all_segments_sentence = false;
+                        }
+                        seg_start_frame = (job->pcm_bytes - block_start) / 2;
                         const auto before=job->pcm_bytes;
                         const float seg_speed = segment.control.has_rate
                             ? effective_narration_speed(job->speed, segment.control)
@@ -304,19 +367,28 @@ private:
                                 break;
                             }
                         }
+                        block_utf16_offset += utf16_len_of_utf8(segment.text) + 1;
                     }
                     if (!complete || job->cancel) break;
                     if (job->pcm_bytes == block_start) {
                         failure = "no_speech";
                         break;
                     }
+                    const std::uint64_t speech_frames = (job->pcm_bytes - block_start) / 2;
+                    for (auto& sp : block_spans) {
+                        if (sp.end_frame > speech_frames) sp.end_frame = speech_frames;
+                    }
+                    const auto block_granularity = (all_segments_sentence && !block_spans.empty())
+                        ? TimingGranularity::sentence
+                        : TimingGranularity::block;
                     failure = "artifact_write_failed";
                     unsigned pause_bytes=job->rate*pause_ms/1000*2;
                     if (pause_bytes > book_limit-job->pcm_bytes) {
                         failure = "output_limit";
                         throw std::runtime_error("book_limit");
                     }
-                    writer.finish_block(pause_ms);
+                    writer.finish_block(pause_ms, block_granularity,
+                                        block_granularity == TimingGranularity::sentence ? std::move(block_spans) : std::vector<TimedSpan>{});
                     job->pcm_bytes += pause_bytes;
                     ++rendered;
                     std::lock_guard guard(mutex);
@@ -328,6 +400,9 @@ private:
                     const auto& names = artifact_names_for(job->ogg_opus);
                     for (size_t i=0;i<names.size();++i)
                         artifacts[i]=measure_artifact(path / names[i]);
+                    if (std::filesystem::exists(path / timing_sidecar_name)) {
+                        timing_artifact = measure_artifact(path / timing_sidecar_name);
+                    }
                     ok=true;
                 }
             } catch (...) {}
@@ -337,6 +412,7 @@ private:
             auto& chapter=job->chapters[job->completed_chapters];
             if (ok && !job->cancel) {
                 chapter.artifacts=std::move(artifacts);
+                chapter.timing_artifact=std::move(timing_artifact);
                 chapter.blocks.clear();
                 ++job->completed_chapters;
                 if (job->completed_chapters < job->chapters.size()) {
@@ -415,6 +491,10 @@ public:
     }
     const Engine& engine() const noexcept { return *engine_; }
     const std::shared_ptr<Engine>& engine_handle() const noexcept { return engine_; }
+    void set_engine(std::shared_ptr<Engine> next) {
+        std::lock_guard lock(mutex);
+        engine_ = std::move(next);
+    }
     // Caller holds mutex for all operations below.
     std::string create(std::vector<Chapter> chapters, bool book, double speed, bool prepared, std::string id, std::string fingerprint,
                        std::string recipe, std::string voice_plan, int rate, bool flashsr, bool ogg_opus = false
@@ -423,6 +503,7 @@ public:
                        std::shared_ptr<research::ParagraphPacing> paragraph_pacing={}
 #endif
                        ,std::string narration_controls_recipe = {}, std::string narration_controls_plan = {}
+                       ,std::shared_ptr<const void> generation_pin = {}
                        ) {
         const auto now = now_();
         purge_expired_locked(now);
@@ -431,6 +512,7 @@ public:
         if (id.empty()) id = root_.filename().string() + "-" + generation;
         auto job = std::make_shared<Job>();
         job->dir = root_ / generation;
+        job->id = id;
         job->fingerprint = std::move(fingerprint);
         job->recipe = std::move(recipe);
         job->voice_plan = std::move(voice_plan);
@@ -446,6 +528,7 @@ public:
         job->rate=rate;
         job->flashsr=flashsr;
         job->ogg_opus=ogg_opus;
+        job->generation_pin=std::move(generation_pin);
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
         job->pacing=std::move(pacing);
         job->paragraph_pacing=std::move(paragraph_pacing);
@@ -473,7 +556,33 @@ public:
         purge_expired_locked(now_());
         return jobs_.size();
     }
+    void purge_expired() {
+        std::lock_guard lock(mutex);
+        purge_expired_locked(now_());
+    }
     size_t queue_depth() const noexcept { return queue_.size(); }
+    void fill_runtime_state(TimingRuntimeState& state) {
+        purge_expired_locked(now_());
+        state.save_queue_depth = queue_.size();
+        state.active_save_jobs = jobs_.size();
+        state.max_save_jobs = 4;
+        state.rendering_save_jobs = 0;
+        state.spooled_bytes = 0;
+        for (const auto& [_, job] : jobs_) {
+            if (job->state == "rendering") ++state.rendering_save_jobs;
+            for (const auto& chapter : job->chapters) {
+                for (const auto& artifact : chapter.artifacts) state.spooled_bytes += artifact.bytes;
+            }
+        }
+        state.spool_enabled = true;
+        state.spool_writable = (::access(root_.c_str(), W_OK | X_OK) == 0);
+        std::error_code ec;
+        const auto space = std::filesystem::space(root_, ec);
+        if (!ec) {
+            state.spool_free_bytes = space.available;
+            state.spool_capacity_bytes = space.capacity;
+        }
+    }
     void erase(const std::string& id, const Handle& job) {
         job->cancel = true;
         if (job->state == "rendering") return;

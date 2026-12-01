@@ -21,6 +21,7 @@ namespace holos {
 struct Segment {
     std::string text;
     std::shared_ptr<Engine> engine;
+    NarrationControl control{};
 };
 struct Block { int id; std::vector<Segment> segments; };
 inline constexpr std::array<std::string_view,3> artifact_names{
@@ -128,6 +129,8 @@ public:
         std::string fingerprint;
         std::string recipe;
         std::string voice_plan;
+        std::string narration_controls_recipe;
+        std::string narration_controls_plan;
         std::string state = "queued";
         std::string_view failure;
         size_t done = 0, total = 0;
@@ -342,8 +345,11 @@ private:
                         }
                         seg_start_frame = (job->pcm_bytes - block_start) / 2;
                         const auto before=job->pcm_bytes;
-                        const auto result = job->prepared ? segment.engine->synthesize_prepared(segment.text,speed,sink)
-                                                          : segment.engine->synthesize(segment.text,speed,sink);
+                        const float seg_speed = segment.control.has_rate
+                            ? effective_narration_speed(job->speed, segment.control)
+                            : speed;
+                        const auto result = job->prepared ? segment.engine->synthesize_prepared(segment.text,seg_speed,sink)
+                                                          : segment.engine->synthesize(segment.text,seg_speed,sink);
                         if (result != EngineResult::completed) {
                             complete = false;
                             break;
@@ -352,6 +358,14 @@ private:
                             failure = "no_speech";
                             complete = false;
                             break;
+                        }
+                        if (segment.control.has_break_ms && segment.control.break_ms > 0 && job->pcm_bytes > before) {
+                            if (!emit_narration_break(segment.control.break_ms, job->rate,
+                                                      [&](auto pcm) { return sink.send(pcm); },
+                                                      [&] { return sink.cancelled(); })) {
+                                complete = false;
+                                break;
+                            }
                         }
                         block_utf16_offset += utf16_len_of_utf8(segment.text) + 1;
                     }
@@ -488,6 +502,7 @@ public:
                        ,std::shared_ptr<research::PacingJob> pacing={},
                        std::shared_ptr<research::ParagraphPacing> paragraph_pacing={}
 #endif
+                       ,std::string narration_controls_recipe = {}, std::string narration_controls_plan = {}
                        ,std::shared_ptr<const void> generation_pin = {}
                        ) {
         const auto now = now_();
@@ -501,6 +516,8 @@ public:
         job->fingerprint = std::move(fingerprint);
         job->recipe = std::move(recipe);
         job->voice_plan = std::move(voice_plan);
+        job->narration_controls_recipe = std::move(narration_controls_recipe);
+        job->narration_controls_plan = std::move(narration_controls_plan);
         std::error_code dir_ec;
         if (!std::filesystem::create_directory(job->dir, dir_ec) || dir_ec) {
             throw JobSpoolError("job_spool_unavailable");

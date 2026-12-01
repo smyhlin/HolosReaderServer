@@ -326,6 +326,9 @@ struct PrivateVoiceUnavailable {};
 struct UnsupportedAudioAddon {};
 struct UnsupportedAudioFormat {};
 struct StaleRecipe {};
+struct UnsupportedNarrationControlsVersion {};
+struct UnsupportedNarrationControl {};
+struct InvalidNarrationControl {};
 using VoiceCatalog = std::vector<std::shared_ptr<Engine>>;
 constexpr std::string_view voice_plan_prefix = "holos-adaptive-voice-plan-v1\n";
 
@@ -413,6 +416,9 @@ public:
     int rate() const noexcept override { return 48000; }
     bool supports_prepared_text() const noexcept override { return source_->supports_prepared_text(); }
     bool valid_prepared_text(std::string_view text) const override { return source_->valid_prepared_text(text); }
+    NarrationControlSupport narration_control_support(bool is_live) const noexcept override {
+        return source_->narration_control_support(is_live);
+    }
     EngineResult synthesize(std::string_view,float,PcmSink&) override { return EngineResult::failed; }
     EngineResult synthesize_prepared(std::string_view text,float speed,PcmSink& sink) override {
         // Integer phase survives source chunk boundaries. Retain one previous
@@ -535,6 +541,87 @@ std::string plan_digest(const std::vector<Chapter>& chapters) {
     return sha256(bytes);
 }
 
+NarrationControl parse_narration_control(const nlohmann::json& obj, const Engine& engine, bool is_live) {
+    if (!obj.is_object() || obj.empty()) throw InvalidNarrationControl{};
+    const auto support = engine.narration_control_support(is_live);
+    NarrationControl control{};
+    control.active = true;
+    for (const auto& item : obj.items()) {
+        if (item.key() == "rate") {
+            if (!support.rate) throw UnsupportedNarrationControl{};
+            if (!item.value().is_number() || item.value().is_boolean()) throw InvalidNarrationControl{};
+            const double rate = item.value().get<double>();
+            if (!std::isfinite(rate) || rate < narration_rate_min || rate > narration_rate_max)
+                throw InvalidNarrationControl{};
+            control.has_rate = true;
+            control.rate_milli = static_cast<unsigned>(std::llround(rate * 1000.0));
+        } else if (item.key() == "breakMs") {
+            if (!support.break_ms) throw UnsupportedNarrationControl{};
+            if (!item.value().is_number_integer() || item.value().is_boolean()) throw InvalidNarrationControl{};
+            const auto ms = item.value().get<std::int64_t>();
+            if (ms < 0 || ms > static_cast<std::int64_t>(narration_break_max_ms))
+                throw InvalidNarrationControl{};
+            control.has_break_ms = true;
+            control.break_ms = static_cast<unsigned>(ms);
+        } else {
+            throw UnsupportedNarrationControl{};
+        }
+    }
+    return control;
+}
+
+std::string narration_controls_plan_digest(const std::vector<Chapter>& chapters) {
+    std::string bytes(narration_controls_plan_prefix);
+    for (const auto& chapter : chapters) {
+        for (const auto& block : chapter.blocks) {
+            const auto prefix = std::to_string(chapter.id) + '\t' + std::to_string(block.id) + '\t';
+            for (std::size_t i = 0; i < block.segments.size(); ++i) {
+                const auto& ctrl = block.segments[i].control;
+                bytes += prefix + std::to_string(i) + '\t';
+                bytes += ctrl.has_rate ? std::to_string(ctrl.rate_milli) : "default";
+                bytes += '\t' + std::to_string(ctrl.has_break_ms ? ctrl.break_ms : 0u) + '\n';
+            }
+        }
+    }
+    return sha256(bytes);
+}
+
+nlohmann::json narration_controls_descriptor(const Engine& engine, bool is_live) {
+    const auto support = engine.narration_control_support(is_live);
+    nlohmann::json supported = nlohmann::json::array();
+    nlohmann::json bounds = nlohmann::json::object();
+    if (support.rate) {
+        supported.push_back("rate");
+        bounds["rate"] = {
+            {"min", narration_rate_min},
+            {"max", narration_rate_max},
+            {"mode", "relative_multiplier"},
+            {"effectiveSpeedMin", narration_effective_speed_min},
+            {"effectiveSpeedMax", narration_effective_speed_max}
+        };
+    }
+    if (support.break_ms) {
+        supported.push_back("breakMs");
+        bounds["breakMs"] = {
+            {"min", 0},
+            {"max", narration_break_max_ms},
+            {"position", "after"}
+        };
+    }
+    return nlohmann::json{
+        {"version", narration_controls_version},
+        {"recipe", narration_controls_recipe},
+        {"optIn", true},
+        {"representation", "structured_json"},
+        {"source", "explicit_authored"},
+        {"distinctFromAutomaticEmotion", true},
+        {"precedence", "explicit_over_automatic"},
+        {"operation", is_live ? "live" : "offline"},
+        {"supported", std::move(supported)},
+        {"bounds", std::move(bounds)}
+    };
+}
+
 struct Payload {
     std::string text;
     float speed;
@@ -542,6 +629,7 @@ struct Payload {
     bool adaptive;
     bool flashsr;
     bool ogg_opus;
+    NarrationControl narration_control;
     std::shared_ptr<Engine> engine;
 };
 
@@ -599,11 +687,14 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
                       const VoiceCatalog& adaptive_flash,const VoiceCatalog& mixed,const VoiceCatalog& mixed_flash,
                       const PrivateProfiles& private_voices) {
     using json = nlohmann::json;
-    std::set<std::string> keys;
+    std::vector<std::set<std::string>> keys;
     auto object = json::parse(raw, [&](int depth, json::parse_event_t event, json& value) {
+        using E = json::parse_event_t;
         if (depth > 4) throw InvalidPayload{};
-        if (event == json::parse_event_t::key && !keys.insert(value.get<std::string>()).second)
+        if (event == E::object_start) keys.emplace_back();
+        if (event == E::key && !keys.back().insert(value.get<std::string>()).second)
             throw InvalidPayload{};
+        if (event == E::object_end) keys.pop_back();
         return true;
     });
     if (!object.is_object() || !object.contains("text") || !object["text"].is_string())
@@ -611,7 +702,8 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
     for (const auto& item : object.items()) {
         if (item.key()!="text" && item.key()!="voice" && item.key()!="speed" && item.key()!="textMode" &&
             item.key()!="adaptiveVoiceVersion" && item.key()!="recipe" && item.key()!="audioAddonVersion" &&
-            item.key()!="audioAddons" && item.key()!="audioFormat") throw InvalidPayload{};
+            item.key()!="audioAddons" && item.key()!="audioFormat" &&
+            item.key()!="narrationControlsVersion" && item.key()!="narrationControl") throw InvalidPayload{};
     }
     double speed = 1.0;
     if (object.contains("speed")) {
@@ -661,9 +753,22 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
             throw UnsupportedAudioFormat{};
         }
     }
+    NarrationControl narration_control{};
+    const bool has_nc_version = object.contains("narrationControlsVersion");
+    const bool has_nc_body = object.contains("narrationControl");
+    if (has_nc_version || has_nc_body) {
+        if (!has_nc_version || !has_nc_body) throw InvalidNarrationControl{};
+        const auto& ver = object.at("narrationControlsVersion");
+        if (!ver.is_number_integer() || ver.is_boolean() || ver.get<int>() != narration_controls_version)
+            throw UnsupportedNarrationControlsVersion{};
+        narration_control = parse_narration_control(object.at("narrationControl"), *engine, true);
+    }
     const auto prepared=parse_text_mode(object,*engine);
-    return {checked_text(object["text"].get<std::string>(),*engine,prepared),static_cast<float>(speed),
-            prepared,adaptive,flashsr,ogg_opus,std::move(engine)};
+    const float effective_speed = narration_control.active
+        ? effective_narration_speed(speed, narration_control)
+        : static_cast<float>(speed);
+    return {checked_text(object["text"].get<std::string>(),*engine,prepared),effective_speed,
+            prepared,adaptive,flashsr,ogg_opus,narration_control,std::move(engine)};
 }
 
 constexpr std::string_view pcm_header =
@@ -888,6 +993,12 @@ struct GatewayState {
         if (job.ogg_opus) {
             receipt["audioFormat"]="ogg_opus";
         }
+        if (!job.narration_controls_plan.empty()) {
+            receipt["narrationControlsVersion"]=narration_controls_version;
+            receipt["narrationControlsRecipe"]=job.narration_controls_recipe;
+            receipt["narrationControlsPlanSha256"]=job.narration_controls_plan;
+            receipt["narrationControlsSource"]="explicit_authored";
+        }
     }
 
     static nlohmann::json submit_receipt(std::string_view id,const Jobs::Job& job) {
@@ -929,10 +1040,11 @@ struct GatewayState {
             std::vector<Chapter> chapters;
             bool book=false;
             bool prepared=false;
-            bool adaptive=false, flashsr=false, ogg_opus=false;
+            bool adaptive=false, flashsr=false, ogg_opus=false, narration_controls=false;
             const auto active_gen = profiles->active();
             auto job_engine = active_gen->offline ? active_gen->offline : jobs->engine_handle();
             std::string recipe(job_engine->recipe()), voice_plan;
+            std::string narration_controls_rec, narration_controls_plan;
             double speed=1.0;
             EngineHandle selected_job_voice;
             const VoiceCatalog* job_catalog=nullptr;
@@ -978,13 +1090,28 @@ struct GatewayState {
                         recipe=job_engine->recipe();
                     }
                     const bool has_audio_format = config.contains("audioFormat");
+                    const bool has_nc_version = config.contains("narrationControlsVersion");
+                    const bool has_nc_recipe = config.contains("narrationControlsRecipe");
                     if (!config.is_object() || config.size()!=2+static_cast<size_t>(config.contains("textMode"))+
-                        static_cast<size_t>(adaptive)+2*static_cast<size_t>(flashsr)+static_cast<size_t>(has_audio_format)
+                        static_cast<size_t>(adaptive)+2*static_cast<size_t>(flashsr)+static_cast<size_t>(has_audio_format)+
+                        static_cast<size_t>(has_nc_version)+static_cast<size_t>(has_nc_recipe)
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
                         +static_cast<size_t>(config.contains("emotionPacingRecipe"))
 #endif
                         || !config.at("recipe").is_string() || !config.at("speed").is_number())
                         throw InvalidPayload{};
+                    if (has_nc_version) {
+                        const auto& ver = config.at("narrationControlsVersion");
+                        if (!ver.is_number_integer() || ver.is_boolean() || ver.get<int>() != narration_controls_version)
+                            throw UnsupportedNarrationControlsVersion{};
+                        narration_controls = true;
+                    }
+                    if (has_nc_recipe) {
+                        if (!narration_controls || !config.at("narrationControlsRecipe").is_string())
+                            throw InvalidNarrationControl{};
+                        if (config.at("narrationControlsRecipe").get<std::string_view>() != narration_controls_recipe)
+                            throw StaleRecipe{};
+                    }
                     if (has_audio_format) {
                         if (!config.at("audioFormat").is_string()) throw UnsupportedAudioFormat{};
                         const auto fmt = config.at("audioFormat").get<std::string_view>();
@@ -1045,11 +1172,16 @@ struct GatewayState {
                     if (!list.is_array() || list.empty() || list.size()>1024) throw InvalidPayload{};
                     Chapter chapter{id,{}};
                     for (const auto& row:list) {
-                        if (!row.is_object() || row.size()!=2) throw InvalidPayload{};
+                        if (!row.is_object()) throw InvalidPayload{};
+                        const bool row_has_nc = row.contains("narrationControl");
+                        if (row_has_nc && (!narration_controls || !row.contains("text")))
+                            throw InvalidNarrationControl{};
+                        if (row.size() != 2 + static_cast<size_t>(row_has_nc)) throw InvalidPayload{};
                         auto block_id=parse_id(row);
                         if (!chapter.blocks.empty() && block_id<=chapter.blocks.back().id) throw InvalidPayload{};
                         Block block{block_id,{}};
-                        auto add_segment=[&](const Json& text,const std::shared_ptr<Engine>& selected) {
+                        auto add_segment=[&](const Json& text,const std::shared_ptr<Engine>& selected,
+                                             NarrationControl control={}) {
                             if (adaptive) {
                                 if (!selected_job_voice) selected_job_voice=selected;
                                 if (selected->rate()!=selected_job_voice->rate() ||
@@ -1057,22 +1189,37 @@ struct GatewayState {
                                      selected->model_id()!=selected_job_voice->model_id()))
                                     throw UnsupportedAdaptiveVoice{};
                             }
-                            block.segments.push_back({checked_text(text.get<std::string>(),*selected,prepared),selected});
+                            block.segments.push_back({checked_text(text.get<std::string>(),*selected,prepared),selected,control});
                         };
                         if (row.contains("text")) {
                             if (adaptive) throw InvalidPayload{};
-                            add_segment(row.at("text"),job_engine);
+                            NarrationControl control{};
+                            if (row_has_nc) control = parse_narration_control(row.at("narrationControl"), *job_engine, false);
+                            add_segment(row.at("text"),job_engine,control);
                         } else {
                             const auto& segments=row.at("segments");
                             if (!segments.is_array() || segments.empty() || segments.size()>16) throw InvalidPayload{};
                             for (const auto& segment:segments) {
                                 if (adaptive) {
-                                    if (!segment.is_object() || segment.size()!=3) throw InvalidPayload{};
+                                    if (!segment.is_object()) throw InvalidPayload{};
+                                    const bool seg_has_nc = segment.contains("narrationControl");
+                                    if (seg_has_nc && !narration_controls) throw InvalidNarrationControl{};
+                                    if (segment.size() != 3 + static_cast<size_t>(seg_has_nc)) throw InvalidPayload{};
                                     const auto selected=private_job_catalog
                                         ? select_voice(segment,*job_catalog,{},*private_job_catalog)
                                         : select_voice(segment,*job_catalog);
-                                    add_segment(segment.at("text"),selected);
-                                } else add_segment(segment,job_engine);
+                                    NarrationControl control{};
+                                    if (seg_has_nc) control = parse_narration_control(segment.at("narrationControl"), *selected, false);
+                                    add_segment(segment.at("text"),selected,control);
+                                } else if (segment.is_object()) {
+                                    if (!narration_controls || segment.size() != 2 ||
+                                        !segment.contains("text") || !segment.contains("narrationControl"))
+                                        throw InvalidNarrationControl{};
+                                    const auto control = parse_narration_control(segment.at("narrationControl"), *job_engine, false);
+                                    add_segment(segment.at("text"),job_engine,control);
+                                } else {
+                                    add_segment(segment,job_engine);
+                                }
                             }
                         }
                         chapter.blocks.push_back(std::move(block));
@@ -1093,6 +1240,10 @@ struct GatewayState {
                     add_chapter(0,j.at("blocks"));
                 }
                 if (adaptive) voice_plan=plan_digest(chapters);
+                if (narration_controls) {
+                    narration_controls_plan = narration_controls_plan_digest(chapters);
+                    narration_controls_rec = std::string(narration_controls_recipe) + "-" + narration_controls_plan.substr(0, 16);
+                }
                 const int effective_rate = (selected_job_voice ? selected_job_voice : job_engine)->rate();
                 if (ogg_opus && effective_rate != 24000 && effective_rate != 48000) throw UnsupportedAudioFormat{};
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
@@ -1105,6 +1256,9 @@ struct GatewayState {
         catch (const UnsupportedAudioFormat&) { return wire.error(422,"unsupported_audio_format"); }
               catch (const StaleRecipe&) { return wire.error(412,"recipe_changed"); }
               catch (const InvalidPreparedText&) { return wire.error(422,"invalid_prepared_text"); }
+              catch (const UnsupportedNarrationControlsVersion&) { return wire.error(400,"unsupported_narration_controls_version"); }
+              catch (const UnsupportedNarrationControl&) { return wire.error(400,"unsupported_narration_control"); }
+              catch (const InvalidNarrationControl&) { return wire.error(400,"invalid_narration_control"); }
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
               catch (const research::BlockError& e) {
                 auto code=std::string_view(e.what());
@@ -1125,6 +1279,7 @@ struct GatewayState {
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
                                     ,std::move(pacing),std::move(paragraph_pacing)
 #endif
+                                    ,std::move(narration_controls_rec),std::move(narration_controls_plan)
                                     ,active_gen
                                     );
                     if (!id.empty()) job=jobs->lookup(id);
@@ -1485,6 +1640,7 @@ struct GatewayState {
                 const auto offline_gran = parse_timing_granularity(selected.offline_timing_granularity())
                     .value_or(TimingGranularity::block);
                 descriptor["timing"] = to_json(default_timing_capability(is_live, offline_gran));
+                descriptor["narrationControls"] = narration_controls_descriptor(selected, is_live);
 #ifdef HOLOS_OGG_OPUS
                 if (selected.rate() == 24000 || selected.rate() == 48000) {
                     descriptor["audioFormats"] = {"pcm_s16le", "ogg_opus"};
@@ -1666,6 +1822,9 @@ struct GatewayState {
         catch (const UnsupportedAudioFormat&) { return wire.error(422,"unsupported_audio_format"); }
         catch (const StaleRecipe&) { return wire.error(412,"recipe_changed"); }
         catch (const InvalidPreparedText&) { return wire.error(422,"invalid_prepared_text"); }
+        catch (const UnsupportedNarrationControlsVersion&) { return wire.error(400,"unsupported_narration_controls_version"); }
+        catch (const UnsupportedNarrationControl&) { return wire.error(400,"unsupported_narration_control"); }
+        catch (const InvalidNarrationControl&) { return wire.error(400,"invalid_narration_control"); }
         catch (...) { return wire.error(400,"invalid_synthesis_request"); }
         const auto accepted_at = timings ? clock_type::now() : clock_type::time_point{};
         if (running.test_and_set(std::memory_order_acquire)) {
@@ -1753,6 +1912,8 @@ struct GatewayState {
                         header.insert(header.size()-2,"X-Holos-Audio-Addons: "+std::string(flashsr_addon_id)+"\r\n");
                     if (parsed->prepared)
                         header.insert(header.size()-2,"X-Holos-Text-Mode: "+std::string(prepared_text_mode)+"\r\n");
+                    if (parsed->narration_control.active)
+                        header.insert(header.size()-2,"X-Holos-Narration-Controls-Recipe: "+live_narration_control_recipe(parsed->narration_control)+"\r\n");
                     if (!wire.write(header)) { write_failed = true; failed = true; return false; }
                 }
 #ifdef HOLOS_OGG_OPUS
@@ -1779,6 +1940,15 @@ struct GatewayState {
             if (!sink.cancelled()) {
                 result = parsed->prepared ? parsed->engine->synthesize_prepared(parsed->text,parsed->speed,sink)
                                           : parsed->engine->synthesize(parsed->text,parsed->speed,sink);
+                if (result == EngineResult::completed && started && !failed &&
+                    parsed->narration_control.active && parsed->narration_control.has_break_ms &&
+                    parsed->narration_control.break_ms > 0) {
+                    if (!emit_narration_break(parsed->narration_control.break_ms, parsed->engine->rate(),
+                                              [&](auto pcm) { return sink.send(pcm); },
+                                              [&] { return sink.cancelled(); })) {
+                        result = sink.cancelled() ? EngineResult::cancelled : EngineResult::failed;
+                    }
+                }
             }
         } catch (...) {
             // An adapter exception may contain book text; never log it.

@@ -90,6 +90,12 @@ int main(int argc, char** argv) {
         require(ipa("(ей),") == "(ei̯),", "parenthesized diphthong failed coda rule");
         require(ipa("(бі́),") == "(ˈbʲi),", "parenthesized stressed rank misplaced stress");
         require(ipa("(е́с)") == "(ˈɛs)", "parenthesized rank failed outer punct strip");
+        // Apostrophe variant IPA parity with Reader UkrainianIpa.kt (#228 / Server #37)
+        require(ipa("П'ять м’ятних обʼєктів на подвір'ї.") ==
+                "pjɐtʲ mjɐtnɪx ɔbjektʲiu̯ nɐ pɔdʲʋʲirji.",
+                "typographic apostrophe variants must keep preceding consonant hard");
+        require(ipa(spell_literal_digits("5 9")) == "pjɐtʲ ˈdɛʋjɐtʲ",
+                "spell_literal_digits apostrophes must not palatalize preceding consonant");
 
         // Clause-aware boundary planner & combining-mark exclusion
         const std::string long_unstressed =

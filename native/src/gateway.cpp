@@ -1,4 +1,5 @@
 #include "holos/gateway.hpp"
+#include "holos/opds_catalog.hpp"
 #include "opus_ogg.hpp"
 #include "holos/voice_enrollment.hpp"
 #ifdef HOLOS_CONTEXTUAL_STRESS
@@ -18,6 +19,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -257,6 +259,62 @@ bool authorized(const Request& request, const Auth& expected) {
         return false;
     Auth padded{};
     std::memcpy(padded.data(), supplied.data(), supplied.size());
+    return CRYPTO_memcmp(padded.data(), expected.data(), padded.size()) == 0;
+}
+
+bool is_opds_path(std::string_view raw_path) {
+    const auto q = raw_path.find('?');
+    const auto p = (q == std::string_view::npos) ? raw_path : raw_path.substr(0, q);
+    return p == "/v1/opds" || p.starts_with("/v1/opds/");
+}
+
+std::optional<std::string> decode_base64_strict(std::string_view input) {
+    if (input.empty() || input.size() > 512 || (input.size() % 4) != 0) return std::nullopt;
+    auto val = [](unsigned char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    std::string out;
+    out.reserve((input.size() / 4) * 3);
+    for (std::size_t i = 0; i < input.size(); i += 4) {
+        const int a = val(static_cast<unsigned char>(input[i]));
+        const int b = val(static_cast<unsigned char>(input[i + 1]));
+        const bool pad2 = (input[i + 2] == '=');
+        const bool pad3 = (input[i + 3] == '=');
+        if (a < 0 || b < 0 || (pad2 && !pad3)) return std::nullopt;
+        if ((pad2 || pad3) && i + 4 != input.size()) return std::nullopt;
+        const int c = pad2 ? 0 : val(static_cast<unsigned char>(input[i + 2]));
+        const int d = pad3 ? 0 : val(static_cast<unsigned char>(input[i + 3]));
+        if (c < 0 || d < 0) return std::nullopt;
+        const std::uint32_t triple = (static_cast<std::uint32_t>(a) << 18) |
+                                     (static_cast<std::uint32_t>(b) << 12) |
+                                     (static_cast<std::uint32_t>(c) << 6) |
+                                     static_cast<std::uint32_t>(d);
+        out.push_back(static_cast<char>((triple >> 16) & 0xff));
+        if (!pad2) out.push_back(static_cast<char>((triple >> 8) & 0xff));
+        if (!pad3) out.push_back(static_cast<char>(triple & 0xff));
+    }
+    return out;
+}
+
+bool authorized_opds(const Request& request, const Auth& expected) {
+    if (authorized(request, expected)) return true;
+    auto [count, supplied] = request.header("authorization");
+    if (count != 1 || supplied.size() <= 6 || supplied.find('\0') != std::string_view::npos) return false;
+    if (!iequals(supplied.substr(0, 6), "Basic ")) return false;
+    const auto decoded = decode_base64_strict(supplied.substr(6));
+    if (!decoded || decoded->find('\0') != std::string::npos) return false;
+    const auto colon = decoded->find(':');
+    if (colon == std::string::npos) return false;
+    const std::string_view password = std::string_view(*decoded).substr(colon + 1);
+    if (password.empty() || 7 + password.size() > expected.size()) return false;
+    Auth padded{};
+    std::memcpy(padded.data(), "Bearer ", 7);
+    std::memcpy(padded.data() + 7, password.data(), password.size());
     return CRYPTO_memcmp(padded.data(), expected.data(), padded.size()) == 0;
 }
 
@@ -691,6 +749,94 @@ struct GatewayState {
 
     static nlohmann::json private_voice_descriptor(const PrivateVoice& voice) {
         return {{"id",voice.id},{"model","holos-tts"}};
+    }
+
+    void opds_request(const Request& request, const Connection& wire) {
+        if (!addons.opds_catalog) return wire.error(404, "not_found");
+        if (request.method != "GET") return wire.error(404, "not_found");
+        const auto qpos = request.path.find('?');
+        const auto path = (qpos == std::string_view::npos) ? request.path : request.path.substr(0, qpos);
+        const auto query = (qpos == std::string_view::npos) ? std::string_view{} : request.path.substr(qpos + 1);
+
+        if (path == "/v1/opds" || path == "/v1/opds/" || path == "/v1/opds/catalog.xml") {
+            std::size_t page = 1;
+            std::size_t page_size = OpdsCatalog::kDefaultPageSize;
+            std::size_t pos = 0;
+            while (pos < query.size()) {
+                const auto amp = query.find('&', pos);
+                const auto param = (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+                if (!param.empty()) {
+                    const auto eq = param.find('=');
+                    if (eq == std::string_view::npos) return wire.error(400, "invalid_opds_query");
+                    const auto k = param.substr(0, eq);
+                    const auto v = param.substr(eq + 1);
+                    if (k == "page" || k == "page_size") {
+                        unsigned parsed = 0;
+                        if (!decimal(v, parsed, 6) || parsed == 0) return wire.error(400, "invalid_opds_query");
+                        if (k == "page") {
+                            if (parsed > 100000) return wire.error(400, "invalid_opds_query");
+                            page = parsed;
+                        } else {
+                            if (parsed > OpdsCatalog::kMaxPageSize) return wire.error(400, "invalid_opds_query");
+                            page_size = parsed;
+                        }
+                    }
+                }
+                if (amp == std::string_view::npos) break;
+                pos = amp + 1;
+            }
+            const std::string xml = addons.opds_catalog->render_feed(page, page_size);
+            std::string header = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
+                                 "Content-Type: application/atom+xml;profile=opds-catalog;kind=acquisition;charset=utf-8\r\n"
+                                 "Content-Length: " + std::to_string(xml.size()) + "\r\n\r\n";
+            if (wire.write(header)) wire.write(xml);
+            return;
+        }
+
+        constexpr std::string_view books_prefix = "/v1/opds/books/";
+        if (path.starts_with(books_prefix) && query.empty()) {
+            const auto rest = path.substr(books_prefix.size());
+            const auto slash = rest.find('/');
+            if (slash == std::string_view::npos || rest.find('/', slash + 1) != std::string_view::npos)
+                return wire.error(404, "not_found");
+            const auto book_id = rest.substr(0, slash);
+            const auto action = rest.substr(slash + 1);
+            if (!OpdsCatalog::valid_book_id(book_id)) return wire.error(404, "not_found");
+
+            if (action == "cover") {
+                const auto cover = addons.opds_catalog->read_cover(book_id);
+                if (!cover) return wire.error(404, "not_found");
+                std::string header = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
+                                     "Content-Type: " + cover->mime_type + "\r\n"
+                                     "Content-Length: " + std::to_string(cover->bytes.size()) + "\r\n\r\n";
+                if (wire.write(header)) wire.write(cover->bytes);
+                return;
+            }
+            if (action == "download") {
+                const auto info = addons.opds_catalog->resolve_download(book_id);
+                if (!info) return wire.error(404, "not_found");
+                std::ifstream in(info->full_path, std::ios::binary);
+                if (!in) return wire.error(404, "not_found");
+                std::string header = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
+                                     "Content-Type: application/epub+zip\r\n"
+                                     "Content-Length: " + std::to_string(info->file_size) + "\r\n"
+                                     "Content-Disposition: attachment; filename=\"" + info->filename + "\"\r\n"
+                                     "X-Holos-Content-SHA256: " + info->sha256_hex + "\r\n\r\n";
+                if (!wire.write(header, false)) return;
+                std::array<char, 65536> buf{};
+                std::uint64_t remaining = info->file_size;
+                while (remaining > 0 && !stopped.load(std::memory_order_acquire)) {
+                    const auto want = static_cast<std::streamsize>(std::min<std::uint64_t>(buf.size(), remaining));
+                    in.read(buf.data(), want);
+                    const auto got = static_cast<std::size_t>(in.gcount());
+                    if (got == 0) break;
+                    if (!wire.write({buf.data(), got}, false)) break;
+                    remaining -= got;
+                }
+                return;
+            }
+        }
+        return wire.error(404, "not_found");
     }
 
     void private_voice_request(const Request& request, const Connection& wire) {
@@ -1253,6 +1399,22 @@ struct GatewayState {
             // Backend is a fixed implementation label, not request metadata.
             return wire.json(200, nlohmann::json{{"status","ready"},{"backend",engine->backend()}}.dump());
         }
+        if (is_opds_path(request.path)) {
+            if (auth && !authorized_opds(request, *auth)) {
+                if (!addons.opds_catalog)
+                    return wire.error(401, "unauthorized", "WWW-Authenticate: Bearer\r\n");
+                constexpr std::string_view auth_doc =
+                    R"({"error":"unauthorized","id":"urn:holos:opds:auth","title":"Holos Library","authentication":[{"type":"http://opds-spec.org/auth/basic"}]})";
+                std::string resp = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nCache-Control: no-store\r\n"
+                                   "Content-Type: application/opds-authentication+json\r\n"
+                                   "WWW-Authenticate: Bearer, Basic realm=\"Holos OPDS\"\r\n"
+                                   "Content-Length: " + std::to_string(auth_doc.size()) + "\r\n\r\n";
+                if (wire.write(resp)) wire.write(auth_doc);
+                return;
+            }
+            if (!addons.opds_catalog) return wire.error(404, "not_found");
+            return opds_request(request, wire);
+        }
         if (auth && !authorized(request, *auth))
             return wire.error(401, "unauthorized", "WWW-Authenticate: Bearer\r\n");
         if (request.path == "/v1/emotion-pacing-prepared" && request.method == "POST") {
@@ -1305,6 +1467,14 @@ struct GatewayState {
                 result["offline"]=describe(jobs->engine());
                 result["offline"].update(Json{{"cacheVersion",2},{"pauseMs",260},{"maxRequestBytes",2*1024*1024},
                                              {"maxChapters",256},{"maxBlocksPerChapter",1024},{"maxSegmentsPerBlock",16}});
+            }
+            if (addons.opds_catalog) {
+                result["opds"] = {
+                    {"version", 1},
+                    {"catalog", "/v1/opds/catalog.xml"},
+                    {"mediaType", "application/atom+xml;profile=opds-catalog;kind=acquisition"},
+                    {"readOnly", true}
+                };
             }
 #ifdef HOLOS_CONTEXTUAL_STRESS
             if (addons.contextual_stress) {

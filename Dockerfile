@@ -2,7 +2,7 @@
 # Python exists only in this build stage, to extract the pinned native ORT .so.
 FROM python:3.12-slim-trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake pkg-config curl ca-certificates libicu-dev libcurl4-openssl-dev libssl-dev libopus-dev libogg-dev \
+    build-essential cmake pkg-config curl ca-certificates libicu-dev libcurl4-openssl-dev libssl-dev zlib1g-dev libopus-dev libogg-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY native/tools/fetch_ort.sh native/tools/ort-headers.sha256 native/tools/ort-cpu.lock ./native/tools/

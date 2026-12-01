@@ -1,0 +1,783 @@
+#include "holos/opds_catalog.hpp"
+#include "holos/speech.hpp"
+
+#include <openssl/sha.h>
+#include <zlib.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <chrono>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <unordered_map>
+
+namespace holos {
+namespace {
+
+constexpr std::size_t kMaxZipEntries = 4096;
+constexpr std::size_t kMaxEocdSearch = 65536 + 22;
+
+std::string hex_prefix_sha256(std::string_view data, std::size_t hex_chars) {
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char*>(data.data()), data.size(), digest);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(hex_chars);
+    for (std::size_t i = 0; i < SHA256_DIGEST_LENGTH && out.size() < hex_chars; ++i) {
+        out.push_back(kHex[digest[i] >> 4]);
+        if (out.size() < hex_chars) out.push_back(kHex[digest[i] & 0x0f]);
+    }
+    return out;
+}
+
+std::string sha256_file_hex(const std::filesystem::path& path, std::uint64_t expected_size) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    std::array<char, 65536> buf{};
+    std::uint64_t total = 0;
+    while (in) {
+        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const auto got = static_cast<std::size_t>(in.gcount());
+        if (got == 0) break;
+        total += got;
+        if (total > expected_size) return {};
+        SHA256_Update(&ctx, buf.data(), got);
+    }
+    if (total != expected_size) return {};
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256_Final(digest, &ctx);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(SHA256_DIGEST_LENGTH * 2);
+    for (unsigned char b : digest) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0x0f]);
+    }
+    return out;
+}
+
+std::string to_lower_ascii(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return out;
+}
+
+std::string trim_ws(std::string_view s) {
+    std::size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
+    std::size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+    return std::string(s.substr(start, end - start));
+}
+
+bool has_epub_extension(const std::filesystem::path& p) {
+    return to_lower_ascii(p.extension().string()) == ".epub";
+}
+
+std::string sanitize_filename(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') out.push_back(static_cast<char>(c));
+        else if (c == ' ') out.push_back('_');
+    }
+    while (!out.empty() && out.front() == '.') out.erase(out.begin());
+    if (out.empty()) out = "book.epub";
+    if (to_lower_ascii(out).size() < 5 || to_lower_ascii(out).substr(out.size() - 5) != ".epub") out += ".epub";
+    if (out.size() > 128) out = out.substr(0, 123) + ".epub";
+    return out;
+}
+
+std::string format_rfc3339_utc(std::int64_t epoch_sec) {
+    std::time_t tt = static_cast<std::time_t>(epoch_sec > 0 ? epoch_sec : 0);
+    std::tm tm{};
+    gmtime_r(&tt, &tm);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
+    return std::string(buf);
+}
+
+std::string xml_escape(std::string_view input) {
+    std::string out;
+    out.reserve(input.size() + 16);
+    for (unsigned char c : input) {
+        if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') continue;
+        switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&apos;"; break;
+            default: out.push_back(static_cast<char>(c)); break;
+        }
+    }
+    return out;
+}
+void append_utf8(std::string& out, std::uint32_t cp) {
+    if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return;
+    if (cp < 0x80) out.push_back(static_cast<char>(cp));
+    else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+std::string xml_unescape(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        if (input[i] != '&') { out.push_back(input[i]); continue; }
+        const auto semi = input.find(';', i + 1);
+        if (semi == std::string_view::npos || semi - i > 16) { out.push_back(input[i]); continue; }
+        const auto ent = input.substr(i + 1, semi - i - 1);
+        if (ent == "amp") out.push_back('&');
+        else if (ent == "lt") out.push_back('<');
+        else if (ent == "gt") out.push_back('>');
+        else if (ent == "quot") out.push_back('"');
+        else if (ent == "apos") out.push_back('\'');
+        else if (ent.size() >= 2 && ent[0] == '#') {
+            std::uint32_t cp = 0;
+            int base = 10;
+            std::string_view num = ent.substr(1);
+            if (!num.empty() && (num[0] == 'x' || num[0] == 'X')) { base = 16; num.remove_prefix(1); }
+            const auto res = std::from_chars(num.data(), num.data() + num.size(), cp, base);
+            if (res.ec == std::errc{} && res.ptr == num.data() + num.size()) append_utf8(out, cp);
+        } else {
+            out.append(input.substr(i, semi - i + 1));
+        }
+        i = semi;
+    }
+    return out;
+}
+
+std::string percent_decode_path(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    auto hex_val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '%' && i + 2 < input.size()) {
+            const int hi = hex_val(input[i + 1]);
+            const int lo = hex_val(input[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(input[i]);
+    }
+    return out;
+}
+
+std::optional<std::string> normalize_zip_path(std::string_view base_dir, std::string_view rel) {
+    if (rel.empty() || rel.find('\0') != std::string_view::npos || rel.find('\\') != std::string_view::npos)
+        return std::nullopt;
+    const auto qpos = rel.find_first_of("?#");
+    if (qpos != std::string_view::npos) rel = rel.substr(0, qpos);
+    if (rel.empty()) return std::nullopt;
+    const std::string decoded = percent_decode_path(rel);
+    if (decoded.empty() || decoded.front() == '/' ||
+        decoded.find('\0') != std::string::npos || decoded.find('\\') != std::string::npos)
+        return std::nullopt;
+    std::string combined;
+    if (!base_dir.empty()) {
+        combined.assign(base_dir);
+        if (combined.back() != '/') combined.push_back('/');
+    }
+    combined += decoded;
+    std::vector<std::string_view> parts;
+    std::size_t pos = 0;
+    while (pos <= combined.size()) {
+        const auto slash = combined.find('/', pos);
+        const auto seg = (slash == std::string::npos)
+            ? std::string_view(combined).substr(pos)
+            : std::string_view(combined).substr(pos, slash - pos);
+        if (seg == "..") {
+            if (parts.empty()) return std::nullopt;
+            parts.pop_back();
+        } else if (!seg.empty() && seg != ".") {
+            parts.push_back(seg);
+        }
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
+    }
+    if (parts.empty()) return std::nullopt;
+    std::string normalized;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) normalized.push_back('/');
+        normalized.append(parts[i]);
+    }
+    return normalized;
+}
+
+std::string parent_zip_dir(std::string_view zip_path) {
+    const auto slash = zip_path.rfind('/');
+    return slash == std::string_view::npos ? std::string{} : std::string(zip_path.substr(0, slash));
+}
+
+struct ZipEntry {
+    std::uint16_t method = 0;
+    std::uint32_t compressed_size = 0;
+    std::uint32_t uncompressed_size = 0;
+    std::uint32_t local_header_offset = 0;
+};
+
+std::uint16_t rd16(const unsigned char* p) {
+    return static_cast<std::uint16_t>(p[0]) | (static_cast<std::uint16_t>(p[1]) << 8);
+}
+std::uint32_t rd32(const unsigned char* p) {
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+class BoundedZip {
+public:
+    bool open(const std::filesystem::path& path, std::uint64_t max_file_size) {
+        file_.open(path, std::ios::binary | std::ios::ate);
+        if (!file_) return false;
+        const auto end_pos = file_.tellg();
+        if (end_pos < 22) return false;
+        file_size_ = static_cast<std::uint64_t>(end_pos);
+        if (file_size_ > max_file_size) return false;
+        const std::size_t tail_len = static_cast<std::size_t>(std::min<std::uint64_t>(file_size_, kMaxEocdSearch));
+        std::vector<unsigned char> tail(tail_len);
+        file_.seekg(static_cast<std::streamoff>(file_size_ - tail_len));
+        file_.read(reinterpret_cast<char*>(tail.data()), static_cast<std::streamsize>(tail_len));
+        if (static_cast<std::size_t>(file_.gcount()) != tail_len) return false;
+        std::size_t eocd_pos = std::string::npos;
+        for (std::size_t i = tail_len - 22; ; --i) {
+            if (rd32(tail.data() + i) == 0x06054b50U) {
+                const std::uint16_t comment_len = rd16(tail.data() + i + 20);
+                if (i + 22 + comment_len == tail_len) { eocd_pos = i; break; }
+            }
+            if (i == 0) break;
+        }
+        if (eocd_pos == std::string::npos) return false;
+        const std::uint16_t entry_count = rd16(tail.data() + eocd_pos + 10);
+        const std::uint32_t cd_size = rd32(tail.data() + eocd_pos + 12);
+        const std::uint32_t cd_offset = rd32(tail.data() + eocd_pos + 16);
+        if (entry_count > kMaxZipEntries || static_cast<std::uint64_t>(cd_offset) + cd_size > file_size_ ||
+            cd_size > 16U * 1024 * 1024) return false;
+        std::vector<unsigned char> cd(cd_size);
+        file_.seekg(static_cast<std::streamoff>(cd_offset));
+        file_.read(reinterpret_cast<char*>(cd.data()), static_cast<std::streamsize>(cd_size));
+        if (static_cast<std::size_t>(file_.gcount()) != cd_size) return false;
+        std::size_t off = 0;
+        for (std::uint16_t i = 0; i < entry_count; ++i) {
+            if (off + 46 > cd_size || rd32(cd.data() + off) != 0x02014b50U) return false;
+            const std::uint16_t method = rd16(cd.data() + off + 10);
+            const std::uint32_t comp_size = rd32(cd.data() + off + 20);
+            const std::uint32_t uncomp_size = rd32(cd.data() + off + 24);
+            const std::uint16_t name_len = rd16(cd.data() + off + 28);
+            const std::uint16_t extra_len = rd16(cd.data() + off + 30);
+            const std::uint16_t comment_len = rd16(cd.data() + off + 32);
+            const std::uint32_t local_off = rd32(cd.data() + off + 42);
+            if (off + 46 + name_len + extra_len + comment_len > cd_size) return false;
+            std::string name(reinterpret_cast<const char*>(cd.data() + off + 46), name_len);
+            if (const auto norm = normalize_zip_path({}, name))
+                entries_[*norm] = ZipEntry{method, comp_size, uncomp_size, local_off};
+            off += 46 + name_len + extra_len + comment_len;
+        }
+        return true;
+    }
+
+    std::optional<std::string> read_entry(std::string_view name, std::size_t max_bytes) {
+        const auto it = entries_.find(std::string(name));
+        if (it == entries_.end()) return std::nullopt;
+        const ZipEntry& e = it->second;
+        if (e.uncompressed_size > max_bytes || e.compressed_size > max_bytes + 65536) return std::nullopt;
+        if (static_cast<std::uint64_t>(e.local_header_offset) + 30 > file_size_) return std::nullopt;
+        unsigned char lfh[30];
+        file_.seekg(static_cast<std::streamoff>(e.local_header_offset));
+        file_.read(reinterpret_cast<char*>(lfh), sizeof(lfh));
+        if (file_.gcount() != sizeof(lfh) || rd32(lfh) != 0x04034b50U) return std::nullopt;
+        const std::uint64_t data_offset =
+            static_cast<std::uint64_t>(e.local_header_offset) + 30 + rd16(lfh + 26) + rd16(lfh + 28);
+        if (data_offset + e.compressed_size > file_size_) return std::nullopt;
+        std::string comp(e.compressed_size, '\0');
+        file_.seekg(static_cast<std::streamoff>(data_offset));
+        file_.read(comp.data(), static_cast<std::streamsize>(e.compressed_size));
+        if (static_cast<std::size_t>(file_.gcount()) != e.compressed_size) return std::nullopt;
+        if (e.method == 0) return comp.size() > max_bytes ? std::nullopt : std::optional<std::string>(std::move(comp));
+        if (e.method != 8) return std::nullopt;
+        z_stream zs{};
+        if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return std::nullopt;
+        struct InflateGuard { z_stream* s; ~InflateGuard() { inflateEnd(s); } } guard{&zs};
+        zs.next_in = reinterpret_cast<Bytef*>(comp.data());
+        zs.avail_in = static_cast<uInt>(comp.size());
+        std::string out;
+        out.reserve(std::min<std::size_t>(e.uncompressed_size, max_bytes));
+        std::array<unsigned char, 16384> chunk{};
+        int rc = Z_OK;
+        while (rc != Z_STREAM_END) {
+            zs.next_out = chunk.data();
+            zs.avail_out = static_cast<uInt>(chunk.size());
+            rc = inflate(&zs, Z_NO_FLUSH);
+            if (rc != Z_OK && rc != Z_STREAM_END) return std::nullopt;
+            const std::size_t produced = chunk.size() - zs.avail_out;
+            if (out.size() + produced > max_bytes) return std::nullopt;
+            out.append(reinterpret_cast<const char*>(chunk.data()), produced);
+            if (rc == Z_OK && zs.avail_in == 0 && produced == 0) return std::nullopt;
+        }
+        return out;
+    }
+
+private:
+    std::ifstream file_;
+    std::uint64_t file_size_ = 0;
+    std::unordered_map<std::string, ZipEntry> entries_;
+};
+std::string local_tag_name(std::string_view raw) {
+    const auto colon = raw.rfind(':');
+    return to_lower_ascii(colon == std::string_view::npos ? raw : raw.substr(colon + 1));
+}
+
+struct XmlAttrs {
+    std::unordered_map<std::string, std::string> map;
+    std::string get(std::string_view key) const {
+        const auto it = map.find(to_lower_ascii(key));
+        return it == map.end() ? std::string{} : it->second;
+    }
+};
+
+XmlAttrs parse_attrs(std::string_view s) {
+    XmlAttrs attrs;
+    std::size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        if (i >= s.size() || s[i] == '/' || s[i] == '>') break;
+        const std::size_t kstart = i;
+        while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i])) &&
+               s[i] != '=' && s[i] != '/' && s[i] != '>') ++i;
+        const std::string key = local_tag_name(s.substr(kstart, i - kstart));
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        if (i >= s.size() || s[i] != '=') continue;
+        ++i;
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        if (i >= s.size() || (s[i] != '"' && s[i] != '\'')) continue;
+        const char quote = s[i++];
+        const std::size_t vstart = i;
+        while (i < s.size() && s[i] != quote) ++i;
+        if (i >= s.size()) break;
+        if (!key.empty()) attrs.map[key] = xml_unescape(s.substr(vstart, i - vstart));
+        ++i;
+    }
+    return attrs;
+}
+
+struct XmlElement {
+    std::string name;
+    XmlAttrs attrs;
+    std::string text;
+};
+
+std::vector<XmlElement> scan_xml_elements(std::string_view xml) {
+    std::vector<XmlElement> result;
+    std::size_t i = 0;
+    while (i < xml.size()) {
+        const auto lt = xml.find('<', i);
+        if (lt == std::string_view::npos) break;
+        if (xml.substr(lt, 4) == "<!--") {
+            const auto end = xml.find("-->", lt + 4);
+            if (end == std::string_view::npos) break;
+            i = end + 3;
+            continue;
+        }
+        if (xml.substr(lt, 9) == "<![CDATA[") {
+            const auto end = xml.find("]]>", lt + 9);
+            if (end == std::string_view::npos) break;
+            i = end + 3;
+            continue;
+        }
+        if (lt + 1 < xml.size() && (xml[lt + 1] == '?' || xml[lt + 1] == '!' || xml[lt + 1] == '/')) {
+            const auto gt = xml.find('>', lt + 2);
+            if (gt == std::string_view::npos) break;
+            i = gt + 1;
+            continue;
+        }
+        std::size_t p = lt + 1;
+        char quote = 0;
+        while (p < xml.size()) {
+            const char c = xml[p];
+            if (quote) { if (c == quote) quote = 0; }
+            else { if (c == '"' || c == '\'') quote = c; else if (c == '>') break; }
+            ++p;
+        }
+        if (p >= xml.size()) break;
+        std::string_view inside = xml.substr(lt + 1, p - (lt + 1));
+        const bool self_closing = !inside.empty() && inside.back() == '/';
+        if (self_closing) inside.remove_suffix(1);
+        std::size_t nend = 0;
+        while (nend < inside.size() && !std::isspace(static_cast<unsigned char>(inside[nend]))) ++nend;
+        const std::string lname = local_tag_name(inside.substr(0, nend));
+        XmlAttrs attrs = parse_attrs(inside.substr(nend));
+        std::string text;
+        if (!self_closing &&
+            (lname == "title" || lname == "creator" || lname == "language" ||
+             lname == "identifier" || lname == "description" || lname == "meta")) {
+            std::size_t scan = p + 1;
+            while (scan < xml.size()) {
+                const auto next_lt = xml.find('<', scan);
+                if (next_lt == std::string_view::npos) break;
+                text.append(xml.substr(scan, next_lt - scan));
+                if (xml.substr(next_lt, 9) == "<![CDATA[") {
+                    const auto cend = xml.find("]]>", next_lt + 9);
+                    if (cend == std::string_view::npos) break;
+                    text.append(xml.substr(next_lt + 9, cend - (next_lt + 9)));
+                    scan = cend + 3;
+                    continue;
+                }
+                if (next_lt + 1 < xml.size() && xml[next_lt + 1] == '/') {
+                    const auto cgt = xml.find('>', next_lt + 2);
+                    if (cgt == std::string_view::npos) break;
+                    const auto cname = local_tag_name(trim_ws(xml.substr(next_lt + 2, cgt - (next_lt + 2))));
+                    scan = cgt + 1;
+                    if (cname == lname) break;
+                    continue;
+                }
+                break;
+            }
+            text = trim_ws(xml_unescape(text));
+        }
+        result.push_back(XmlElement{lname, std::move(attrs), std::move(text)});
+        i = p + 1;
+    }
+    return result;
+}
+
+bool valid_image_mime(std::string_view mime) {
+    const auto lower = to_lower_ascii(mime);
+    return lower == "image/jpeg" || lower == "image/jpg" ||
+           lower == "image/png" || lower == "image/webp" || lower == "image/gif";
+}
+
+std::string normalize_image_mime(std::string_view mime) {
+    const auto lower = to_lower_ascii(mime);
+    return lower == "image/jpg" ? "image/jpeg" : lower;
+}
+
+std::string guess_image_mime_from_path(std::string_view path) {
+    const auto dot = path.rfind('.');
+    if (dot == std::string_view::npos) return {};
+    const auto ext = to_lower_ascii(path.substr(dot));
+    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+    if (ext == ".png") return "image/png";
+    if (ext == ".webp") return "image/webp";
+    if (ext == ".gif") return "image/gif";
+    return {};
+}
+
+bool has_token(std::string_view list, std::string_view token) {
+    std::size_t pos = 0;
+    while (pos < list.size()) {
+        while (pos < list.size() && std::isspace(static_cast<unsigned char>(list[pos]))) ++pos;
+        const std::size_t start = pos;
+        while (pos < list.size() && !std::isspace(static_cast<unsigned char>(list[pos]))) ++pos;
+        if (pos > start && to_lower_ascii(list.substr(start, pos - start)) == token) return true;
+    }
+    return false;
+}
+
+void parse_epub_metadata(const std::filesystem::path& epub_path, OpdsBookMeta& meta) {
+    BoundedZip zip;
+    if (!zip.open(epub_path, OpdsCatalog::kMaxEpubBytes)) return;
+    const auto container_xml = zip.read_entry("META-INF/container.xml", OpdsCatalog::kMaxXmlBytes);
+    if (!container_xml) return;
+    std::string opf_rel;
+    for (const auto& el : scan_xml_elements(*container_xml)) {
+        if (el.name == "rootfile") {
+            opf_rel = el.attrs.get("full-path");
+            if (!opf_rel.empty()) break;
+        }
+    }
+    const auto opf_zip_path = normalize_zip_path({}, opf_rel);
+    if (!opf_zip_path) return;
+    const auto opf_xml = zip.read_entry(*opf_zip_path, OpdsCatalog::kMaxXmlBytes);
+    if (!opf_xml) return;
+    struct ManifestItem { std::string id, href, media_type, properties; };
+    std::vector<ManifestItem> manifest;
+    std::string epub2_cover_id;
+    for (const auto& el : scan_xml_elements(*opf_xml)) {
+        if (el.name == "title" && meta.title.empty() && !el.text.empty()) meta.title = el.text;
+        else if (el.name == "creator" && !el.text.empty()) {
+            if (meta.authors.size() < 16) meta.authors.push_back(el.text);
+        } else if (el.name == "language" && meta.language.empty() && !el.text.empty()) meta.language = el.text;
+        else if (el.name == "identifier" && meta.identifier.empty() && !el.text.empty()) meta.identifier = el.text;
+        else if (el.name == "description" && meta.summary.empty() && !el.text.empty())
+            meta.summary = el.text.size() > 1024 ? el.text.substr(0, 1024) : el.text;
+        else if (el.name == "meta") {
+            const auto name = to_lower_ascii(el.attrs.get("name"));
+            const auto prop = to_lower_ascii(el.attrs.get("property"));
+            if (name == "cover" && epub2_cover_id.empty()) epub2_cover_id = el.attrs.get("content");
+            else if (name == "calibre:series" && meta.series.empty()) meta.series = el.attrs.get("content");
+            else if (prop == "belongs-to-collection" && meta.series.empty() && !el.text.empty()) meta.series = el.text;
+        } else if (el.name == "item") {
+            ManifestItem item{el.attrs.get("id"), el.attrs.get("href"), el.attrs.get("media-type"), el.attrs.get("properties")};
+            if (!item.href.empty()) manifest.push_back(std::move(item));
+        }
+    }
+    const std::string opf_dir = parent_zip_dir(*opf_zip_path);
+    auto try_set_cover = [&](const ManifestItem& item) -> bool {
+        const auto resolved = normalize_zip_path(opf_dir, item.href);
+        if (!resolved) return false;
+        std::string mime = valid_image_mime(item.media_type) ? normalize_image_mime(item.media_type)
+                                                             : guess_image_mime_from_path(*resolved);
+        if (mime.empty() || !zip.read_entry(*resolved, OpdsCatalog::kMaxCoverBytes)) return false;
+        meta.cover_zip_path = *resolved;
+        meta.cover_mime = std::move(mime);
+        return true;
+    };
+    for (const auto& item : manifest) if (has_token(item.properties, "cover-image") && try_set_cover(item)) return;
+    if (!epub2_cover_id.empty()) {
+        for (const auto& item : manifest) if (item.id == epub2_cover_id && try_set_cover(item)) return;
+    }
+    for (const auto& item : manifest) {
+        const auto lid = to_lower_ascii(item.id);
+        if ((lid == "cover" || lid == "cover-image" || lid == "cover_image") &&
+            valid_image_mime(item.media_type) && try_set_cover(item)) return;
+    }
+}
+
+bool path_stays_within_root(const std::filesystem::path& root, const std::filesystem::path& target) {
+    auto r_it = root.begin(), t_it = target.begin();
+    for (; r_it != root.end(); ++r_it, ++t_it) if (t_it == target.end() || *r_it != *t_it) return false;
+    return t_it != target.end();
+}
+
+std::int64_t file_mtime_seconds(const std::filesystem::path& p) {
+    std::error_code ec;
+    const auto ftime = std::filesystem::last_write_time(p, ec);
+    if (ec) return 0;
+    const auto sys_time = std::chrono::time_point_cast<std::chrono::seconds>(
+        ftime - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
+    return static_cast<std::int64_t>(sys_time.time_since_epoch().count());
+}
+} // namespace
+
+OpdsCatalog::OpdsCatalog(std::filesystem::path library_dir) {
+    std::error_code ec;
+    if (library_dir.empty() || !std::filesystem::exists(library_dir, ec) ||
+        !std::filesystem::is_directory(library_dir, ec)) {
+        throw RuntimeError("opds_library_dir_invalid");
+    }
+    root_ = std::filesystem::canonical(library_dir, ec);
+    if (ec || !std::filesystem::is_directory(root_, ec)) {
+        throw RuntimeError("opds_library_dir_invalid");
+    }
+}
+
+bool OpdsCatalog::valid_book_id(std::string_view id) noexcept {
+    if (id.size() != 32) return false;
+    for (char c : id) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+std::vector<OpdsBookMeta> OpdsCatalog::scan_books() const {
+    std::vector<OpdsBookMeta> books;
+    std::error_code ec;
+    std::filesystem::recursive_directory_iterator it(
+        root_, std::filesystem::directory_options::skip_permission_denied, ec);
+    if (ec) return books;
+
+    std::lock_guard lock(cache_mutex_);
+    std::unordered_map<std::string, CachedEntry> next_cache;
+
+    for (const auto end = std::filesystem::recursive_directory_iterator{}; it != end; it.increment(ec)) {
+        if (ec) { ec.clear(); continue; }
+        if (static_cast<std::size_t>(it.depth()) > kMaxScanDepth) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        const auto& entry = *it;
+        if (entry.is_symlink(ec) && entry.is_directory(ec)) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (!entry.is_regular_file(ec)) continue;
+        const auto& raw_path = entry.path();
+        if (!has_epub_extension(raw_path)) continue;
+
+        const auto canon = std::filesystem::canonical(raw_path, ec);
+        if (ec || !path_stays_within_root(root_, canon)) continue;
+
+        const auto fsize = std::filesystem::file_size(canon, ec);
+        if (ec || fsize == 0 || fsize > kMaxEpubBytes) continue;
+
+        const auto rel = std::filesystem::relative(canon, root_, ec);
+        if (ec || rel.empty()) continue;
+        const std::string rel_posix = rel.generic_string();
+        if (rel_posix.empty() || rel_posix.front() == '/' || rel_posix.find("..") != std::string::npos) continue;
+
+        const std::int64_t mtime = file_mtime_seconds(canon);
+        auto cached = meta_cache_.find(rel_posix);
+        if (cached != meta_cache_.end() &&
+            cached->second.file_size == fsize &&
+            cached->second.mtime_sec == mtime) {
+            books.push_back(cached->second.meta);
+            next_cache.emplace(rel_posix, cached->second);
+        } else {
+            OpdsBookMeta meta;
+            meta.id = hex_prefix_sha256(rel_posix, 32);
+            meta.relative_path = rel_posix;
+            meta.full_path = canon;
+            meta.filename = sanitize_filename(canon.filename().string());
+            meta.file_size = fsize;
+            meta.mtime_sec = mtime;
+            parse_epub_metadata(canon, meta);
+            if (meta.title.empty()) {
+                meta.title = trim_ws(canon.stem().string());
+                if (meta.title.empty()) meta.title = "Untitled";
+            }
+            next_cache.emplace(rel_posix, CachedEntry{fsize, mtime, meta});
+            books.push_back(std::move(meta));
+        }
+        if (books.size() >= kMaxBooks) break;
+    }
+
+    meta_cache_ = std::move(next_cache);
+
+    std::sort(books.begin(), books.end(), [](const OpdsBookMeta& a, const OpdsBookMeta& b) {
+        const auto ta = to_lower_ascii(a.title);
+        const auto tb = to_lower_ascii(b.title);
+        if (ta != tb) return ta < tb;
+        if (a.title != b.title) return a.title < b.title;
+        if (a.identifier != b.identifier) return a.identifier < b.identifier;
+        return a.relative_path < b.relative_path;
+    });
+    return books;
+}
+
+std::optional<OpdsBookMeta> OpdsCatalog::find_book(std::string_view book_id) const {
+    if (!valid_book_id(book_id)) return std::nullopt;
+    for (const auto& book : scan_books()) {
+        if (book.id == book_id) return book;
+    }
+    return std::nullopt;
+}
+
+std::string OpdsCatalog::render_feed(std::size_t page, std::size_t page_size) const {
+    const auto books = scan_books();
+    std::unordered_map<std::string, std::size_t> title_counts;
+    std::int64_t latest_mtime = 0;
+    for (const auto& book : books) {
+        ++title_counts[to_lower_ascii(book.title)];
+        if (book.mtime_sec > latest_mtime) latest_mtime = book.mtime_sec;
+    }
+
+    const std::size_t total = books.size();
+    const std::size_t start = (page - 1) * page_size;
+    const std::size_t end = std::min(total, start + page_size);
+    const bool has_prev = page > 1;
+    const bool has_next = start < total && end < total;
+
+    std::ostringstream xml;
+    xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        << "<feed xmlns=\"http://www.w3.org/2005/Atom\""
+        << " xmlns:dc=\"http://purl.org/dc/terms/\""
+        << " xmlns:opds=\"http://opds-spec.org/2010/catalog\">\n"
+        << "  <id>urn:holos:opds:catalog</id>\n"
+        << "  <title>Holos Library</title>\n"
+        << "  <updated>" << format_rfc3339_utc(latest_mtime) << "</updated>\n"
+        << "  <link rel=\"self\" href=\"/v1/opds/catalog.xml?page=" << page
+        << "&amp;page_size=" << page_size
+        << "\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n"
+        << "  <link rel=\"start\" href=\"/v1/opds/catalog.xml\""
+        << " type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n";
+    if (has_prev) {
+        xml << "  <link rel=\"previous\" href=\"/v1/opds/catalog.xml?page=" << (page - 1)
+            << "&amp;page_size=" << page_size
+            << "\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n";
+    }
+    if (has_next) {
+        xml << "  <link rel=\"next\" href=\"/v1/opds/catalog.xml?page=" << (page + 1)
+            << "&amp;page_size=" << page_size
+            << "\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n";
+    }
+
+    for (std::size_t idx = start; idx < end; ++idx) {
+        const auto& book = books[idx];
+        const bool duplicate_title = title_counts[to_lower_ascii(book.title)] > 1;
+        xml << "  <entry>\n"
+            << "    <id>urn:holos:opds:book:" << book.id << "</id>\n"
+            << "    <title>" << xml_escape(book.title) << "</title>\n"
+            << "    <updated>" << format_rfc3339_utc(book.mtime_sec) << "</updated>\n";
+        for (const auto& author : book.authors) {
+            xml << "    <author><name>" << xml_escape(author) << "</name></author>\n";
+        }
+        if (!book.language.empty()) xml << "    <dc:language>" << xml_escape(book.language) << "</dc:language>\n";
+        if (!book.identifier.empty()) xml << "    <dc:identifier>" << xml_escape(book.identifier) << "</dc:identifier>\n";
+        if (!book.series.empty()) xml << "    <dc:isPartOf>" << xml_escape(book.series) << "</dc:isPartOf>\n";
+        std::string summary = book.summary;
+        if (duplicate_title) {
+            const std::string edition_tag = !book.identifier.empty()
+                ? ("Edition: " + book.identifier)
+                : ("File: " + book.relative_path);
+            summary = summary.empty() ? edition_tag : (edition_tag + " - " + summary);
+        }
+        if (!summary.empty()) xml << "    <summary>" << xml_escape(summary) << "</summary>\n";
+        if (!book.cover_zip_path.empty() && !book.cover_mime.empty()) {
+            xml << "    <link rel=\"http://opds-spec.org/image\" href=\"/v1/opds/books/"
+                << book.id << "/cover\" type=\"" << xml_escape(book.cover_mime) << "\"/>\n"
+                << "    <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"/v1/opds/books/"
+                << book.id << "/cover\" type=\"" << xml_escape(book.cover_mime) << "\"/>\n";
+        }
+        xml << "    <link rel=\"http://opds-spec.org/acquisition\" href=\"/v1/opds/books/"
+            << book.id << "/download\" type=\"application/epub+zip\" length=\""
+            << book.file_size << "\"/>\n"
+            << "  </entry>\n";
+    }
+    xml << "</feed>\n";
+    return xml.str();
+}
+
+std::optional<OpdsDownloadInfo> OpdsCatalog::resolve_download(std::string_view book_id) const {
+    const auto book = find_book(book_id);
+    if (!book) return std::nullopt;
+    std::error_code ec;
+    const auto canon = std::filesystem::canonical(book->full_path, ec);
+    if (ec || !path_stays_within_root(root_, canon)) return std::nullopt;
+    const auto fsize = std::filesystem::file_size(canon, ec);
+    if (ec || fsize == 0 || fsize > kMaxEpubBytes) return std::nullopt;
+    const std::string digest = sha256_file_hex(canon, fsize);
+    if (digest.empty()) return std::nullopt;
+    return OpdsDownloadInfo{canon, book->filename, fsize, digest};
+}
+
+std::optional<OpdsCoverData> OpdsCatalog::read_cover(std::string_view book_id) const {
+    const auto book = find_book(book_id);
+    if (!book || book->cover_zip_path.empty() || book->cover_mime.empty()) return std::nullopt;
+    std::error_code ec;
+    const auto canon = std::filesystem::canonical(book->full_path, ec);
+    if (ec || !path_stays_within_root(root_, canon)) return std::nullopt;
+    BoundedZip zip;
+    if (!zip.open(canon, kMaxEpubBytes)) return std::nullopt;
+    auto bytes = zip.read_entry(book->cover_zip_path, kMaxCoverBytes);
+    if (!bytes || bytes->empty()) return std::nullopt;
+    return OpdsCoverData{book->cover_mime, std::move(*bytes)};
+}
+
+} // namespace holos

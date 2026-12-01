@@ -131,3 +131,14 @@ When built with `libopus` and `libogg` (`HOLOS_ENABLE_OGG_OPUS=ON`), `GET /v1/ca
 - `coordinateSpace`: `"decoded_presentation_frames"` — frame 0 is the first playable decoded frame at the negotiated output sample rate after resampling (e.g., 24 kHz Holos, 44.1 kHz Supertonic, 48 kHz FlashSR, or Ogg Opus after stripping `OpusHead.pre_skip` and trimming trailing encoder padding at `final_granulepos`).
 - `textUnits`: `"utf16_original"` — `[utf16Start, utf16End)` ranges reference the original authored block text, mapping normalized or expanded speech back to its source range.
 - `sidecar` (offline descriptors only): `"chapter.wav.timing.v1.json"` — optional versioned sidecar bound to a chapter generation's `generation`, `sampleRate`, `dataBytes`, and `blockCount`. Existing v2 WAV/index/ready readers ignore the sidecar; new readers reject chapter-level mismatches or truncation and fall back cleanly to block-only highlighting for any block with `granularity: "block"` or invalid/non-monotonic spans.
+
+## Opt-in read-only OPDS 1.2 catalog (`--opds-library-dir`)
+
+When configured with `--opds-library-dir <path>` (or `HOLOS_OPDS_LIBRARY_DIR`), the gateway serves a read-only Atom OPDS 1.2 acquisition catalog for EPUB files inside that directory. When omitted, all `/v1/opds*` routes return `404` and `GET /v1/capabilities` omits `opds`.
+
+- **Capability**: When enabled, `GET /v1/capabilities` includes `"opds": {"version": 1, "catalog": "/v1/opds/catalog.xml", "mediaType": "application/atom+xml;profile=opds-catalog;kind=acquisition", "readOnly": true}`.
+- **Endpoints**:
+  - `GET /v1/opds`, `GET /v1/opds/`, `GET /v1/opds/catalog.xml` (query params `page` 1-indexed, `page_size` `1..100`, default `20`): returns Atom OPDS 1.2 XML (`application/atom+xml;profile=opds-catalog;kind=acquisition;charset=utf-8`) with `rel="next"` / `rel="previous"` pagination, parsed OPF metadata (graceful filename fallback when missing), duplicate-title edition disambiguation, cover links when present, and `rel="http://opds-spec.org/acquisition"` EPUB links.
+  - `GET /v1/opds/books/{id}/cover`: returns the EPUB's cover image (`image/jpeg`, `image/png`, `image/webp`, or `image/gif`), or `404` if absent.
+  - `GET /v1/opds/books/{id}/download`: streams the raw EPUB (`application/epub+zip`) with `Content-Length`, `Content-Disposition`, and `X-Holos-Content-SHA256`.
+- **Auth & bounds**: When a server token is configured, `/v1/opds*` accepts `Authorization: Bearer <token>` or HTTP `Authorization: Basic` where the password equals the server token (for OPDS 1.2 clients); non-OPDS routes remain strictly Bearer-only. Symlinks escaping the library root and path-traversal attempts are rejected.

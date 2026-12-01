@@ -1,5 +1,6 @@
 #include "frontend.hpp"
 #include "holos/gateway.hpp"
+#include "holos/opds_catalog.hpp"
 #ifdef HOLOS_CONTEXTUAL_STRESS
 #include "holos/contextual_stress.hpp"
 #endif
@@ -187,7 +188,8 @@ int main(int argc,char** argv) {
         std::string bind=env("HOLOS_BIND","127.0.0.1"),tokenfile=env("HOLOS_TOKEN_FILE"),
             port=env("HOLOS_PORT","8787"), backend=env("HOLOS_BACKEND","cpu"),
             threads=env("HOLOS_THREADS","4"), triton_url=env("HOLOS_TRITON_URL"),
-            triton_decoder_batch=env("HOLOS_TRITON_DECODER_BATCH","1");
+            triton_decoder_batch=env("HOLOS_TRITON_DECODER_BATCH","1"),
+            opds_library_dir=env("HOLOS_OPDS_LIBRARY_DIR");
         bool probe=false, stress=env("HOLOS_STRESS","0")=="1", private_lan_http=false,
              adaptive=env("HOLOS_ADAPTIVE_VOICES","0")=="1", flashsr=env("HOLOS_FLASHSR","0")=="1",
              timing_diagnostics=env("HOLOS_TIMING_DIAGNOSTICS","0")=="1";
@@ -204,7 +206,8 @@ int main(int argc,char** argv) {
                 std::cout<<"holos-reader-server [--assets path] [--ort-library so] [--bind IP] [--port n]"
                          <<" [--token-file path] [--threads n] [--backend cpu|triton|triton-cuda]"
                          <<" [--triton-url http://host:8000] [--triton-decoder-batch 1..8] [--stress] [--probe]"
-                         <<" [--allow-private-lan-http] [--adaptive-voices] [--all-holos-voices] [--flashsr]\n";
+                         <<" [--allow-private-lan-http] [--adaptive-voices] [--all-holos-voices] [--flashsr]"
+                         <<" [--opds-library-dir path]\n";
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
                 std::cout<<"Operator-local bounded profile (off by default): --local-emotion-manifest absolute_path\n";
 #endif
@@ -231,6 +234,7 @@ int main(int argc,char** argv) {
             else if(arg=="--backend") backend=value;
             else if(arg=="--triton-url") triton_url=value;
             else if(arg=="--triton-decoder-batch") triton_decoder_batch=value;
+            else if(arg=="--opds-library-dir") opds_library_dir=value;
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
             else if(arg=="--local-emotion-manifest") {
                 if(!emotion_manifest.empty()||value.empty()) throw holos::RuntimeError("invalid_emotion_local_manifest_argument");
@@ -312,6 +316,9 @@ int main(int argc,char** argv) {
         holos::AdaptiveEngines catalog;
         holos::AudioAddonEngines addons;
         addons.timing_diagnostics = timing_diagnostics;
+        if (!opds_library_dir.empty()) {
+            addons.opds_catalog = std::make_shared<holos::OpdsCatalog>(opds_library_dir);
+        }
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
         const auto pacing_assets=env("HOLOS_EMOTION_ASSETS");
         if (!pacing_assets.empty()) {

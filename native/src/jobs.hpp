@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 #include <cstdlib>
+#include <unistd.h>
 #include <openssl/evp.h>
 
 namespace holos {
@@ -164,6 +165,15 @@ private:
         job.timing_recorded = true;
         std::optional<double> first_pcm_ms;
         if (job.first_pcm_at) first_pcm_ms = duration_ms(*job.first_pcm_at - job.created_at);
+        TimingAddonStages addons{
+            .prepared_text = job.prepared,
+            .adaptive_voice = !job.voice_plan.empty(),
+            .flashsr = job.flashsr,
+            .ogg_opus = job.ogg_opus,
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+            .emotion_pacing = static_cast<bool>(job.pacing || job.paragraph_pacing),
+#endif
+        };
         timings_->record(TimingEvent{
             .operation = TimingOperation::save,
             .queued = true,
@@ -176,6 +186,7 @@ private:
             .total_ms = duration_ms(ended - job.created_at),
             .pcm_frames = job.timing_pcm_frames,
             .sample_rate = job.rate,
+            .addons = addons,
         });
     }
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
@@ -457,6 +468,28 @@ public:
         return jobs_.size();
     }
     size_t queue_depth() const noexcept { return queue_.size(); }
+    void fill_runtime_state(TimingRuntimeState& state) {
+        purge_expired_locked(now_());
+        state.save_queue_depth = queue_.size();
+        state.active_save_jobs = jobs_.size();
+        state.max_save_jobs = 4;
+        state.rendering_save_jobs = 0;
+        state.spooled_bytes = 0;
+        for (const auto& [_, job] : jobs_) {
+            if (job->state == "rendering") ++state.rendering_save_jobs;
+            for (const auto& chapter : job->chapters) {
+                for (const auto& artifact : chapter.artifacts) state.spooled_bytes += artifact.bytes;
+            }
+        }
+        state.spool_enabled = true;
+        state.spool_writable = (::access(root_.c_str(), W_OK | X_OK) == 0);
+        std::error_code ec;
+        const auto space = std::filesystem::space(root_, ec);
+        if (!ec) {
+            state.spool_free_bytes = space.available;
+            state.spool_capacity_bytes = space.capacity;
+        }
+    }
     void erase(const std::string& id, const Handle& job) {
         job->cancel = true;
         if (job->state == "rendering") return;

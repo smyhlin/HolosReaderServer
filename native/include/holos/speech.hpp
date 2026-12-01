@@ -13,7 +13,7 @@ public:
     using FloatEmit = std::function<bool(std::span<const float>)>;
     using Emit = std::function<bool(std::span<const std::int16_t>)>;
     SpeechModel(const std::filesystem::path& assets,std::unique_ptr<Runtime> runtime,
-                bool fixed_width,bool use_stress,bool load_adaptive=false,bool load_all=false);
+                bool fixed_width,bool use_stress,bool load_adaptive=false,bool load_all=false,bool int8=false);
     ~SpeechModel();
     SpeechModel(const SpeechModel&)=delete;
     void render(std::string_view text,float speed,const Cancel&,const Emit&,bool prepared=false,

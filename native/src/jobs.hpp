@@ -106,6 +106,7 @@ public:
         Clock::duration synthesis_time{};
         uint64_t timing_pcm_frames = 0;
         bool timing_recorded = false;
+        std::shared_ptr<const void> generation_pin;
         std::atomic<size_t> active_downloads{0};
         Clock::time_point ended{};
         ~Job() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
@@ -401,6 +402,10 @@ public:
     }
     const Engine& engine() const noexcept { return *engine_; }
     const std::shared_ptr<Engine>& engine_handle() const noexcept { return engine_; }
+    void set_engine(std::shared_ptr<Engine> next) {
+        std::lock_guard lock(mutex);
+        engine_ = std::move(next);
+    }
     // Caller holds mutex for all operations below.
     std::string create(std::vector<Chapter> chapters, bool book, double speed, bool prepared, std::string id, std::string fingerprint,
                        std::string recipe, std::string voice_plan, int rate, bool flashsr, bool ogg_opus = false
@@ -408,6 +413,7 @@ public:
                        ,std::shared_ptr<research::PacingJob> pacing={},
                        std::shared_ptr<research::ParagraphPacing> paragraph_pacing={}
 #endif
+                       ,std::shared_ptr<const void> generation_pin = {}
                        ) {
         const auto now = now_();
         purge_expired_locked(now);
@@ -429,6 +435,7 @@ public:
         job->rate=rate;
         job->flashsr=flashsr;
         job->ogg_opus=ogg_opus;
+        job->generation_pin=std::move(generation_pin);
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
         job->pacing=std::move(pacing);
         job->paragraph_pacing=std::move(paragraph_pacing);
@@ -455,6 +462,10 @@ public:
     size_t active_job_count() {
         purge_expired_locked(now_());
         return jobs_.size();
+    }
+    void purge_expired() {
+        std::lock_guard lock(mutex);
+        purge_expired_locked(now_());
     }
     size_t queue_depth() const noexcept { return queue_.size(); }
     void erase(const std::string& id, const Handle& job) {

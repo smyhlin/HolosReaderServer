@@ -132,6 +132,22 @@ When built with `libopus` and `libogg` (`HOLOS_ENABLE_OGG_OPUS=ON`), `GET /v1/ca
 - `textUnits`: `"utf16_original"` — `[utf16Start, utf16End)` ranges reference the original authored block text, mapping normalized or expanded speech back to its source range.
 - `sidecar` (offline descriptors only): `"chapter.wav.timing.v1.json"` — optional versioned sidecar bound to a chapter generation's `generation`, `sampleRate`, `dataBytes`, and `blockCount`. Existing v2 WAV/index/ready readers ignore the sidecar; new readers reject chapter-level mismatches or truncation and fall back cleanly to block-only highlighting for any block with `granularity: "block"` or invalid/non-monotonic spans.
 
+## Opt-in structured narration controls (`narrationControls` v1)
+
+`GET /v1/capabilities` advertises an additive `narrationControls` descriptor per operation (`live` and `offline`) and per voice across default, adaptive, FlashSR, and mixed voice catalogs:
+
+- `version`: `1`
+- `recipe`: `"narration-controls-v1"`
+- `optIn`: `true`, `representation`: `"structured_json"`, `source`: `"explicit_authored"`, `distinctFromAutomaticEmotion`: `true`, `precedence`: `"explicit_over_automatic"`
+- `supported`: engine-verified explicit controls for that voice and operation (currently `["rate", "breakMs"]`)
+- `bounds`: `rate` (`0.5..2.0`, relative multiplier applied on top of user `speed` and clamped to `[0.5, 2.5]`) and `breakMs` (`0..2000` integer milliseconds of trailing silence emitted after speech at the active output sample rate)
+
+Because controls are carried as a separate structured JSON object rather than inline markup, ordinary EPUB prose and literal text resembling XML/SSML or bracket markup are never parsed as markup, preserving `reader-prepared-v1` text identity and source UTF-16 offsets. Explicit authored controls take precedence over automatic emotion pacing on the segments where they are specified while keeping user `speed` overrides intact.
+
+- **Live (`POST /v1/synthesize`)**: opt in by sending `"narrationControlsVersion": 1` and `"narrationControl": {"rate": ..., "breakMs": ...}` (at least one supported key). Replies include `X-Holos-Narration-Controls-Recipe` (e.g., `narration-controls-v1-r850-b300`).
+- **Save Audio (`PUT /v1/jobs/{key}`)**: opt in by sending `"narrationControlsVersion": 1` (and optional `"narrationControlsRecipe": "narration-controls-v1"`) in `config`, and optional `"narrationControl"` on individual segments or blocks. Submit receipts and job status record `narrationControlsVersion`, `narrationControlsRecipe`, `narrationControlsPlanSha256`, and `narrationControlsSource`. Trailing `breakMs` is emitted immediately after each segment's speech so Live and Save Audio share exact frame alignment before the unchanged 260 ms trailing block pause.
+- **Validation & compatibility**: unknown or voice-unavailable controls return `400 {"error":"unsupported_narration_control"}`; out-of-bounds or malformed controls return `400 {"error":"invalid_narration_control"}`; unsupported versions return `400 {"error":"unsupported_narration_controls_version"}`; a mismatched `config.narrationControlsRecipe` returns `412 {"error":"recipe_changed"}`. Clients omitting `narrationControlsVersion` receive unchanged headers, receipts, and audio.
+
 ## Opt-in read-only OPDS 1.2 catalog (`--opds-library-dir`)
 
 When configured with `--opds-library-dir <path>` (or `HOLOS_OPDS_LIBRARY_DIR`), the gateway serves a read-only Atom OPDS 1.2 acquisition catalog for EPUB files inside that directory. When omitted, all `/v1/opds*` routes return `404` and `GET /v1/capabilities` omits `opds`.

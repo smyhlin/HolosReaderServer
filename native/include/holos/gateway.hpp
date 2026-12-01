@@ -1,5 +1,7 @@
 #pragma once
 
+#include "holos/narration_controls.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -51,6 +53,9 @@ public:
     // A successful run without output returns HTTP 422.
     virtual bool supports_prepared_text() const noexcept { return false; }
     virtual bool valid_prepared_text(std::string_view) const { return false; }
+    virtual NarrationControlSupport narration_control_support(bool /*is_live*/) const noexcept {
+        return {true, true};
+    }
     virtual EngineResult synthesize_prepared(std::string_view, float, PcmSink&) { return EngineResult::failed; }
     virtual EngineResult synthesize(std::string_view text, float speed, PcmSink& sink) = 0;
 };

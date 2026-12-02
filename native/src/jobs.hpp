@@ -1,7 +1,9 @@
 #pragma once
 #include "chapter.hpp"
 #include "holos/gateway.hpp"
+#include "holos/owner_store.hpp"
 #include "timing_diagnostics.hpp"
+#include <sys/stat.h>
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
 #include "emotion_http.hpp"
 #endif
@@ -125,6 +127,7 @@ public:
         int rate = 0;
         double speed = 1.0;
         std::atomic_bool cancel{false};
+        std::string owner_id = std::string(default_single_owner_id);
         std::string id;
         std::string fingerprint;
         std::string recipe;
@@ -181,7 +184,9 @@ private:
     std::shared_ptr<TimingDiagnostics> timings_;
     ClockFn now_;
     std::filesystem::path root_;
-    std::map<std::string, Handle> jobs_;
+    std::size_t max_total_jobs_ = 4;
+    using JobKey = std::pair<std::string, std::string>;
+    std::map<JobKey, Handle> jobs_;
     std::deque<Handle> queue_;
     std::condition_variable cv_;
     bool stopping_ = false;
@@ -276,7 +281,10 @@ private:
                 auto& chapter = job->chapters.at(job->completed_chapters);
                 auto path = job->dir / std::to_string(chapter.id);
                 ChapterWriter writer(path,job->rate,job->ogg_opus);
-                const auto generation = sha256_hex_string(job->recipe + ":" + job->fingerprint + ":" + job->id).substr(0, 40);
+                const auto gen_seed = (job->owner_id == default_single_owner_id)
+                    ? (job->recipe + ":" + job->fingerprint + ":" + job->id)
+                    : (job->owner_id + ":" + job->recipe + ":" + job->fingerprint + ":" + job->id);
+                const auto generation = sha256_hex_string(gen_seed).substr(0, 40);
                 writer.configure_timing(generation, job->prepared ? "utf16_prepared" : "utf16_original");
                 size_t rendered = 0;
                 constexpr uint64_t book_limit = 1024ULL * 1024 * 1024;
@@ -473,13 +481,15 @@ private:
     }
 public:
     explicit Jobs(std::shared_ptr<Engine> engine, std::shared_ptr<TimingDiagnostics> timings = {},
-                  ClockFn clock_fn = {})
+                  ClockFn clock_fn = {}, std::size_t max_total_jobs = 4)
         : engine_(std::move(engine)),
           timings_(std::move(timings)),
-          now_(clock_fn ? std::move(clock_fn) : ClockFn([] { return Clock::now(); })) {
+          now_(clock_fn ? std::move(clock_fn) : ClockFn([] { return Clock::now(); })),
+          max_total_jobs_(std::max<std::size_t>(4, max_total_jobs)) {
         auto pattern = (std::filesystem::temp_directory_path() / "holos-chapters-XXXXXX").string();
         if (!mkdtemp(pattern.data())) throw std::runtime_error("offline_storage");
         root_ = pattern;
+        ::chmod(root_.c_str(), 0700);
         worker_ = std::thread([this]{run();});
     }
     ~Jobs() {
@@ -496,6 +506,14 @@ public:
         engine_ = std::move(next);
     }
     // Caller holds mutex for all operations below.
+    size_t active_job_count_for_owner(std::string_view owner_id) {
+        purge_expired_locked(now_());
+        size_t count = 0;
+        for (const auto& [key, _] : jobs_) {
+            if (key.first == owner_id) ++count;
+        }
+        return count;
+    }
     std::string create(std::vector<Chapter> chapters, bool book, double speed, bool prepared, std::string id, std::string fingerprint,
                        std::string recipe, std::string voice_plan, int rate, bool flashsr, bool ogg_opus = false
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
@@ -504,14 +522,18 @@ public:
 #endif
                        ,std::string narration_controls_recipe = {}, std::string narration_controls_plan = {}
                        ,std::shared_ptr<const void> generation_pin = {}
+                       ,std::string owner_id = std::string(default_single_owner_id)
+                       ,std::size_t max_owner_jobs = default_owner_max_active_jobs
                        ) {
         const auto now = now_();
         purge_expired_locked(now);
-        if (jobs_.size() >= 4) return {};
+        if (jobs_.size() >= max_total_jobs_) return {};
+        if (active_job_count_for_owner(owner_id) >= max_owner_jobs) return {};
         auto generation = std::to_string(++sequence_);
         if (id.empty()) id = root_.filename().string() + "-" + generation;
         auto job = std::make_shared<Job>();
         job->dir = root_ / generation;
+        job->owner_id = owner_id;
         job->id = id;
         job->fingerprint = std::move(fingerprint);
         job->recipe = std::move(recipe);
@@ -522,6 +544,7 @@ public:
         if (!std::filesystem::create_directory(job->dir, dir_ec) || dir_ec) {
             throw JobSpoolError("job_spool_unavailable");
         }
+        ::chmod(job->dir.c_str(), 0700);
         job->book=book;
         job->speed=speed;
         job->prepared=prepared;
@@ -539,15 +562,18 @@ public:
             job->created_at = now;
             job->enqueued_at = now;
         }
-        jobs_.emplace(id,job);
+        jobs_.emplace(JobKey{std::move(owner_id), id}, job);
         queue_.push_back(job);
         cv_.notify_one();
         return id;
     }
-    Handle lookup(const std::string& id) {
+    Handle lookup(std::string_view owner_id, const std::string& id) {
         purge_expired_locked(now_());
-        auto it = jobs_.find(id);
+        auto it = jobs_.find(JobKey{std::string(owner_id), id});
         return it == jobs_.end() ? nullptr : it->second;
+    }
+    Handle lookup(const std::string& id) {
+        return lookup(default_single_owner_id, id);
     }
     DownloadLease admit_download(const Handle& job) const noexcept {
         return DownloadLease(job);
@@ -565,7 +591,7 @@ public:
         purge_expired_locked(now_());
         state.save_queue_depth = queue_.size();
         state.active_save_jobs = jobs_.size();
-        state.max_save_jobs = 4;
+        state.max_save_jobs = max_total_jobs_;
         state.rendering_save_jobs = 0;
         state.spooled_bytes = 0;
         for (const auto& [_, job] : jobs_) {
@@ -583,7 +609,8 @@ public:
             state.spool_capacity_bytes = space.capacity;
         }
     }
-    void erase(const std::string& id, const Handle& job) {
+    void erase(std::string_view owner_id, const std::string& id, const Handle& job) {
+        if (!job || job->owner_id != owner_id) return;
         job->cancel = true;
         if (job->state == "rendering") return;
         if (timings_ && job->state == "queued") {
@@ -592,8 +619,11 @@ public:
             record_job_timing(*job, TimingOutcome::cancelled, now,
                               TimingSynthesisStatus::cancelled, TimingDeliveryStatus::not_started);
         }
-        std::erase(queue_,job);
-        jobs_.erase(id);
+        std::erase(queue_, job);
+        jobs_.erase(JobKey{std::string(owner_id), id});
+    }
+    void erase(const std::string& id, const Handle& job) {
+        erase(default_single_owner_id, id, job);
     }
 };
 }

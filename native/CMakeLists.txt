@@ -73,6 +73,13 @@ if(BUILD_TESTING)
   target_link_libraries(holos_pronunciation_parity_test PRIVATE holos_speech holos_gateway)
   add_test(NAME pronunciation_parity_contract COMMAND holos_pronunciation_parity_test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/uk-pronunciation-corpus-v1.json")
+  add_executable(holos_pronunciation_probe tests/pronunciation_harness_probe.cpp)
+  target_include_directories(holos_pronunciation_probe PRIVATE src)
+  target_include_directories(holos_pronunciation_probe SYSTEM PRIVATE vendor)
+  target_link_libraries(holos_pronunciation_probe PRIVATE holos_speech holos_gateway OpenSSL::Crypto)
+  if(HOLOS_ENABLE_CONTEXTUAL_STRESS)
+    target_compile_definitions(holos_pronunciation_probe PRIVATE HOLOS_CONTEXTUAL_STRESS)
+  endif()
   add_executable(holos_gateway_contract tests/gateway_contract.cpp)
   target_include_directories(holos_gateway_contract PRIVATE src)
   target_include_directories(holos_gateway_contract SYSTEM PRIVATE vendor)
@@ -123,6 +130,10 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/advertise_lan_test.py")
     add_test(NAME private_lan_http_policy COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/private_lan_http_test.py" "$<TARGET_FILE:holos-reader-server>")
+    add_test(NAME uk_pronunciation_harness_contract COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_uk_pronunciation_harness.py"
+      "$<TARGET_FILE:holos_pronunciation_probe>"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/uk-pronunciation-corpus-v1.json")
   endif()
 endif()
 # Optional, intentionally excluded from the gateway production build. Point at

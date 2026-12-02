@@ -97,6 +97,8 @@ struct AudioAddonEngines {
     std::shared_ptr<OpdsCatalog> opds_catalog;
     // Opt-in sanitized monotonic timing diagnostics (/v1/diagnostics/timings). Off by default.
     bool timing_diagnostics = false;
+    // Opt-in OpenAI-compatible POST /v1/audio/speech adapter. Off by default.
+    bool openai_speech_adapter = false;
     // Optional overrides (ms) for socket I/O stall timeout and per-request connection deadline.
     // Zero keeps production defaults (10s stall timeout, 120s connection deadline).
     std::uint32_t io_timeout_ms = 0;

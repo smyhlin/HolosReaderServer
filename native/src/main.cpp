@@ -206,6 +206,7 @@ int main(int argc,char** argv) {
         bool probe=false, stress=env("HOLOS_STRESS","0")=="1", private_lan_http=false,
              adaptive=env("HOLOS_ADAPTIVE_VOICES","0")=="1", flashsr=env("HOLOS_FLASHSR","0")=="1",
              timing_diagnostics=env("HOLOS_TIMING_DIAGNOSTICS","0")=="1",
+             openai_speech_adapter=env("HOLOS_OPENAI_SPEECH_ADAPTER","0")=="1",
              warmup=env("HOLOS_WARMUP","1")!="0";
         std::string memory_budget_mb=env("HOLOS_MEMORY_BUDGET_MB","0");
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
@@ -222,7 +223,7 @@ int main(int argc,char** argv) {
                          <<" [--token-file path] [--threads n] [--backend cpu|triton|triton-cuda]"
                          <<" [--triton-url http://host:8000] [--triton-decoder-batch 1..8] [--stress] [--probe]"
                          <<" [--allow-private-lan-http] [--adaptive-voices] [--all-holos-voices] [--flashsr]"
-                         <<" [--opds-library-dir path] [--no-warmup] [--memory-budget-mb n]\n";
+                         <<" [--opds-library-dir path] [--openai-speech-adapter] [--no-warmup] [--memory-budget-mb n]\n";
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
                 std::cout<<"Operator-local bounded profile (off by default): --local-emotion-manifest absolute_path\n";
 #endif
@@ -238,6 +239,7 @@ int main(int argc,char** argv) {
             if(arg=="--stress") {stress=true;continue;}
             if(arg=="--allow-private-lan-http") {private_lan_http=true;continue;}
             if(arg=="--timing-diagnostics") {timing_diagnostics=true;continue;}
+            if(arg=="--openai-speech-adapter") {openai_speech_adapter=true;continue;}
             if(arg=="--no-warmup") {warmup=false;continue;}
             if(i+1>=argc) throw holos::RuntimeError("argument_requires_value");
             const std::string_view value=argv[++i];
@@ -333,6 +335,7 @@ int main(int argc,char** argv) {
         holos::AdaptiveEngines catalog;
         holos::AudioAddonEngines addons;
         addons.timing_diagnostics = timing_diagnostics;
+        addons.openai_speech_adapter = openai_speech_adapter;
         if (!opds_library_dir.empty()) {
             addons.opds_catalog = std::make_shared<holos::OpdsCatalog>(opds_library_dir);
         }

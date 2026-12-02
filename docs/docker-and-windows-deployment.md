@@ -31,9 +31,100 @@ Executed via [`native/tests/docker_local_verify.py`](../native/tests/docker_loca
 4. **Rollback (`w20-base-f52691e` on same persistent volume):** `/healthz` returned `200` (`2.608 s`). Upgraded persistent volume data verified untouched (`upgrade_cache_sha256_verified: true`). Save Audio matched prior outputs **byte-for-byte** (`sha256_parity_with_prior: true`), and graceful stop left `0` spool directories.
 5. **ONNX add-ons runtime (`c18-dev-onnx-8a048ca`):** `/healthz` returned `200` (`1.605 s`), `/v1/capabilities` returned `200`, graceful stop left `0` spool directories, and all test containers were removed.
 
-### Remaining Release-Held Work for `#23`
+### Versioned Release Publication Workflow (`#23`, Release-Held Until Owner Invocation)
 
-- Publish signed `linux/amd64` (and separately qualified `linux/arm64` if added) base and ONNX add-ons variants to GHCR with immutable digests, OCI source-revision labels, and SBOM/provenance attestations only when the maintainer authorizes a public release.
+- **Ordinary PR / `dev` CI (`.github/workflows/docker-image.yml`)** remains strictly **read-only local smoke only** (`permissions: contents: read`; zero registry logins or pushes).
+- **Explicit release workflow (`.github/workflows/release-docker.yml`)** is triggered **only** by explicit owner `workflow_dispatch` (with `publish_dry_run` defaulting to `true` for preflight validation) or a strict semver tag push (`vMAJOR.MINOR.PATCH`).
+- **Fail-closed provenance gate (`scripts/verify_server_release_provenance.sh`):**
+  - Enforces strict semver (`MAJOR.MINOR.PATCH`) matching `project(HolosReaderServer VERSION ...)` in `native/CMakeLists.txt`.
+  - Permits only `refs/heads/main` (for `workflow_dispatch`) or `refs/tags/v<version>` whose commit is an ancestor of `main`. Rejects `refs/heads/dev`, PR refs, invalid semver, and version mismatches fail-closed.
+  - Enforces commit-to-tag binding: if `v<version>` already exists and points to a different commit SHA than `HEAD`, the workflow aborts.
+- **Qualified variants (`linux/amd64` only):**
+  - `base` (`HOLOS_BUILD_ONNX_ADDONS=OFF`): `ghcr.io/<owner>/holos-reader-server:v<version>-base`
+  - `onnx` (`HOLOS_BUILD_ONNX_ADDONS=ON`): `ghcr.io/<owner>/holos-reader-server:v<version>-onnx`
+  - Both images are stamped with OCI metadata labels (`org.opencontainers.image.version`, `org.opencontainers.image.revision`, `org.opencontainers.image.source`, `org.opencontainers.image.created`, `org.opencontainers.image.licenses`, `io.holosreader.variant`, `io.holosreader.onnx_addons`, `io.holosreader.ort_version`, `io.holosreader.ort_wheel_sha256`), scanned before push to confirm non-root `10001:10001`, bundled license notices, and zero baked model weights or private operator data, and attested with SBOM + build provenance when pushed.
+
+#### Owner Release Invocation (When Authorized)
+
+1. Ensure `native/CMakeLists.txt` `VERSION` is bumped on `main` and all CI checks are green.
+2. Run a dry-run preflight first (builds, smoke-tests, and scans both `linux/amd64` variants with zero GHCR push):
+   ```bash
+   gh workflow run release-docker.yml --ref main -f publish_dry_run=true
+   ```
+3. When ready to publish versioned images to GHCR, either dispatch with `publish_dry_run=false` on `main` or push the matching `v<version>` tag on `main`:
+   ```bash
+   gh workflow run release-docker.yml --ref main -f publish_dry_run=false
+   # or:
+   git tag -a v0.2.0 -m "HolosReaderServer v0.2.0" && git push origin v0.2.0
+   ```
+4. Record the exact immutable `@sha256:...` digests printed in the workflow job summary for both `base` and `onnx` variants.
+
+#### Operator Digest-Pinned Deployment, Upgrade & Rollback
+
+Always pin deployments by immutable `@sha256:...` digest rather than mutable tags, keeping `/models` and `/run/holos-token` read-only and `/data` on a persistent private host volume (`chmod 0700`):
+
+```bash
+# 1. Pull by exact immutable digest from the release summary
+IMAGE_V1="ghcr.io/<owner>/holos-reader-server@sha256:<old-digest>"
+IMAGE_V2="ghcr.io/<owner>/holos-reader-server@sha256:<new-digest>"
+docker pull "$IMAGE_V1"
+
+# 2. Start container (read-only rootfs, loopback bind, operator-provided mounts)
+docker run -d --name holos-reader-server \
+  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  -p 127.0.0.1:8787:8787 \
+  --user "$(id -u):$(id -g)" \
+  --mount type=bind,src=/path/to/models,dst=/models,readonly \
+  --mount type=bind,src=/path/to/holos-token,dst=/run/holos-token,readonly \
+  --mount type=bind,src=/path/to/private-store,dst=/data \
+  -e HOLOS_TOKEN_FILE=/run/holos-token \
+  -e HOLOS_OFFLINE=1 \
+  -e TMPDIR=/data/spool \
+  "$IMAGE_V1"
+
+# Verify health and authenticated capabilities
+curl -fsS http://127.0.0.1:8787/healthz
+curl -fsS -H "Authorization: Bearer $(cat /path/to/holos-token)" http://127.0.0.1:8787/v1/capabilities
+
+# 3. Upgrade to new immutable digest (preserving mounted /data store)
+docker pull "$IMAGE_V2"
+docker stop -t 10 holos-reader-server && docker rm holos-reader-server
+docker run -d --name holos-reader-server \
+  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  -p 127.0.0.1:8787:8787 \
+  --user "$(id -u):$(id -g)" \
+  --mount type=bind,src=/path/to/models,dst=/models,readonly \
+  --mount type=bind,src=/path/to/holos-token,dst=/run/holos-token,readonly \
+  --mount type=bind,src=/path/to/private-store,dst=/data \
+  -e HOLOS_TOKEN_FILE=/run/holos-token \
+  -e HOLOS_OFFLINE=1 \
+  -e TMPDIR=/data/spool \
+  "$IMAGE_V2"
+curl -fsS http://127.0.0.1:8787/healthz
+
+# 4. Rollback to prior immutable digest (same /data store)
+docker stop -t 10 holos-reader-server && docker rm holos-reader-server
+docker run -d --name holos-reader-server \
+  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  -p 127.0.0.1:8787:8787 \
+  --user "$(id -u):$(id -g)" \
+  --mount type=bind,src=/path/to/models,dst=/models,readonly \
+  --mount type=bind,src=/path/to/holos-token,dst=/run/holos-token,readonly \
+  --mount type=bind,src=/path/to/private-store,dst=/data \
+  -e HOLOS_TOKEN_FILE=/run/holos-token \
+  -e HOLOS_OFFLINE=1 \
+  -e TMPDIR=/data/spool \
+  "$IMAGE_V1"
+curl -fsS http://127.0.0.1:8787/healthz
+```
+
+### Disposable Local Registry Digest Verification (`b4ecf23e`)
+
+- Verified both `linux/amd64` variants (`v0.2.0-base` and `v0.2.0-onnx`) against a disposable local `registry:2` (`127.0.0.1:18850`, dedicated test port `18813`, zero public pushes):
+  - `base` (`OFF`): `sha256:f16daad5e51001dba72ad672fdce2143619bbbb7cf4eebd100294c4e310bc2e4` (`266,018,743` B, `10001:10001`, zero model weights or private files).
+  - `onnx` (`ON`): `sha256:618942f1b12881e7280590207db98a514dadefd23b032575394cccf1999452cf` (`270,090,416` B, `10001:10001`, zero model weights or private files).
+- Removed local tags, pulled both variants strictly by `@sha256:...` digest, verified `/healthz` (`200`) and `/v1/capabilities` (`401` unauthenticated / `200` authenticated), upgraded `base -> onnx` and rolled back `onnx -> base` on the same mounted synthetic persistent store with exact SHA-256 parity (`chapter.wav` `ff95a98c5082b38f4bfe37568d7f52ed5ff5d883c180cfa090ecff00876dd0ea`, synthetic seed files untouched, `0` spool leftovers), and tore down all temporary containers and the disposable registry.
+- **Public GHCR publication remains RELEASE-HELD** until explicitly authorized by the repository owner.
 
 ---
 

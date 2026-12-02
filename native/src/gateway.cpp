@@ -1,4 +1,5 @@
 #include "holos/gateway.hpp"
+#include "holos/library_search.hpp"
 #include "holos/opds_catalog.hpp"
 #include "holos/sync_store.hpp"
 #include "opus_ogg.hpp"
@@ -300,6 +301,270 @@ std::optional<std::string> decode_base64_strict(std::string_view input) {
         if (!pad3) out.push_back(static_cast<char>(triple & 0xff));
     }
     return out;
+}
+
+std::optional<std::string> url_decode_param(std::string_view raw) {
+    auto hex_val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '+') {
+            out.push_back(' ');
+        } else if (raw[i] == '%') {
+            if (i + 2 >= raw.size()) return std::nullopt;
+            const int hi = hex_val(raw[i + 1]);
+            const int lo = hex_val(raw[i + 2]);
+            if (hi < 0 || lo < 0) return std::nullopt;
+            out.push_back(static_cast<char>((hi << 4) | lo));
+            i += 2;
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    return out;
+}
+
+bool parse_bool_param(std::string_view v, bool& out) noexcept {
+    if (v == "1" || v == "true") { out = true; return true; }
+    if (v == "0" || v == "false") { out = false; return true; }
+    return false;
+}
+
+nlohmann::json mutation_result_to_json(const IndexMutationResult& r) {
+    return nlohmann::json{
+        {"ownerId", r.owner_id},
+        {"id", r.id},
+        {"editionId", r.edition_id},
+        {"indexMode", r.index_mode},
+        {"indexingMs", r.indexing_ms},
+        {"blockCount", r.block_count},
+        {"bookCount", r.book_count},
+        {"annotationCount", r.annotation_count},
+        {"indexedTerms", r.indexed_terms},
+        {"indexMemoryBytes", r.index_memory_bytes},
+        {"generation", r.generation},
+        {"removed", r.removed},
+    };
+}
+
+nlohmann::json annotation_record_to_json(const AnnotationRecord& rec) {
+    return nlohmann::json{
+        {"id", rec.id},
+        {"bookId", rec.book_id},
+        {"editionId", rec.edition_id.empty() ? rec.book_id : rec.edition_id},
+        {"bookTitle", rec.book_title},
+        {"bookAuthors", rec.book_authors},
+        {"bookLanguage", rec.book_language},
+        {"locator", {
+            {"chapterHref", rec.locator.chapter_href},
+            {"chapterIndex", rec.locator.chapter_index},
+            {"chapterId", rec.locator.chapter_id},
+            {"chapterTitle", rec.locator.chapter_title},
+            {"blockId", rec.locator.block_id},
+            {"utf16Start", rec.locator.utf16_start},
+            {"utf16End", rec.locator.utf16_end},
+            {"cfi", rec.locator.cfi},
+            {"progression", rec.locator.progression},
+            {"anchorStatus", rec.locator.anchor_status == "unresolved" ? "unresolved" : "working"},
+        }},
+        {"quote", rec.quote},
+        {"note", rec.note},
+        {"color", rec.color},
+        {"tags", rec.tags},
+        {"createdAt", rec.created_at},
+        {"updatedAt", rec.updated_at},
+        {"deleted", rec.deleted},
+    };
+}
+
+bool parse_book_record_json(const nlohmann::json& j, SearchBookRecord& out) {
+    if (!j.is_object()) return false;
+    if (j.contains("bookId")) {
+        if (!j["bookId"].is_string()) return false;
+        out.book_id = j["bookId"].get<std::string>();
+    }
+    if (j.contains("editionId")) {
+        if (!j["editionId"].is_string()) return false;
+        out.edition_id = j["editionId"].get<std::string>();
+    }
+    if (j.contains("title")) {
+        if (!j["title"].is_string()) return false;
+        out.title = j["title"].get<std::string>();
+    }
+    if (j.contains("authors")) {
+        if (!j["authors"].is_array()) return false;
+        for (const auto& a : j["authors"]) {
+            if (!a.is_string()) return false;
+            out.authors.push_back(a.get<std::string>());
+        }
+    }
+    if (j.contains("language")) {
+        if (!j["language"].is_string()) return false;
+        out.language = j["language"].get<std::string>();
+    }
+    if (j.contains("updatedAt")) {
+        if (!j["updatedAt"].is_string()) return false;
+        out.updated_at = j["updatedAt"].get<std::string>();
+    }
+    if (j.contains("chapters")) {
+        if (!j["chapters"].is_array() || j["chapters"].size() > 2048) return false;
+        for (const auto& chj : j["chapters"]) {
+            if (!chj.is_object()) return false;
+            SearchBookChapter ch;
+            if (chj.contains("index")) {
+                if (!chj["index"].is_number_integer()) return false;
+                ch.index = chj["index"].get<std::int32_t>();
+            }
+            if (chj.contains("id")) {
+                if (!chj["id"].is_string()) return false;
+                ch.id = chj["id"].get<std::string>();
+            }
+            if (chj.contains("title")) {
+                if (!chj["title"].is_string()) return false;
+                ch.title = chj["title"].get<std::string>();
+            }
+            if (chj.contains("href")) {
+                if (!chj["href"].is_string()) return false;
+                ch.href = chj["href"].get<std::string>();
+            }
+            if (chj.contains("blocks")) {
+                if (!chj["blocks"].is_array() || chj["blocks"].size() > 16384) return false;
+                for (const auto& bj : chj["blocks"]) {
+                    if (!bj.is_object()) return false;
+                    SearchBookBlock blk;
+                    if (bj.contains("blockId")) {
+                        if (!bj["blockId"].is_number_integer()) return false;
+                        blk.block_id = bj["blockId"].get<std::int32_t>();
+                    }
+                    if (!bj.contains("text") || !bj["text"].is_string()) return false;
+                    blk.text = bj["text"].get<std::string>();
+                    if (bj.contains("cfi")) {
+                        if (!bj["cfi"].is_string()) return false;
+                        blk.cfi = bj["cfi"].get<std::string>();
+                    }
+                    if (bj.contains("progression")) {
+                        if (!bj["progression"].is_number()) return false;
+                        blk.progression = bj["progression"].get<double>();
+                    }
+                    ch.blocks.push_back(std::move(blk));
+                }
+            }
+            out.chapters.push_back(std::move(ch));
+        }
+    }
+    return true;
+}
+
+bool parse_annotation_record_json(const nlohmann::json& j, AnnotationRecord& out) {
+    if (!j.is_object()) return false;
+    if (j.contains("id")) {
+        if (!j["id"].is_string()) return false;
+        out.id = j["id"].get<std::string>();
+    }
+    if (!j.contains("bookId") || !j["bookId"].is_string()) return false;
+    out.book_id = j["bookId"].get<std::string>();
+    if (j.contains("editionId")) {
+        if (!j["editionId"].is_string()) return false;
+        out.edition_id = j["editionId"].get<std::string>();
+    }
+    if (j.contains("bookTitle")) {
+        if (!j["bookTitle"].is_string()) return false;
+        out.book_title = j["bookTitle"].get<std::string>();
+    }
+    if (j.contains("bookAuthors")) {
+        if (!j["bookAuthors"].is_array()) return false;
+        for (const auto& a : j["bookAuthors"]) {
+            if (!a.is_string()) return false;
+            out.book_authors.push_back(a.get<std::string>());
+        }
+    }
+    if (j.contains("bookLanguage")) {
+        if (!j["bookLanguage"].is_string()) return false;
+        out.book_language = j["bookLanguage"].get<std::string>();
+    }
+    if (j.contains("locator")) {
+        const auto& lj = j["locator"];
+        if (!lj.is_object()) return false;
+        if (lj.contains("chapterHref")) {
+            if (!lj["chapterHref"].is_string()) return false;
+            out.locator.chapter_href = lj["chapterHref"].get<std::string>();
+        }
+        if (lj.contains("chapterIndex")) {
+            if (!lj["chapterIndex"].is_number_integer()) return false;
+            out.locator.chapter_index = lj["chapterIndex"].get<std::int32_t>();
+        }
+        if (lj.contains("chapterId")) {
+            if (!lj["chapterId"].is_string()) return false;
+            out.locator.chapter_id = lj["chapterId"].get<std::string>();
+        }
+        if (lj.contains("chapterTitle")) {
+            if (!lj["chapterTitle"].is_string()) return false;
+            out.locator.chapter_title = lj["chapterTitle"].get<std::string>();
+        }
+        if (lj.contains("blockId")) {
+            if (!lj["blockId"].is_number_integer()) return false;
+            out.locator.block_id = lj["blockId"].get<std::int32_t>();
+        }
+        if (lj.contains("utf16Start")) {
+            if (!lj["utf16Start"].is_number_integer()) return false;
+            out.locator.utf16_start = lj["utf16Start"].get<std::int32_t>();
+        }
+        if (lj.contains("utf16End")) {
+            if (!lj["utf16End"].is_number_integer()) return false;
+            out.locator.utf16_end = lj["utf16End"].get<std::int32_t>();
+        }
+        if (lj.contains("cfi")) {
+            if (!lj["cfi"].is_string()) return false;
+            out.locator.cfi = lj["cfi"].get<std::string>();
+        }
+        if (lj.contains("progression")) {
+            if (!lj["progression"].is_number()) return false;
+            out.locator.progression = lj["progression"].get<double>();
+        }
+        if (lj.contains("anchorStatus")) {
+            if (!lj["anchorStatus"].is_string()) return false;
+            const auto st = lj["anchorStatus"].get<std::string>();
+            if (st != "working" && st != "unresolved") return false;
+            out.locator.anchor_status = st;
+        }
+    }
+    if (j.contains("quote")) {
+        if (!j["quote"].is_string()) return false;
+        out.quote = j["quote"].get<std::string>();
+    }
+    if (j.contains("note")) {
+        if (!j["note"].is_string()) return false;
+        out.note = j["note"].get<std::string>();
+    }
+    if (j.contains("color")) {
+        if (!j["color"].is_string()) return false;
+        out.color = j["color"].get<std::string>();
+    }
+    if (j.contains("tags")) {
+        if (!j["tags"].is_array()) return false;
+        for (const auto& t : j["tags"]) {
+            if (!t.is_string()) return false;
+            out.tags.push_back(t.get<std::string>());
+        }
+    }
+    if (j.contains("createdAt")) {
+        if (!j["createdAt"].is_string()) return false;
+        out.created_at = j["createdAt"].get<std::string>();
+    }
+    if (j.contains("updatedAt")) {
+        if (!j["updatedAt"].is_string()) return false;
+        out.updated_at = j["updatedAt"].get<std::string>();
+    }
+    if (j.contains("deleted")) {
+        if (!j["deleted"].is_boolean()) return false;
+        out.deleted = j["deleted"].get<bool>();
+    }
+    return true;
 }
 
 std::optional<OwnerIdentity> authenticate_opds(const Request& request, OwnerRegistry& registry) {
@@ -852,6 +1117,379 @@ struct GatewayState {
 
     static nlohmann::json private_voice_descriptor(const PrivateVoice& voice) {
         return {{"id",voice.id},{"model","holos-tts"}};
+    }
+
+    void search_request(const Request& request, const Connection& wire, const std::string& owner_id) {
+        if (!addons.search_store) return wire.error(404, "not_found");
+        using Json = nlohmann::json;
+        const auto qpos = request.path.find('?');
+        const auto path = (qpos == std::string_view::npos) ? request.path : request.path.substr(0, qpos);
+        const auto query = (qpos == std::string_view::npos) ? std::string_view{} : request.path.substr(qpos + 1);
+
+        if (path == "/v1/search/stats" && request.method == "GET") {
+            const auto st = addons.search_store->stats(owner_id);
+            return wire.json(200, Json{
+                {"ownerId", st.owner_id},
+                {"annotationIndexingEnabled", st.annotation_indexing_enabled},
+                {"bookCount", st.book_count},
+                {"blockCount", st.block_count},
+                {"annotationCount", st.annotation_count},
+                {"activeAnnotationCount", st.active_annotation_count},
+                {"bookTerms", st.book_terms},
+                {"annotationTerms", st.annotation_terms},
+                {"indexMemoryBytes", st.index_memory_bytes},
+                {"generation", st.generation},
+                {"lastInitialIndexMs", st.last_initial_index_ms},
+                {"lastIncrementalUpdateMs", st.last_incremental_update_ms},
+            }.dump());
+        }
+
+        if (path == "/v1/search/books" && request.method == "GET") {
+            const auto books = addons.search_store->list_books(owner_id);
+            Json arr = Json::array();
+            for (const auto& b : books) {
+                arr.push_back(Json{
+                    {"bookId", b.book_id},
+                    {"editionId", b.edition_id},
+                    {"title", b.title},
+                    {"authors", b.authors},
+                    {"language", b.language},
+                    {"chapterCount", b.chapter_count},
+                    {"blockCount", b.block_count},
+                    {"updatedAt", b.updated_at},
+                });
+            }
+            return wire.json(200, Json{{"ownerId", owner_id}, {"books", std::move(arr)}}.dump());
+        }
+
+        if (path == "/v1/search/books/batch" && request.method == "POST") {
+            const auto body = read_body(request, wire, 8 * 1024 * 1024);
+            if (!body) return;
+            try {
+                const Json root = Json::parse(*body);
+                if (!root.is_object() || !root.contains("books") || !root["books"].is_array()) {
+                    return wire.error(400, "invalid_search_books_batch");
+                }
+                std::vector<SearchBookRecord> recs;
+                recs.reserve(root["books"].size());
+                for (const auto& bj : root["books"]) {
+                    SearchBookRecord rec;
+                    if (!parse_book_record_json(bj, rec) || !valid_search_book_id(rec.book_id)) {
+                        return wire.error(400, "invalid_search_book");
+                    }
+                    recs.push_back(std::move(rec));
+                }
+                const auto res = addons.search_store->upsert_books_batch(owner_id, recs);
+                return wire.json(200, mutation_result_to_json(res).dump());
+            } catch (...) {
+                return wire.error(400, "invalid_search_books_batch");
+            }
+        }
+
+        constexpr std::string_view books_prefix = "/v1/search/books/";
+        if (path.starts_with(books_prefix)) {
+            const auto book_id = path.substr(books_prefix.size());
+            if (book_id.find('/') != std::string_view::npos || !valid_search_book_id(book_id)) {
+                return wire.error(400, "invalid_book_id");
+            }
+            if (request.method == "PUT") {
+                const auto body = read_body(request, wire, 8 * 1024 * 1024);
+                if (!body) return;
+                try {
+                    const Json root = Json::parse(*body);
+                    SearchBookRecord rec;
+                    if (!parse_book_record_json(root, rec)) return wire.error(400, "invalid_search_book");
+                    if (rec.book_id.empty()) rec.book_id = std::string(book_id);
+                    else if (rec.book_id != book_id) return wire.error(400, "book_id_mismatch");
+                    const auto res = addons.search_store->upsert_book(owner_id, rec);
+                    return wire.json(200, mutation_result_to_json(res).dump());
+                } catch (...) {
+                    return wire.error(400, "invalid_search_book");
+                }
+            }
+            if (request.method == "DELETE") {
+                const auto res = addons.search_store->remove_book(owner_id, book_id);
+                if (!res) return wire.error(404, "not_found");
+                return wire.json(200, mutation_result_to_json(*res).dump());
+            }
+            return wire.error(405, "method_not_allowed");
+        }
+
+        if (path == "/v1/search/query" && (request.method == "POST" || request.method == "GET")) {
+            SearchQueryRequest qreq;
+            if (request.method == "POST") {
+                const auto body = read_body(request, wire, 64 * 1024);
+                if (!body) return;
+                try {
+                    const Json root = Json::parse(*body);
+                    if (!root.is_object() || !root.contains("query") || !root["query"].is_string()) {
+                        return wire.error(400, "invalid_search_query");
+                    }
+                    qreq.query = root["query"].get<std::string>();
+                    if (root.contains("scope")) {
+                        if (!root["scope"].is_string() || !parse_search_scope(root["scope"].get<std::string>(), qreq.scope)) {
+                            return wire.error(400, "invalid_search_scope");
+                        }
+                    }
+                    if (root.contains("bookId")) {
+                        if (!root["bookId"].is_string()) return wire.error(400, "invalid_search_query");
+                        qreq.book_id = root["bookId"].get<std::string>();
+                    }
+                    if (root.contains("editionId")) {
+                        if (!root["editionId"].is_string()) return wire.error(400, "invalid_search_query");
+                        qreq.edition_id = root["editionId"].get<std::string>();
+                    }
+                    if (root.contains("accentInsensitive")) {
+                        if (!root["accentInsensitive"].is_boolean()) return wire.error(400, "invalid_search_query");
+                        qreq.accent_insensitive = root["accentInsensitive"].get<bool>();
+                    }
+                    if (root.contains("limit")) {
+                        if (!root["limit"].is_number_unsigned()) return wire.error(400, "invalid_search_query");
+                        qreq.limit = root["limit"].get<std::size_t>();
+                    }
+                    if (root.contains("offset")) {
+                        if (!root["offset"].is_number_unsigned()) return wire.error(400, "invalid_search_query");
+                        qreq.offset = root["offset"].get<std::size_t>();
+                    }
+                } catch (...) {
+                    return wire.error(400, "invalid_search_query");
+                }
+            } else {
+                std::size_t pos = 0;
+                while (pos < query.size()) {
+                    const auto amp = query.find('&', pos);
+                    const auto param = (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+                    if (!param.empty()) {
+                        const auto eq = param.find('=');
+                        if (eq == std::string_view::npos) return wire.error(400, "invalid_search_query");
+                        const auto k = param.substr(0, eq);
+                        const auto decoded = url_decode_param(param.substr(eq + 1));
+                        if (!decoded) return wire.error(400, "invalid_search_query");
+                        if (k == "q" || k == "query") qreq.query = *decoded;
+                        else if (k == "scope") {
+                            if (!parse_search_scope(*decoded, qreq.scope)) return wire.error(400, "invalid_search_scope");
+                        } else if (k == "bookId") qreq.book_id = *decoded;
+                        else if (k == "editionId") qreq.edition_id = *decoded;
+                        else if (k == "accentInsensitive") {
+                            if (!parse_bool_param(*decoded, qreq.accent_insensitive)) return wire.error(400, "invalid_search_query");
+                        } else if (k == "limit") {
+                            unsigned v = 0;
+                            if (!decimal(*decoded, v, 4)) return wire.error(400, "invalid_search_query");
+                            qreq.limit = v;
+                        } else if (k == "offset") {
+                            unsigned v = 0;
+                            if (!decimal(*decoded, v, 6)) return wire.error(400, "invalid_search_query");
+                            qreq.offset = v;
+                        }
+                    }
+                    if (amp == std::string_view::npos) break;
+                    pos = amp + 1;
+                }
+            }
+
+            try {
+                const auto resp = addons.search_store->search(owner_id, qreq);
+                Json hits = Json::array();
+                for (const auto& h : resp.hits) {
+                    Json hj{
+                        {"kind", h.kind},
+                        {"id", h.id},
+                        {"bookId", h.book_id},
+                        {"editionId", h.edition_id},
+                        {"bookTitle", h.book_title},
+                        {"chapterIndex", h.chapter_index},
+                        {"chapterId", h.chapter_id},
+                        {"chapterTitle", h.chapter_title},
+                        {"chapterHref", h.chapter_href},
+                        {"blockId", h.block_id},
+                        {"utf16Start", h.utf16_start},
+                        {"utf16End", h.utf16_end},
+                        {"matchOffsetUtf16", h.match_offset_utf16},
+                        {"matchLengthUtf16", h.match_length_utf16},
+                        {"cfi", h.cfi},
+                        {"progression", h.progression},
+                        {"snippet", h.snippet},
+                        {"score", h.score},
+                    };
+                    if (!h.anchor_status.empty()) hj["anchorStatus"] = h.anchor_status;
+                    hits.push_back(std::move(hj));
+                }
+                return wire.json(200, Json{
+                    {"ownerId", resp.owner_id},
+                    {"query", resp.query},
+                    {"scope", resp.scope},
+                    {"accentInsensitive", resp.accent_insensitive},
+                    {"totalHits", resp.total_hits},
+                    {"limit", resp.limit},
+                    {"offset", resp.offset},
+                    {"hasMore", resp.has_more},
+                    {"queryTimeMs", resp.query_time_ms},
+                    {"generation", resp.generation},
+                    {"indexMemoryBytes", resp.index_memory_bytes},
+                    {"hits", std::move(hits)},
+                }.dump());
+            } catch (const RuntimeError& e) {
+                return wire.error(400, e.what());
+            }
+        }
+        return wire.error(404, "not_found");
+    }
+
+    void annotation_request(const Request& request, const Connection& wire, const std::string& owner_id) {
+        if (!addons.search_store) return wire.error(404, "not_found");
+        using Json = nlohmann::json;
+        const auto qpos = request.path.find('?');
+        const auto path = (qpos == std::string_view::npos) ? request.path : request.path.substr(0, qpos);
+        const auto query = (qpos == std::string_view::npos) ? std::string_view{} : request.path.substr(qpos + 1);
+
+        if (path == "/v1/annotations" && request.method == "GET") {
+            std::string book_id, edition_id;
+            bool include_deleted = false;
+            std::size_t pos = 0;
+            while (pos < query.size()) {
+                const auto amp = query.find('&', pos);
+                const auto param = (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+                if (!param.empty()) {
+                    const auto eq = param.find('=');
+                    if (eq == std::string_view::npos) return wire.error(400, "invalid_annotations_query");
+                    const auto k = param.substr(0, eq);
+                    const auto decoded = url_decode_param(param.substr(eq + 1));
+                    if (!decoded) return wire.error(400, "invalid_annotations_query");
+                    if (k == "bookId") book_id = *decoded;
+                    else if (k == "editionId") edition_id = *decoded;
+                    else if (k == "includeDeleted") {
+                        if (!parse_bool_param(*decoded, include_deleted)) return wire.error(400, "invalid_annotations_query");
+                    }
+                }
+                if (amp == std::string_view::npos) break;
+                pos = amp + 1;
+            }
+            const auto anns = addons.search_store->list_annotations(owner_id, book_id, edition_id, include_deleted);
+            Json arr = Json::array();
+            for (const auto& a : anns) arr.push_back(annotation_record_to_json(a));
+            return wire.json(200, Json{{"ownerId", owner_id}, {"annotations", std::move(arr)}}.dump());
+        }
+
+        if (path == "/v1/annotations/export" && (request.method == "POST" || request.method == "GET")) {
+            AnnotationExportOptions opts;
+            opts.owner_id = owner_id;
+            if (request.method == "POST") {
+                const auto body = read_body(request, wire, 256 * 1024);
+                if (!body) return;
+                try {
+                    const Json root = Json::parse(*body);
+                    if (!root.is_object()) return wire.error(400, "invalid_export_request");
+                    if (root.contains("format")) {
+                        if (!root["format"].is_string() || !parse_export_format(root["format"].get<std::string>(), opts.format)) {
+                            return wire.error(400, "unsupported_export_format");
+                        }
+                    }
+                    if (root.contains("bookId")) {
+                        if (!root["bookId"].is_string()) return wire.error(400, "invalid_export_request");
+                        opts.book_id = root["bookId"].get<std::string>();
+                    }
+                    if (root.contains("editionId")) {
+                        if (!root["editionId"].is_string()) return wire.error(400, "invalid_export_request");
+                        opts.edition_id = root["editionId"].get<std::string>();
+                    }
+                    if (root.contains("annotationIds")) {
+                        if (!root["annotationIds"].is_array()) return wire.error(400, "invalid_export_request");
+                        for (const auto& id : root["annotationIds"]) {
+                            if (!id.is_string()) return wire.error(400, "invalid_export_request");
+                            opts.annotation_ids.push_back(id.get<std::string>());
+                        }
+                    }
+                    if (root.contains("includeUnresolved")) {
+                        if (!root["includeUnresolved"].is_boolean()) return wire.error(400, "invalid_export_request");
+                        opts.include_unresolved = root["includeUnresolved"].get<bool>();
+                    }
+                    if (root.contains("includeDeleted")) {
+                        if (!root["includeDeleted"].is_boolean()) return wire.error(400, "invalid_export_request");
+                        opts.include_deleted = root["includeDeleted"].get<bool>();
+                    }
+                    if (root.contains("obsidianFrontmatter")) {
+                        if (!root["obsidianFrontmatter"].is_boolean()) return wire.error(400, "invalid_export_request");
+                        opts.obsidian_frontmatter = root["obsidianFrontmatter"].get<bool>();
+                    }
+                    if (root.contains("exportedAt")) {
+                        if (!root["exportedAt"].is_string()) return wire.error(400, "invalid_export_request");
+                        opts.exported_at = root["exportedAt"].get<std::string>();
+                    }
+                } catch (...) {
+                    return wire.error(400, "invalid_export_request");
+                }
+            } else {
+                std::size_t pos = 0;
+                while (pos < query.size()) {
+                    const auto amp = query.find('&', pos);
+                    const auto param = (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+                    if (!param.empty()) {
+                        const auto eq = param.find('=');
+                        if (eq == std::string_view::npos) return wire.error(400, "invalid_export_request");
+                        const auto k = param.substr(0, eq);
+                        const auto decoded = url_decode_param(param.substr(eq + 1));
+                        if (!decoded) return wire.error(400, "invalid_export_request");
+                        if (k == "format") {
+                            if (!parse_export_format(*decoded, opts.format)) return wire.error(400, "unsupported_export_format");
+                        } else if (k == "bookId") opts.book_id = *decoded;
+                        else if (k == "editionId") opts.edition_id = *decoded;
+                        else if (k == "includeUnresolved") {
+                            if (!parse_bool_param(*decoded, opts.include_unresolved)) return wire.error(400, "invalid_export_request");
+                        } else if (k == "includeDeleted") {
+                            if (!parse_bool_param(*decoded, opts.include_deleted)) return wire.error(400, "invalid_export_request");
+                        } else if (k == "obsidianFrontmatter") {
+                            if (!parse_bool_param(*decoded, opts.obsidian_frontmatter)) return wire.error(400, "invalid_export_request");
+                        }
+                    }
+                    if (amp == std::string_view::npos) break;
+                    pos = amp + 1;
+                }
+            }
+
+            const auto exported = addons.search_store->export_annotations(owner_id, opts);
+            std::string header = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
+                                 "Content-Type: " + exported.content_type + "\r\n"
+                                 "Content-Disposition: attachment; filename=\"annotations" + exported.suggested_extension + "\"\r\n"
+                                 "X-Holos-Local-Export: true\r\n"
+                                 "X-Holos-Export-SHA256: " + exported.sha256_hex + "\r\n"
+                                 "X-Holos-Annotation-Count: " + std::to_string(exported.annotation_count) + "\r\n"
+                                 "X-Holos-Working-Anchors: " + std::to_string(exported.working_anchor_count) + "\r\n"
+                                 "X-Holos-Unresolved-Anchors: " + std::to_string(exported.unresolved_anchor_count) + "\r\n"
+                                 "Content-Length: " + std::to_string(exported.body.size()) + "\r\n\r\n";
+            if (wire.write(header)) wire.write(exported.body);
+            return;
+        }
+
+        constexpr std::string_view ann_prefix = "/v1/annotations/";
+        if (path.starts_with(ann_prefix)) {
+            const auto ann_id = path.substr(ann_prefix.size());
+            if (ann_id.find('/') != std::string_view::npos || !valid_annotation_id(ann_id)) {
+                return wire.error(400, "invalid_annotation_id");
+            }
+            if (request.method == "PUT") {
+                const auto body = read_body(request, wire, 512 * 1024);
+                if (!body) return;
+                try {
+                    const Json root = Json::parse(*body);
+                    AnnotationRecord rec;
+                    if (!parse_annotation_record_json(root, rec)) return wire.error(400, "invalid_annotation");
+                    if (rec.id.empty()) rec.id = std::string(ann_id);
+                    else if (rec.id != ann_id) return wire.error(400, "annotation_id_mismatch");
+                    if (!valid_search_book_id(rec.book_id)) return wire.error(400, "invalid_book_id");
+                    const auto res = addons.search_store->upsert_annotation(owner_id, rec);
+                    return wire.json(200, mutation_result_to_json(res).dump());
+                } catch (...) {
+                    return wire.error(400, "invalid_annotation");
+                }
+            }
+            if (request.method == "DELETE") {
+                const auto res = addons.search_store->delete_annotation(owner_id, ann_id);
+                if (!res) return wire.error(404, "not_found");
+                return wire.json(200, mutation_result_to_json(*res).dump());
+            }
+            return wire.error(405, "method_not_allowed");
+        }
+        return wire.error(404, "not_found");
     }
 
     void opds_request(const Request& request, const Connection& wire) {
@@ -1985,6 +2623,13 @@ struct GatewayState {
             if (!authed) return wire.error(401, "unauthorized", "WWW-Authenticate: Bearer\r\n");
             caller = std::move(*authed);
         }
+        if (request.path == "/v1/search" || request.path.starts_with("/v1/search/")) {
+            return search_request(request, wire, caller.id);
+        }
+        if (request.path == "/v1/annotations" || request.path.starts_with("/v1/annotations/") ||
+            request.path.starts_with("/v1/annotations?")) {
+            return annotation_request(request, wire, caller.id);
+        }
         if (request.path == "/v1/emotion-pacing-prepared" && request.method == "POST") {
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
             if (addons.paragraph_pacing) return estimate_paragraph(request, wire);
@@ -2050,6 +2695,26 @@ struct GatewayState {
                     {"catalog", "/v1/opds/catalog.xml"},
                     {"mediaType", "application/atom+xml;profile=opds-catalog;kind=acquisition"},
                     {"readOnly", true}
+                };
+            }
+            if (addons.search_store) {
+                result["search"] = {
+                    {"version", 1},
+                    {"ownerScope", caller.id},
+                    {"annotationIndexing", addons.search_store->annotation_indexing_enabled()},
+                    {"booksEndpoint", "/v1/search/books"},
+                    {"queryEndpoint", "/v1/search/query"},
+                    {"statsEndpoint", "/v1/search/stats"},
+                    {"maxQueryCodePoints", max_search_query_code_points},
+                    {"maxLimit", max_search_limit},
+                };
+                result["annotationExport"] = {
+                    {"version", 1},
+                    {"ownerScope", caller.id},
+                    {"localExportOnly", true},
+                    {"annotationsEndpoint", "/v1/annotations"},
+                    {"exportEndpoint", "/v1/annotations/export"},
+                    {"formats", {"markdown", "json", "text", "html"}},
                 };
             }
             if (addons.sync_store) {
@@ -2472,6 +3137,7 @@ struct GatewayState {
     }
 };
 
+
 PcmSink::PcmSink(std::function<bool()> cancelled, std::function<bool(std::span<const std::int16_t>)> send,
                  std::function<void(TimingSpan)> on_span)
     : cancelled_(std::move(cancelled)), send_(std::move(send)), on_span_(std::move(on_span)) {}
@@ -2587,6 +3253,8 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
     if (!loopback && !state_->owners) throw std::invalid_argument("non-loopback bind requires bearer token");
     if (!state_->owners && (!state_->adaptive_offline.empty() || state_->addons.flash_offline))
         throw std::invalid_argument("optional jobs require auth");
+    if (!state_->owners && state_->addons.search_store)
+        throw std::invalid_argument("search store requires auth");
     if (state_->addons.timing_diagnostics) state_->timings = std::make_shared<TimingDiagnostics>();
     ProfileGeneration initial_profile;
     initial_profile.profile_id = state_->addons.profile_id.empty()

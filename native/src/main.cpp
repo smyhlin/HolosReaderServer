@@ -1,5 +1,6 @@
 #include "frontend.hpp"
 #include "holos/gateway.hpp"
+#include "holos/library_search.hpp"
 #include "holos/opds_catalog.hpp"
 #include "holos/owner_store.hpp"
 #include "holos/sync_store.hpp"
@@ -207,12 +208,14 @@ int main(int argc,char** argv) {
             threads=env("HOLOS_THREADS","4"), triton_url=env("HOLOS_TRITON_URL"),
             triton_decoder_batch=env("HOLOS_TRITON_DECODER_BATCH","1"),
             opds_library_dir=env("HOLOS_OPDS_LIBRARY_DIR"),
-            sync_state_dir=env("HOLOS_SYNC_STATE_DIR");
+            sync_state_dir=env("HOLOS_SYNC_STATE_DIR"),
+            search_store_dir=env("HOLOS_SEARCH_STORE");
         bool probe=false, stress=env("HOLOS_STRESS","0")=="1", private_lan_http=false,
              adaptive=env("HOLOS_ADAPTIVE_VOICES","0")=="1", flashsr=env("HOLOS_FLASHSR","0")=="1",
              timing_diagnostics=env("HOLOS_TIMING_DIAGNOSTICS","0")=="1",
              openai_speech_adapter=env("HOLOS_OPENAI_SPEECH_ADAPTER","0")=="1",
-             warmup=env("HOLOS_WARMUP","1")!="0";
+             warmup=env("HOLOS_WARMUP","1")!="0",
+             annotation_indexing=env("HOLOS_ANNOTATION_INDEXING","1")!="0";
         std::string memory_budget_mb=env("HOLOS_MEMORY_BUDGET_MB","0");
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
         std::string emotion_manifest;
@@ -228,7 +231,8 @@ int main(int argc,char** argv) {
                          <<" [--token-file path | --owners-file path] [--threads n] [--backend cpu|triton|triton-cuda]"
                          <<" [--triton-url http://host:8000] [--triton-decoder-batch 1..8] [--stress] [--probe]"
                          <<" [--allow-private-lan-http] [--adaptive-voices] [--all-holos-voices] [--flashsr]"
-                         <<" [--opds-library-dir path] [--sync-state-dir path] [--openai-speech-adapter] [--no-warmup] [--memory-budget-mb n]"
+                         <<" [--opds-library-dir path] [--sync-state-dir path] [--search-store path] [--disable-annotation-indexing]"
+                         <<" [--openai-speech-adapter] [--no-warmup] [--memory-budget-mb n]"
                          <<" [--migrate-voice-store dir [--migrate-owner id]]\n";
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
                 std::cout<<"Operator-local bounded profile (off by default): --local-emotion-manifest absolute_path\n";
@@ -247,6 +251,7 @@ int main(int argc,char** argv) {
             if(arg=="--timing-diagnostics") {timing_diagnostics=true;continue;}
             if(arg=="--openai-speech-adapter") {openai_speech_adapter=true;continue;}
             if(arg=="--no-warmup") {warmup=false;continue;}
+            if(arg=="--disable-annotation-indexing") {annotation_indexing=false;continue;}
             if(i+1>=argc) throw holos::RuntimeError("argument_requires_value");
             const std::string_view value=argv[++i];
             if(arg=="--assets") asset=value;
@@ -263,6 +268,7 @@ int main(int argc,char** argv) {
             else if(arg=="--triton-decoder-batch") triton_decoder_batch=value;
             else if(arg=="--opds-library-dir") opds_library_dir=value;
             else if(arg=="--sync-state-dir") sync_state_dir=value;
+            else if(arg=="--search-store") search_store_dir=value;
             else if(arg=="--memory-budget-mb") memory_budget_mb=value;
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
             else if(arg=="--local-emotion-manifest") {
@@ -365,8 +371,12 @@ int main(int argc,char** argv) {
             addons.opds_catalog = std::make_shared<holos::OpdsCatalog>(opds_library_dir);
         }
         if (!sync_state_dir.empty()) {
-            if (token.empty()) throw holos::RuntimeError("sync_token_required");
+            if (!has_auth) throw holos::RuntimeError("sync_token_required");
             addons.sync_store = std::make_shared<holos::SyncStore>(sync_state_dir);
+        }
+        if (!search_store_dir.empty()) {
+            if (!has_auth) throw holos::RuntimeError("search_store_requires_auth");
+            addons.search_store = std::make_shared<holos::LibrarySearchStore>(search_store_dir, annotation_indexing);
         }
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
         const auto pacing_assets=env("HOLOS_EMOTION_ASSETS");

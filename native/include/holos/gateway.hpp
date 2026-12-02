@@ -68,6 +68,8 @@ public:
     virtual std::string_view backend() const noexcept = 0;
     // Verified offline Save timing granularity advertised in /v1/capabilities ("block", "sentence", "word").
     virtual std::string_view offline_timing_granularity() const noexcept { return "block"; }
+    // Verified live Play timing granularity advertised in /v1/capabilities ("block", "sentence", "word").
+    virtual std::string_view live_timing_granularity() const noexcept { return offline_timing_granularity(); }
     // A successful run without output returns HTTP 422.
     virtual bool supports_prepared_text() const noexcept { return false; }
     virtual bool valid_prepared_text(std::string_view) const { return false; }

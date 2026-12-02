@@ -1,6 +1,7 @@
 #pragma once
 
 #include "holos/narration_controls.hpp"
+#include "holos/owner_store.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -15,19 +16,10 @@ namespace holos {
 class ContextualStress;
 class LibrarySearchStore;
 class OpdsCatalog;
+class SyncStore;
 class VoiceEnrollment;
 struct PrivateVoice;
 
-struct OwnerAuthEntry {
-    std::string id;
-    std::string display_name;
-    std::string role = "owner";
-    std::vector<std::string> tokens;
-    bool revoked = false;
-};
-
-// Loads C11-compatible multi-owner JSON config (version 1, owners[].id/token(s)/role/revoked).
-std::vector<OwnerAuthEntry> load_owners_file(const std::string& path);
 inline constexpr std::string_view voice_id = "holos-uk";
 inline constexpr int sample_rate = 24000;
 
@@ -102,17 +94,21 @@ struct AudioAddonEngines {
     std::shared_ptr<research::EmotionExperiment> emotion; // Experimental binary only; otherwise rejected.
     std::shared_ptr<ContextualStress> contextual_stress;
     std::shared_ptr<research::ParagraphPacing> paragraph_pacing;
+    // Optional opt-in multi-owner registry. When null, Gateway preserves single-operator token behavior.
+    std::shared_ptr<OwnerRegistry> owners;
     // Optional owner-only voice registry, with shared live and offline Holos engines.
     std::shared_ptr<VoiceEnrollment> voice_enrollment;
     std::function<std::shared_ptr<Engine>(const PrivateVoice&, bool offline, bool flash)> private_voice;
     // Optional read-only OPDS 1.2 catalog for an operator-owned EPUB directory. Off by default.
     std::shared_ptr<OpdsCatalog> opds_catalog;
+    // Optional opt-in cross-device metadata sync store (#27). Off by default.
+    std::shared_ptr<SyncStore> sync_store;
     // Optional owner-scoped library search & annotation export store (#25, #29). Off by default.
     std::shared_ptr<LibrarySearchStore> search_store;
-    // Optional multi-owner credentials compatible with C11 --owners-file. Empty uses single token.
-    std::vector<OwnerAuthEntry> owners;
     // Opt-in sanitized monotonic timing diagnostics (/v1/diagnostics/timings). Off by default.
     bool timing_diagnostics = false;
+    // Opt-in OpenAI-compatible POST /v1/audio/speech adapter. Off by default.
+    bool openai_speech_adapter = false;
     // Optional overrides (ms) for socket I/O stall timeout and per-request connection deadline.
     // Zero keeps production defaults (10s stall timeout, 120s connection deadline).
     std::uint32_t io_timeout_ms = 0;
@@ -143,6 +139,7 @@ public:
     std::shared_ptr<const ProfileGeneration> stage_and_activate(std::function<ProfileGeneration()> loader);
     std::size_t retire_under_pressure();
     ProfileDiagnosticsSnapshot profile_diagnostics() const;
+    std::shared_ptr<OwnerRegistry> owner_registry() const noexcept;
 private:
     int listener_ = -1;
     std::uint16_t port_ = 0;

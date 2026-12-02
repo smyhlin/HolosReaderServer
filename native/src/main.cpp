@@ -2,6 +2,8 @@
 #include "holos/gateway.hpp"
 #include "holos/library_search.hpp"
 #include "holos/opds_catalog.hpp"
+#include "holos/owner_store.hpp"
+#include "holos/sync_store.hpp"
 #ifdef HOLOS_CONTEXTUAL_STRESS
 #include "holos/contextual_stress.hpp"
 #endif
@@ -200,15 +202,18 @@ int main(int argc,char** argv) {
     try {
         std::string asset=env("HOLOS_ASSETS","models/onnx"), lib=env("HOLOS_ORT_LIBRARY","/opt/onnxruntime/lib/libonnxruntime.so");
         std::string bind=env("HOLOS_BIND","127.0.0.1"),tokenfile=env("HOLOS_TOKEN_FILE"),
+            ownersfile=env("HOLOS_OWNERS_FILE"),
+            migrate_voice_store, migrate_owner=std::string(holos::default_single_owner_id),
             port=env("HOLOS_PORT","8787"), backend=env("HOLOS_BACKEND","cpu"),
             threads=env("HOLOS_THREADS","4"), triton_url=env("HOLOS_TRITON_URL"),
             triton_decoder_batch=env("HOLOS_TRITON_DECODER_BATCH","1"),
             opds_library_dir=env("HOLOS_OPDS_LIBRARY_DIR"),
-            search_store_dir=env("HOLOS_SEARCH_STORE"),
-            owners_file=env("HOLOS_OWNERS_FILE");
+            sync_state_dir=env("HOLOS_SYNC_STATE_DIR"),
+            search_store_dir=env("HOLOS_SEARCH_STORE");
         bool probe=false, stress=env("HOLOS_STRESS","0")=="1", private_lan_http=false,
              adaptive=env("HOLOS_ADAPTIVE_VOICES","0")=="1", flashsr=env("HOLOS_FLASHSR","0")=="1",
              timing_diagnostics=env("HOLOS_TIMING_DIAGNOSTICS","0")=="1",
+             openai_speech_adapter=env("HOLOS_OPENAI_SPEECH_ADAPTER","0")=="1",
              warmup=env("HOLOS_WARMUP","1")!="0",
              annotation_indexing=env("HOLOS_ANNOTATION_INDEXING","1")!="0";
         std::string memory_budget_mb=env("HOLOS_MEMORY_BUDGET_MB","0");
@@ -223,11 +228,12 @@ int main(int argc,char** argv) {
             const std::string_view arg=argv[i];
             if(arg=="--help") {
                 std::cout<<"holos-reader-server [--assets path] [--ort-library so] [--bind IP] [--port n]"
-                         <<" [--token-file path] [--threads n] [--backend cpu|triton|triton-cuda]"
+                         <<" [--token-file path | --owners-file path] [--threads n] [--backend cpu|triton|triton-cuda]"
                          <<" [--triton-url http://host:8000] [--triton-decoder-batch 1..8] [--stress] [--probe]"
                          <<" [--allow-private-lan-http] [--adaptive-voices] [--all-holos-voices] [--flashsr]"
-                         <<" [--opds-library-dir path] [--search-store path] [--disable-annotation-indexing]"
-                         <<" [--owners-file path] [--no-warmup] [--memory-budget-mb n]\n";
+                         <<" [--opds-library-dir path] [--sync-state-dir path] [--search-store path] [--disable-annotation-indexing]"
+                         <<" [--openai-speech-adapter] [--no-warmup] [--memory-budget-mb n]"
+                         <<" [--migrate-voice-store dir [--migrate-owner id]]\n";
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
                 std::cout<<"Operator-local bounded profile (off by default): --local-emotion-manifest absolute_path\n";
 #endif
@@ -243,6 +249,7 @@ int main(int argc,char** argv) {
             if(arg=="--stress") {stress=true;continue;}
             if(arg=="--allow-private-lan-http") {private_lan_http=true;continue;}
             if(arg=="--timing-diagnostics") {timing_diagnostics=true;continue;}
+            if(arg=="--openai-speech-adapter") {openai_speech_adapter=true;continue;}
             if(arg=="--no-warmup") {warmup=false;continue;}
             if(arg=="--disable-annotation-indexing") {annotation_indexing=false;continue;}
             if(i+1>=argc) throw holos::RuntimeError("argument_requires_value");
@@ -252,13 +259,16 @@ int main(int argc,char** argv) {
             else if(arg=="--bind") bind=value;
             else if(arg=="--port") port=value;
             else if(arg=="--token-file") tokenfile=value;
+            else if(arg=="--owners-file") ownersfile=value;
+            else if(arg=="--migrate-voice-store") migrate_voice_store=value;
+            else if(arg=="--migrate-owner") migrate_owner=value;
             else if(arg=="--threads") threads=value;
             else if(arg=="--backend") backend=value;
             else if(arg=="--triton-url") triton_url=value;
             else if(arg=="--triton-decoder-batch") triton_decoder_batch=value;
             else if(arg=="--opds-library-dir") opds_library_dir=value;
+            else if(arg=="--sync-state-dir") sync_state_dir=value;
             else if(arg=="--search-store") search_store_dir=value;
-            else if(arg=="--owners-file") owners_file=value;
             else if(arg=="--memory-budget-mb") memory_budget_mb=value;
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
             else if(arg=="--local-emotion-manifest") {
@@ -275,13 +285,25 @@ int main(int argc,char** argv) {
 #endif
             else throw holos::RuntimeError("unknown_argument");
         }
+        if (!migrate_voice_store.empty()) {
+            const auto report = holos::migrate_single_owner_voice_store(migrate_voice_store, migrate_owner);
+            std::cout << "{\"targetOwnerId\":\"" << report.target_owner_id
+                      << "\",\"migratedRecords\":" << report.migrated_records
+                      << ",\"skippedAlreadyMigrated\":" << report.skipped_already_migrated << "}\n";
+            return 0;
+        }
         adaptive=adaptive||all_voices;
         sigset_t stop_signals;
         sigemptyset(&stop_signals); sigaddset(&stop_signals,SIGINT); sigaddset(&stop_signals,SIGTERM);
         pthread_sigmask(SIG_BLOCK,&stop_signals,nullptr);
 
         std::string token=env("HOLOS_TOKEN");
-        if(!tokenfile.empty()) {
+        std::shared_ptr<holos::OwnerRegistry> owners_registry;
+        if (!ownersfile.empty()) {
+            if (!tokenfile.empty() || std::getenv("HOLOS_TOKEN"))
+                throw holos::RuntimeError("multiple_token_sources");
+            owners_registry = holos::OwnerRegistry::from_file(ownersfile);
+        } else if(!tokenfile.empty()) {
             if(std::getenv("HOLOS_TOKEN")) throw holos::RuntimeError("multiple_token_sources");
             auto file=std::ifstream(tokenfile,std::ios::binary);
             if(!file) throw holos::RuntimeError("token_file_unreadable");
@@ -291,12 +313,8 @@ int main(int argc,char** argv) {
             token.assign(buf,static_cast<std::size_t>(file.gcount()));
             while(!token.empty()&&(token.back()=='\n'||token.back()=='\r')) token.pop_back();
         }
-        std::vector<holos::OwnerAuthEntry> owners;
-        if (!owners_file.empty()) {
-            if (!token.empty() || !tokenfile.empty()) throw holos::RuntimeError("multiple_token_sources");
-            owners = holos::load_owners_file(owners_file);
-        }
-        const bool has_auth = !token.empty() || !owners.empty();
+        const bool has_auth = !token.empty() || static_cast<bool>(owners_registry);
+        const bool has_file_auth = (!tokenfile.empty() && !token.empty()) || (!ownersfile.empty() && static_cast<bool>(owners_registry));
         const auto thread_count=number(threads,1,8);
         const auto gpu=backend=="triton-cuda";
         const auto decoder_batch=number(triton_decoder_batch,1,8);
@@ -327,7 +345,7 @@ int main(int argc,char** argv) {
         std::optional<holos::research::LocalEmotionResources> emotion_resources;
         if(!emotion_manifest.empty()) {
             try {
-                if(tokenfile.empty()||token.empty()||private_lan_http||(bind!="127.0.0.1"&&bind!="::1")||
+                if(!has_file_auth||private_lan_http||(bind!="127.0.0.1"&&bind!="::1")||
                    model!="holos"||backend!="cpu"||stress||flashsr||!jobs||!adaptive||all_voices||probe||thread_count!=1)
                     throw holos::research::BlockError("emotion_local_requires_loopback_auth_holos_cpu_prepared_jobs");
                 local_emotion=holos::research::open_local_emotion_manifest(emotion_manifest);
@@ -346,12 +364,15 @@ int main(int argc,char** argv) {
 #endif
         holos::AdaptiveEngines catalog;
         holos::AudioAddonEngines addons;
+        addons.owners = owners_registry;
         addons.timing_diagnostics = timing_diagnostics;
+        addons.openai_speech_adapter = openai_speech_adapter;
         if (!opds_library_dir.empty()) {
             addons.opds_catalog = std::make_shared<holos::OpdsCatalog>(opds_library_dir);
         }
-        if (!owners.empty()) {
-            addons.owners = std::move(owners);
+        if (!sync_state_dir.empty()) {
+            if (!has_auth) throw holos::RuntimeError("sync_token_required");
+            addons.sync_store = std::make_shared<holos::SyncStore>(sync_state_dir);
         }
         if (!search_store_dir.empty()) {
             if (!has_auth) throw holos::RuntimeError("search_store_requires_auth");
@@ -361,7 +382,7 @@ int main(int argc,char** argv) {
         const auto pacing_assets=env("HOLOS_EMOTION_ASSETS");
         if (!pacing_assets.empty()) {
             try {
-                if (tokenfile.empty() || token.empty() || private_lan_http ||
+                if (!has_file_auth || private_lan_http ||
                     (bind!="127.0.0.1" && bind!="::1") || !jobs || probe)
                     throw holos::research::BlockError("paragraph_pacing_requires_loopback_and_auth");
                 addons.paragraph_pacing=std::make_shared<holos::research::ParagraphPacing>(pacing_assets,lib);
@@ -490,7 +511,7 @@ int main(int argc,char** argv) {
                 if (!voice_assets.empty() || !voice_store.empty()) {
                     try {
                         if (voice_assets.empty() || voice_store.empty() || !adaptive || stress || !prepared_backend ||
-                            tokenfile.empty() || token.empty() || private_lan_http || (bind!="127.0.0.1" && bind!="::1"))
+                            !has_file_auth || private_lan_http || (bind!="127.0.0.1" && bind!="::1"))
                             throw holos::RuntimeError("private_voice_requires_authenticated_prepared_holos");
                         addons.voice_enrollment=std::make_shared<holos::VoiceEnrollment>(voice_store,voice_assets,lib);
                         addons.private_voice=[live_model,jobs_model,live_flash_processor,offline_flash_processor,all_voices,live_backend,save_backend](
@@ -512,7 +533,7 @@ int main(int argc,char** argv) {
 #ifdef HOLOS_CONTEXTUAL_STRESS
         if (!contextual_manifest.empty()) {
             try {
-                if (tokenfile.empty() || token.empty() || private_lan_http || (bind!="127.0.0.1" && bind!="::1") ||
+                if (!has_file_auth || private_lan_http || (bind!="127.0.0.1" && bind!="::1") ||
                     model!="holos" || !prepared_backend || stress || !offline)
                     throw holos::RuntimeError("contextual_requires_authenticated_prepared_holos");
                 addons.contextual_stress=std::make_shared<holos::ContextualStress>(contextual_manifest,lib);

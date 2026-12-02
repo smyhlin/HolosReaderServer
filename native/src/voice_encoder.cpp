@@ -92,6 +92,15 @@ SpeakerEmbedding::SpeakerEmbedding(std::span<const float> normalized) {
     tensor_ = Tensor{{1, voice_embedding_size}, F32(normalized.begin(), normalized.end())};
 }
 
+SpeakerEmbedding SpeakerEmbedding::from_preset_vector(std::span<const float> values) {
+    if (values.size() != voice_embedding_size) throw RuntimeError("invalid_voice_embedding");
+    const double sq = squared_norm(values);
+    if (!(sq > 1e-12 && std::isfinite(sq))) throw RuntimeError("invalid_voice_embedding");
+    SpeakerEmbedding embedding;
+    embedding.tensor_ = Tensor{{1, voice_embedding_size}, F32(values.begin(), values.end())};
+    return embedding;
+}
+
 struct VoiceEncoder::State {
     Ort::Env env{ORT_LOGGING_LEVEL_FATAL, "holos-voice-encoder"};
     Ort::Session session{nullptr};

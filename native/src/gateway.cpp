@@ -1,6 +1,7 @@
 #include "holos/gateway.hpp"
 #include "holos/library_search.hpp"
 #include "holos/opds_catalog.hpp"
+#include "holos/sync_store.hpp"
 #include "opus_ogg.hpp"
 #include "holos/voice_enrollment.hpp"
 #ifdef HOLOS_CONTEXTUAL_STRESS
@@ -254,13 +255,13 @@ bool headers_valid(Request& request, const Connection& wire) {
     return false;
 }
 
-bool authorized(const Request& request, const Auth& expected) {
+std::optional<OwnerIdentity> authenticate_request(const Request& request, OwnerRegistry& registry, bool allow_basic) {
+    registry.reload_if_changed();
     auto [count, supplied] = request.header("authorization");
-    if (count != 1 || supplied.size() > expected.size() || supplied.find('\0') != std::string_view::npos)
-        return false;
-    Auth padded{};
-    std::memcpy(padded.data(), supplied.data(), supplied.size());
-    return CRYPTO_memcmp(padded.data(), expected.data(), padded.size()) == 0;
+    if (count != 1 || supplied.find('\0') != std::string_view::npos) return std::nullopt;
+    if (auto owner = registry.authenticate_bearer(supplied)) return owner;
+    if (!allow_basic || supplied.size() <= 6 || !iequals(supplied.substr(0, 6), "Basic ")) return std::nullopt;
+    return std::nullopt;
 }
 
 bool is_opds_path(std::string_view raw_path) {
@@ -300,24 +301,6 @@ std::optional<std::string> decode_base64_strict(std::string_view input) {
         if (!pad3) out.push_back(static_cast<char>(triple & 0xff));
     }
     return out;
-}
-
-struct CompiledOwnerAuth {
-    std::string id;
-    std::string role;
-    std::vector<Auth> tokens;
-};
-
-bool valid_bearer_token_str(std::string_view token) noexcept {
-    if (token.size() < 32 || token.size() > 256) return false;
-    return std::all_of(token.begin(), token.end(), [](unsigned char ch) { return ch >= 33 && ch <= 126; });
-}
-
-Auth make_bearer_auth(std::string_view token) {
-    Auth expected{};
-    std::memcpy(expected.data(), "Bearer ", 7);
-    std::memcpy(expected.data() + 7, token.data(), token.size());
-    return expected;
 }
 
 std::optional<std::string> url_decode_param(std::string_view raw) {
@@ -584,21 +567,17 @@ bool parse_annotation_record_json(const nlohmann::json& j, AnnotationRecord& out
     return true;
 }
 
-bool authorized_opds(const Request& request, const Auth& expected) {
-    if (authorized(request, expected)) return true;
+std::optional<OwnerIdentity> authenticate_opds(const Request& request, OwnerRegistry& registry) {
+    if (auto owner = authenticate_request(request, registry, false)) return owner;
     auto [count, supplied] = request.header("authorization");
-    if (count != 1 || supplied.size() <= 6 || supplied.find('\0') != std::string_view::npos) return false;
-    if (!iequals(supplied.substr(0, 6), "Basic ")) return false;
+    if (count != 1 || supplied.size() <= 6 || supplied.find('\0') != std::string_view::npos) return std::nullopt;
+    if (!iequals(supplied.substr(0, 6), "Basic ")) return std::nullopt;
     const auto decoded = decode_base64_strict(supplied.substr(6));
-    if (!decoded || decoded->find('\0') != std::string::npos) return false;
+    if (!decoded || decoded->find('\0') != std::string::npos) return std::nullopt;
     const auto colon = decoded->find(':');
-    if (colon == std::string::npos) return false;
+    if (colon == std::string::npos) return std::nullopt;
     const std::string_view password = std::string_view(*decoded).substr(colon + 1);
-    if (password.empty() || 7 + password.size() > expected.size()) return false;
-    Auth padded{};
-    std::memcpy(padded.data(), "Bearer ", 7);
-    std::memcpy(padded.data() + 7, password.data(), password.size());
-    return CRYPTO_memcmp(padded.data(), expected.data(), padded.size()) == 0;
+    return registry.authenticate_basic_password(password);
 }
 
 struct InvalidPayload {};
@@ -1105,35 +1084,8 @@ std::optional<std::string> read_body(const Request& request, const Connection& w
 struct GatewayState {
     std::shared_ptr<Engine> engine;
     std::unique_ptr<ProfileRegistry> profiles;
-    std::optional<Auth> auth;
-    std::vector<CompiledOwnerAuth> owner_auth;
+    std::shared_ptr<OwnerRegistry> owners;
     std::shared_ptr<TimingDiagnostics> timings;
-
-    bool has_auth() const noexcept {
-        return auth.has_value() || !owner_auth.empty();
-    }
-
-    std::optional<std::string> authenticate_owner(const Request& request) const {
-        if (!has_auth()) return std::string(default_search_owner_id);
-        if (auth && authorized(request, *auth)) return std::string(default_search_owner_id);
-        for (const auto& owner : owner_auth) {
-            for (const auto& tok : owner.tokens) {
-                if (authorized(request, tok)) return owner.id;
-            }
-        }
-        return std::nullopt;
-    }
-
-    bool authorized_opds_any(const Request& request) const {
-        if (!has_auth()) return true;
-        if (auth && authorized_opds(request, *auth)) return true;
-        for (const auto& owner : owner_auth) {
-            for (const auto& tok : owner.tokens) {
-                if (authorized_opds(request, tok)) return true;
-            }
-        }
-        return false;
-    }
     std::unique_ptr<Jobs> jobs;
     VoiceCatalog adaptive_live, adaptive_offline, legacy_adaptive_live, legacy_adaptive_offline;
     VoiceCatalog mixed_live, mixed_offline, mixed_flash_live, mixed_flash_offline;
@@ -1159,8 +1111,8 @@ struct GatewayState {
         return profiles;
     }
 
-    std::vector<PrivateVoice> enrolled_voices() const {
-        return addons.voice_enrollment ? addons.voice_enrollment->list() : std::vector<PrivateVoice>{};
+    std::vector<PrivateVoice> enrolled_voices(std::string_view owner_id) const {
+        return addons.voice_enrollment ? addons.voice_enrollment->list(owner_id) : std::vector<PrivateVoice>{};
     }
 
     static nlohmann::json private_voice_descriptor(const PrivateVoice& voice) {
@@ -1628,13 +1580,65 @@ struct GatewayState {
         return wire.error(404, "not_found");
     }
 
-    void private_voice_request(const Request& request, const Connection& wire) {
-        if (!auth || !addons.voice_enrollment) return wire.error(404,"not_found");
+    void sync_request(const Request& request, const Connection& wire, const OwnerIdentity& caller) {
+        if (!addons.sync_store) return wire.error(422, "sync_unavailable");
+        const auto q = request.path.find('?');
+        const auto path = (q == std::string_view::npos) ? request.path : request.path.substr(0, q);
+        const auto query = (q == std::string_view::npos) ? std::string_view{} : request.path.substr(q + 1);
+        const std::string_view owner_id = caller.id;
+
+        if (path == "/v1/sync/status" && request.method == "GET") {
+            const auto res = addons.sync_store->status(owner_id);
+            if (res.status != 200) return wire.error(res.status, res.error_code);
+            return wire.json(200, res.body_json);
+        }
+        if (path == "/v1/sync/events" && request.method == "GET") {
+            std::uint64_t since = 0;
+            std::size_t limit = 100;
+            std::size_t pos = 0;
+            while (pos < query.size()) {
+                const auto amp = query.find('&', pos);
+                const auto part = (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+                const auto eq = part.find('=');
+                if (eq != std::string_view::npos) {
+                    const auto k = part.substr(0, eq);
+                    const auto v = part.substr(eq + 1);
+                    if (k == "since") {
+                        std::uint64_t parsed = 0;
+                        const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), parsed);
+                        if (ec != std::errc{} || ptr != v.data() + v.size()) return wire.error(400, "invalid_since");
+                        since = parsed;
+                    } else if (k == "limit") {
+                        std::size_t parsed = 0;
+                        const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), parsed);
+                        if (ec != std::errc{} || ptr != v.data() + v.size() || parsed == 0) return wire.error(400, "invalid_limit");
+                        limit = parsed;
+                    }
+                }
+                if (amp == std::string_view::npos) break;
+                pos = amp + 1;
+            }
+            const auto res = addons.sync_store->pull_events(owner_id, since, limit);
+            if (res.status != 200) return wire.error(res.status, res.error_code);
+            return wire.json(200, res.body_json);
+        }
+        if (path == "/v1/sync/events" && request.method == "POST") {
+            const auto body = read_body(request, wire, sync_max_request_bytes);
+            if (!body) return;
+            const auto res = addons.sync_store->push_events(owner_id, *body);
+            if (res.status != 200) return wire.error(res.status, res.error_code);
+            return wire.json(200, res.body_json);
+        }
+        return wire.error(404, "not_found");
+    }
+
+    void private_voice_request(const Request& request, const Connection& wire, const OwnerIdentity& caller) {
+        if (!owners || !addons.voice_enrollment) return wire.error(404,"not_found");
         constexpr std::string_view enrollment_prefix="/v1/voice-enrollments/";
         constexpr std::string_view voice_prefix="/v1/private-voices/";
         if (request.method=="GET" && request.path=="/v1/private-voices") {
             auto voices=nlohmann::json::array();
-            for (const auto& voice:enrolled_voices()) voices.push_back(private_voice_descriptor(voice));
+            for (const auto& voice:enrolled_voices(caller.id)) voices.push_back(private_voice_descriptor(voice));
             return wire.json(200,nlohmann::json{{"voices",voices}}.dump());
         }
         try {
@@ -1645,11 +1649,12 @@ struct GatewayState {
                 const auto wav=read_body(request,wire,voice_reference_max_bytes,"audio/wav");
                 if (!wav) return;
                 const auto voice=addons.voice_enrollment->enroll(key,sha256(*wav),*wav,
-                    [&]{return stopped.load(std::memory_order_acquire) || wire.cancelled();});
+                    [&]{return stopped.load(std::memory_order_acquire) || wire.cancelled();},
+                    caller.id, caller.quota.max_private_voices);
                 return wire.json(200,private_voice_descriptor(voice).dump());
             }
             if (request.method=="DELETE" && request.path.starts_with(voice_prefix)) {
-                if (!addons.voice_enrollment->erase(request.path.substr(voice_prefix.size())))
+                if (!addons.voice_enrollment->erase(request.path.substr(voice_prefix.size()), caller.id))
                     return wire.error(404,"private_voice_unavailable");
                 return wire.json(200,R"({"deleted":true})");
             }
@@ -1697,9 +1702,9 @@ struct GatewayState {
 
     std::atomic_size_t downloads = 0;
 
-    void offline(const Request& req, const Connection& wire) {
+    void offline(const Request& req, const Connection& wire, const OwnerIdentity& caller) {
         using Json = nlohmann::json;
-        if (!auth || !jobs) return wire.error(404,"not_found");
+        if (!owners || !jobs) return wire.error(404,"not_found");
         constexpr std::string_view base = "/v1/jobs";
         bool keyed = req.method == "PUT" && req.path.starts_with("/v1/jobs/");
         if ((req.path == base && req.method == "POST") || keyed) {
@@ -1714,7 +1719,7 @@ struct GatewayState {
             const auto fingerprint=sha256(*raw);
             if (keyed) {
                 std::unique_lock lock(jobs->mutex);
-                if (const auto existing=jobs->lookup(key)) {
+                if (const auto existing=jobs->lookup(caller.id, key)) {
                     lock.unlock();
                     if (existing->fingerprint!=fingerprint) return wire.error(409,"job_id_conflict");
                     return wire.json(202,submit_receipt(key,*existing).dump());
@@ -1825,7 +1830,7 @@ struct GatewayState {
                             recipe=flashsr ? flash_adaptive_offline_recipe : adaptive_offline_recipe;
                         }
                         require_adaptive(config,*job_catalog);
-                        private_offline=private_profiles(enrolled_voices(),true);
+                        private_offline=private_profiles(enrolled_voices(caller.id),true);
                         if (job_catalog==&mixed_offline) private_job_catalog=&private_offline.mixed;
                         else if (job_catalog==&mixed_flash_offline) private_job_catalog=&private_offline.mixed_flash;
                         else if (job_catalog==&flash_adaptive_offline) private_job_catalog=&private_offline.flash;
@@ -1954,7 +1959,7 @@ struct GatewayState {
             Jobs::Handle job;
             try {
                 std::lock_guard lock(jobs->mutex);
-                job=jobs->lookup(key);
+                job=key.empty() ? nullptr : jobs->lookup(caller.id, key);
                 if (job) id=key;
                 else {
                     id=jobs->create(std::move(chapters),book,speed,prepared,key,fingerprint,std::move(recipe),
@@ -1964,8 +1969,10 @@ struct GatewayState {
 #endif
                                     ,std::move(narration_controls_rec),std::move(narration_controls_plan)
                                     ,active_gen
+                                    ,caller.id
+                                    ,caller.quota.max_active_jobs
                                     );
-                    if (!id.empty()) job=jobs->lookup(id);
+                    if (!id.empty()) job=jobs->lookup(caller.id, id);
                 }
             } catch (const JobSpoolError&) {
                 if (timings) {
@@ -2030,10 +2037,10 @@ struct GatewayState {
         auto split = tail.find('/');
         std::string id(tail.substr(0,split));
         std::unique_lock lock(jobs->mutex);
-        auto job = jobs->lookup(id);
+        auto job = jobs->lookup(caller.id, id);
         if (!job) { lock.unlock(); return wire.error(404,"not_found"); }
         if (split == tail.npos && req.method == "DELETE") {
-            jobs->erase(id,job);
+            jobs->erase(caller.id, id, job);
             lock.unlock();
             return wire.json(202,"{}");
         }
@@ -2254,6 +2261,326 @@ struct GatewayState {
         }
     }
 #endif
+    void openai_speech(const Request& request, const Connection& wire) {
+        using Json = nlohmann::json;
+        const auto body = read_body(request, wire);
+        if (!body) return;
+        const auto active_gen = profiles->active();
+        const auto& active_live = active_gen->live ? active_gen->live : engine;
+
+        std::string input_text;
+        std::string format = "wav";
+        float speed = 1.0f;
+        std::shared_ptr<Engine> selected;
+        try {
+            const auto obj = Json::parse(*body);
+            if (!obj.is_object()) return wire.error(400, "invalid_openai_speech_request");
+            for (const auto& [k, _] : obj.items()) {
+                if (k != "model" && k != "input" && k != "voice" && k != "response_format" && k != "speed")
+                    return wire.error(400, "invalid_openai_speech_request");
+            }
+            if (!obj.contains("model") || !obj.at("model").is_string())
+                return wire.error(400, "unsupported_model");
+            const std::string model = obj.at("model").get<std::string>();
+            const bool model_ok = (model == "holos-tts" || model == "tts-1" || model == "tts-1-hd" ||
+                                   (!active_live->model_id().empty() && model == active_live->model_id()) ||
+                                   model == active_live->recipe());
+            if (!model_ok) return wire.error(400, "unsupported_model");
+
+            if (!obj.contains("voice") || !obj.at("voice").is_string())
+                return wire.error(400, "unknown_voice");
+            const std::string voice = obj.at("voice").get<std::string>();
+            if (voice == "alloy" || voice == active_live->voice()) {
+                selected = active_live;
+            } else {
+                const std::string target = (voice == "nova") ? std::string("holos-uk-f2") : voice;
+                for (const auto& alt : adaptive_live) {
+                    if (alt->voice() == target) {
+                        selected = alt;
+                        break;
+                    }
+                }
+            }
+            if (!selected) return wire.error(400, "unknown_voice");
+
+            if (obj.contains("response_format")) {
+                if (!obj.at("response_format").is_string())
+                    return wire.error(400, "unsupported_response_format");
+                format = obj.at("response_format").get<std::string>();
+            }
+            const bool is_wav = (format == "wav");
+            const bool is_pcm = (format == "pcm");
+            bool is_opus = false;
+#ifdef HOLOS_OGG_OPUS
+            if (format == "opus") {
+                if (selected->rate() != 24000 && selected->rate() != 48000)
+                    return wire.error(400, "unsupported_response_format");
+                is_opus = true;
+            }
+#endif
+            if (!is_wav && !is_pcm && !is_opus)
+                return wire.error(400, "unsupported_response_format");
+
+            if (obj.contains("speed")) {
+                if (!obj.at("speed").is_number())
+                    return wire.error(400, "invalid_openai_speech_request");
+                const double s = obj.at("speed").get<double>();
+                if (!std::isfinite(s) || s < 0.5 || s > 2.5)
+                    return wire.error(400, "invalid_openai_speech_request");
+                speed = static_cast<float>(s);
+            }
+
+            if (!obj.contains("input") || !obj.at("input").is_string())
+                return wire.error(400, "invalid_openai_speech_input");
+            try {
+                input_text = checked_text(obj.at("input").get<std::string>(), *selected, false);
+            } catch (...) {
+                return wire.error(400, "invalid_openai_speech_input");
+            }
+        } catch (...) {
+            return wire.error(400, "invalid_openai_speech_request");
+        }
+
+        const bool is_wav = (format == "wav");
+        const bool is_opus = (format == "opus");
+        const auto accepted_at = timings ? clock_type::now() : clock_type::time_point{};
+        if (running.test_and_set(std::memory_order_acquire)) {
+            if (timings) {
+                timings->record(TimingEvent{
+                    .operation = TimingOperation::play,
+                    .queued = false,
+                    .outcome = TimingOutcome::rejected_busy,
+                    .synthesis_status = TimingSynthesisStatus::not_started,
+                    .delivery_status = TimingDeliveryStatus::not_started,
+                    .queue_wait_ms = 0.0,
+                    .server_first_pcm_ms = std::nullopt,
+                    .synthesis_ms = 0.0,
+                    .total_ms = duration_ms(clock_type::now() - accepted_at),
+                    .pcm_frames = 0,
+                    .sample_rate = selected->rate(),
+                    .addons = TimingAddonStages{
+                        .prepared_text = false,
+                        .adaptive_voice = (selected != active_live),
+                        .flashsr = false,
+                        .ogg_opus = is_opus,
+                    },
+                });
+            }
+            return wire.error(503, "synthesis_busy", "Retry-After: 1\r\n");
+        }
+        struct ReleaseSlot {
+            std::atomic_flag& flag;
+            ~ReleaseSlot() { flag.clear(std::memory_order_release); }
+        } release{running};
+
+        const auto synth_started_at = timings ? clock_type::now() : clock_type::time_point{};
+        std::optional<clock_type::time_point> first_pcm_at;
+        std::uint64_t pcm_frames = 0;
+        bool started = false, failed = false, write_failed = false;
+
+        const auto write_chunk = [&](const char* data, std::size_t len) -> bool {
+            if (len == 0) return true;
+            std::array<char, 32> length{};
+            const auto encoded = std::to_chars(length.data(), length.data() + length.size(), len, 16);
+            std::vector<char> chunk;
+            chunk.reserve((encoded.ptr - length.data()) + 4 + len);
+            chunk.insert(chunk.end(), length.data(), encoded.ptr);
+            chunk.insert(chunk.end(), {'\r', '\n'});
+            chunk.insert(chunk.end(), data, data + len);
+            chunk.insert(chunk.end(), {'\r', '\n'});
+            return wire.write({chunk.data(), chunk.size()});
+        };
+
+        // Bounded buffer for canonical RIFF/WAVE responses (64 MiB cap).
+        constexpr std::size_t max_wav_pcm_bytes = 64u * 1024u * 1024u;
+        std::vector<char> wav_pcm;
+#ifdef HOLOS_OGG_OPUS
+        std::unique_ptr<OggOpusStreamEncoder> opus_encoder;
+        if (is_opus) {
+            opus_encoder = std::make_unique<OggOpusStreamEncoder>(
+                selected->rate(),
+                [&](std::span<const std::uint8_t> page) {
+                    if (failed) return false;
+                    if (!write_chunk(reinterpret_cast<const char*>(page.data()), page.size())) {
+                        write_failed = true;
+                        failed = true;
+                        return false;
+                    }
+                    return true;
+                });
+        }
+#endif
+        PcmSink sink([&] { return stopped.load(std::memory_order_acquire) || wire.cancelled(); },
+            [&](std::span<const std::int16_t> samples) {
+                if (failed || samples.empty() || samples.size() > max_samples) {
+                    failed = true;
+                    return false;
+                }
+                if (timings) {
+                    if (!first_pcm_at) first_pcm_at = clock_type::now();
+                    pcm_frames += samples.size();
+                }
+                if (is_wav) {
+                    if (wav_pcm.size() + samples.size_bytes() > max_wav_pcm_bytes) {
+                        failed = true;
+                        return false;
+                    }
+                    const std::size_t old_sz = wav_pcm.size();
+                    wav_pcm.resize(old_sz + samples.size_bytes());
+                    char* dst = wav_pcm.data() + old_sz;
+                    for (const auto sample : samples) {
+                        const auto word = static_cast<std::uint16_t>(sample);
+                        *dst++ = static_cast<char>(word & 255);
+                        *dst++ = static_cast<char>(word >> 8);
+                    }
+                    return true;
+                }
+                if (!started) {
+                    started = true;
+                    std::string header(pcm_header);
+                    if (is_opus) {
+                        header.replace(header.find("audio/pcm"), 9, "audio/ogg; codecs=opus");
+                        header.replace(header.find("pcm_s16le"), 9, "ogg_opus");
+                    }
+                    header.replace(header.find("24000"), 5, std::to_string(selected->rate()));
+                    header.insert(header.size() - 2, "X-Holos-Recipe: " + std::string(selected->recipe()) + "\r\n");
+                    header.insert(header.size() - 2, "X-Holos-Voice: " + std::string(selected->voice()) + "\r\n");
+                    if (!wire.write(header)) { write_failed = true; failed = true; return false; }
+                }
+#ifdef HOLOS_OGG_OPUS
+                if (opus_encoder) {
+                    if (!opus_encoder->push_pcm(samples)) failed = true;
+                    return !failed;
+                }
+#endif
+                std::vector<char> pcm_bytes;
+                pcm_bytes.reserve(samples.size_bytes());
+                for (const auto sample : samples) {
+                    const auto word = static_cast<std::uint16_t>(sample);
+                    pcm_bytes.push_back(static_cast<char>(word & 255));
+                    pcm_bytes.push_back(static_cast<char>(word >> 8));
+                }
+                if (!write_chunk(pcm_bytes.data(), pcm_bytes.size())) {
+                    write_failed = true;
+                    failed = true;
+                }
+                return !failed;
+            });
+
+        EngineResult result = EngineResult::failed;
+        try {
+            if (!sink.cancelled()) {
+                result = selected->synthesize(input_text, speed, sink);
+            }
+        } catch (...) {
+            // Never log raw input text or adapter exceptions.
+        }
+        const auto synth_ended_at = timings ? clock_type::now() : clock_type::time_point{};
+        const auto record_openai = [&](TimingOutcome outcome,
+                                       TimingSynthesisStatus synth_status,
+                                       TimingDeliveryStatus delivery_status) {
+            if (!timings) return;
+            const auto ended = clock_type::now();
+            std::optional<double> first_pcm_ms;
+            if (first_pcm_at) first_pcm_ms = duration_ms(*first_pcm_at - accepted_at);
+            timings->record(TimingEvent{
+                .operation = TimingOperation::play,
+                .queued = false,
+                .outcome = outcome,
+                .synthesis_status = synth_status,
+                .delivery_status = delivery_status,
+                .queue_wait_ms = 0.0,
+                .server_first_pcm_ms = first_pcm_ms,
+                .synthesis_ms = duration_ms(synth_ended_at - synth_started_at),
+                .total_ms = duration_ms(ended - accepted_at),
+                .pcm_frames = pcm_frames,
+                .sample_rate = selected->rate(),
+                .addons = TimingAddonStages{
+                    .prepared_text = false,
+                    .adaptive_voice = (selected != active_live),
+                    .flashsr = false,
+                    .ogg_opus = is_opus,
+                },
+            });
+        };
+
+        if (sink.cancelled() || result == EngineResult::cancelled) {
+            record_openai(TimingOutcome::cancelled, TimingSynthesisStatus::cancelled,
+                          started ? TimingDeliveryStatus::failed : TimingDeliveryStatus::not_started);
+            return;
+        }
+        if (result != EngineResult::completed || failed) {
+            if (!started) wire.error(500, "synthesis_failed");
+            record_openai(TimingOutcome::failed, TimingSynthesisStatus::failed,
+                          write_failed ? TimingDeliveryStatus::failed : TimingDeliveryStatus::not_started);
+            return;
+        }
+        if (is_wav) {
+            if (wav_pcm.empty()) {
+                wire.error(422, "no_speech");
+                record_openai(TimingOutcome::failed, TimingSynthesisStatus::succeeded, TimingDeliveryStatus::not_started);
+                return;
+            }
+            const auto data_bytes = static_cast<std::uint32_t>(wav_pcm.size());
+            const auto sr = static_cast<std::uint32_t>(selected->rate());
+            const auto byte_rate = sr * 2u;
+            std::array<char, 44> hdr{};
+            auto put_u32 = [&](std::size_t off, std::uint32_t v) {
+                hdr[off + 0] = static_cast<char>(v & 0xffu);
+                hdr[off + 1] = static_cast<char>((v >> 8) & 0xffu);
+                hdr[off + 2] = static_cast<char>((v >> 16) & 0xffu);
+                hdr[off + 3] = static_cast<char>((v >> 24) & 0xffu);
+            };
+            auto put_u16 = [&](std::size_t off, std::uint16_t v) {
+                hdr[off + 0] = static_cast<char>(v & 0xffu);
+                hdr[off + 1] = static_cast<char>((v >> 8) & 0xffu);
+            };
+            std::memcpy(hdr.data() + 0, "RIFF", 4);
+            put_u32(4, 36u + data_bytes);
+            std::memcpy(hdr.data() + 8, "WAVEfmt ", 8);
+            put_u32(16, 16u);
+            put_u16(20, 1u);   // PCM
+            put_u16(22, 1u);   // mono
+            put_u32(24, sr);
+            put_u32(28, byte_rate);
+            put_u16(32, 2u);   // block align
+            put_u16(34, 16u);  // bits per sample
+            std::memcpy(hdr.data() + 36, "data", 4);
+            put_u32(40, data_bytes);
+            std::string resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
+                               "Content-Type: audio/wav\r\nX-Holos-Audio-Format: wav\r\n"
+                               "X-Holos-Sample-Rate: " + std::to_string(sr) + "\r\n"
+                               "X-Holos-Channels: 1\r\n"
+                               "X-Holos-Recipe: " + std::string(selected->recipe()) + "\r\n"
+                               "X-Holos-Voice: " + std::string(selected->voice()) + "\r\n"
+                               "Content-Length: " + std::to_string(hdr.size() + wav_pcm.size()) + "\r\n\r\n";
+            bool ok = wire.write(resp, false) &&
+                      wire.write({hdr.data(), hdr.size()}, false) &&
+                      wire.write({wav_pcm.data(), wav_pcm.size()}, false);
+            record_openai(ok ? TimingOutcome::completed : TimingOutcome::failed,
+                          TimingSynthesisStatus::succeeded,
+                          ok ? TimingDeliveryStatus::succeeded : TimingDeliveryStatus::failed);
+            return;
+        }
+#ifdef HOLOS_OGG_OPUS
+        if (opus_encoder && started) {
+            if (!opus_encoder->finish()) {
+                record_openai(TimingOutcome::failed, TimingSynthesisStatus::succeeded, TimingDeliveryStatus::failed);
+                return;
+            }
+        }
+#endif
+        if (!started) {
+            wire.error(422, "no_speech");
+            record_openai(TimingOutcome::failed, TimingSynthesisStatus::succeeded, TimingDeliveryStatus::not_started);
+            return;
+        }
+        const bool ok = wire.write("0\r\n\r\n");
+        record_openai(ok ? TimingOutcome::completed : TimingOutcome::failed,
+                      TimingSynthesisStatus::succeeded,
+                      ok ? TimingDeliveryStatus::succeeded : TimingDeliveryStatus::failed);
+    }
+
     void connection(int fd) {
         const auto io_limit = addons.io_timeout_ms > 0
             ? std::chrono::milliseconds(addons.io_timeout_ms)
@@ -2269,13 +2596,13 @@ struct GatewayState {
         if (request.header("origin").first) return wire.error(403, "browser_origin_not_supported");
         const auto [host_count, host] = request.header("host");
         if (host_count != 1 || host.empty()) return wire.error(400, "invalid_host");
-        if (!has_auth() && !local_host(host)) return wire.error(403, "loopback_host_required");
+        if (!owners && !local_host(host)) return wire.error(403, "loopback_host_required");
         if (request.path == "/healthz" && request.method == "GET") {
             // Backend is a fixed implementation label, not request metadata.
             return wire.json(200, nlohmann::json{{"status","ready"},{"backend",profiles->active()->live->backend()}}.dump());
         }
         if (is_opds_path(request.path)) {
-            if (has_auth() && !authorized_opds_any(request)) {
+            if (owners && !authenticate_opds(request, *owners)) {
                 if (!addons.opds_catalog)
                     return wire.error(401, "unauthorized", "WWW-Authenticate: Bearer\r\n");
                 constexpr std::string_view auth_doc =
@@ -2290,16 +2617,18 @@ struct GatewayState {
             if (!addons.opds_catalog) return wire.error(404, "not_found");
             return opds_request(request, wire);
         }
-        const auto caller_owner = authenticate_owner(request);
-        if (has_auth() && !caller_owner)
-            return wire.error(401, "unauthorized", "WWW-Authenticate: Bearer\r\n");
-        const std::string resolved_owner = caller_owner.value_or(std::string(default_search_owner_id));
+        OwnerIdentity caller{std::string(default_single_owner_id), {}, OwnerRole::operator_role, {}};
+        if (owners) {
+            auto authed = authenticate_request(request, *owners, false);
+            if (!authed) return wire.error(401, "unauthorized", "WWW-Authenticate: Bearer\r\n");
+            caller = std::move(*authed);
+        }
         if (request.path == "/v1/search" || request.path.starts_with("/v1/search/")) {
-            return search_request(request, wire, resolved_owner);
+            return search_request(request, wire, caller.id);
         }
         if (request.path == "/v1/annotations" || request.path.starts_with("/v1/annotations/") ||
             request.path.starts_with("/v1/annotations?")) {
-            return annotation_request(request, wire, resolved_owner);
+            return annotation_request(request, wire, caller.id);
         }
         if (request.path == "/v1/emotion-pacing-prepared" && request.method == "POST") {
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
@@ -2321,8 +2650,10 @@ struct GatewayState {
             return wire.error(422, "contextual_stress_unavailable");
         }
         if (request.path=="/v1/private-voices" || request.path.starts_with("/v1/private-voices/") ||
-            request.path.starts_with("/v1/voice-enrollments/")) return private_voice_request(request,wire);
-        if (request.path == "/v1/jobs" || request.path.starts_with("/v1/jobs/")) return offline(request,wire);
+            request.path.starts_with("/v1/voice-enrollments/")) return private_voice_request(request,wire,caller);
+        if (request.path == "/v1/sync" || request.path.starts_with("/v1/sync/") ||
+            request.path.starts_with("/v1/sync?")) return sync_request(request, wire, caller);
+        if (request.path == "/v1/jobs" || request.path.starts_with("/v1/jobs/")) return offline(request,wire,caller);
         if (request.path == "/v1/capabilities" && request.method == "GET") {
             using Json=nlohmann::json;
             auto describe=[](const Engine& selected, bool is_live = false) {
@@ -2369,7 +2700,7 @@ struct GatewayState {
             if (addons.search_store) {
                 result["search"] = {
                     {"version", 1},
-                    {"ownerScope", resolved_owner},
+                    {"ownerScope", caller.id},
                     {"annotationIndexing", addons.search_store->annotation_indexing_enabled()},
                     {"booksEndpoint", "/v1/search/books"},
                     {"queryEndpoint", "/v1/search/query"},
@@ -2379,11 +2710,59 @@ struct GatewayState {
                 };
                 result["annotationExport"] = {
                     {"version", 1},
-                    {"ownerScope", resolved_owner},
+                    {"ownerScope", caller.id},
                     {"localExportOnly", true},
                     {"annotationsEndpoint", "/v1/annotations"},
                     {"exportEndpoint", "/v1/annotations/export"},
                     {"formats", {"markdown", "json", "text", "html"}},
+                };
+            }
+            if (addons.sync_store) {
+                Json sync_doc = {
+                    {"version", 1},
+                    {"endpoint", "/v1/sync"},
+                    {"ownerScope", (owners && owners->multi_owner()) ? "multi-owner-v1" : std::string(default_sync_owner_id)},
+                    {"fields", {"position", "bookmarks", "annotations"}},
+                    {"excludes", {"epub_bytes", "audio", "reading_stats"}},
+                    {"maxEventsPerBatch", sync_max_events_per_batch},
+                    {"maxRequestBytes", sync_max_request_bytes}
+                };
+                if (owners && owners->multi_owner()) sync_doc["ownerId"] = caller.id;
+                result["sync"] = std::move(sync_doc);
+            }
+            if (addons.openai_speech_adapter) {
+                Json models = Json::array({"holos-tts", "tts-1", "tts-1-hd"});
+                if (!active_live->model_id().empty()) {
+                    const std::string mid(active_live->model_id());
+                    if (std::find(models.begin(), models.end(), mid) == models.end())
+                        models.push_back(mid);
+                }
+                Json voices = Json::array({std::string(active_live->voice())});
+                Json aliases = Json::object({{"alloy", std::string(active_live->voice())}});
+                for (const auto& alt : adaptive_live) {
+                    const std::string vid(alt->voice());
+                    if (std::find(voices.begin(), voices.end(), vid) == voices.end())
+                        voices.push_back(vid);
+                    if (vid == "holos-uk-f2")
+                        aliases["nova"] = vid;
+                }
+                Json formats = Json::array({"wav", "pcm"});
+#ifdef HOLOS_OGG_OPUS
+                if (active_live->rate() == 24000 || active_live->rate() == 48000)
+                    formats.push_back("opus");
+#endif
+                result["openaiSpeechAdapter"] = {
+                    {"version", 1},
+                    {"endpoint", "/v1/audio/speech"},
+                    {"models", std::move(models)},
+                    {"voices", std::move(voices)},
+                    {"voiceAliases", std::move(aliases)},
+                    {"responseFormats", std::move(formats)},
+                    {"defaultFormat", "wav"},
+                    {"speedRange", {0.5, 2.5}},
+                    {"maxInputCodePoints", max_text},
+                    {"authRequired", static_cast<bool>(owners)},
+                    {"inputProcessing", "raw_adapter_only"}
                 };
             }
 #ifdef HOLOS_CONTEXTUAL_STRESS
@@ -2393,17 +2772,24 @@ struct GatewayState {
             }
 #endif
             const auto [voice_opt_count,voice_opt]=request.header("x-holos-voice-enrollment");
-            const bool enrollment=has_auth() && addons.voice_enrollment && voice_opt_count==1 && voice_opt=="1";
-            const auto voices=enrollment ? enrolled_voices() : std::vector<PrivateVoice>{};
+            const bool enrollment=owners && addons.voice_enrollment && voice_opt_count==1 && voice_opt=="1";
+            const auto voices=enrollment ? enrolled_voices(caller.id) : std::vector<PrivateVoice>{};
             const auto private_live=private_profiles(voices,false);
             const auto private_offline=private_profiles(voices,true);
-            if (enrollment) result["voiceEnrollment"] = {
-                {"version",1},{"ownerScope","deployment-owner-v1"},{"mediaType","audio/wav"},
-                {"encoding","pcm_s16le"},{"channels",1},{"maxBytes",voice_reference_max_bytes},
-                {"minSeconds",voice_reference_min_seconds},{"maxSeconds",voice_reference_max_seconds},
-                {"minSampleRate",voice_reference_min_rate},{"maxSampleRate",voice_reference_max_rate},
-                {"operations",{"enroll","list","delete"}}
-            };
+            if (enrollment) {
+                Json enrollment_doc{
+                    {"version",1},
+                    {"ownerScope", owners->multi_owner() ? "multi-owner-v1" : "deployment-owner-v1"},
+                    {"catalogGeneration", addons.voice_enrollment->catalog_generation(caller.id)},
+                    {"mediaType","audio/wav"},
+                    {"encoding","pcm_s16le"},{"channels",1},{"maxBytes",voice_reference_max_bytes},
+                    {"minSeconds",voice_reference_min_seconds},{"maxSeconds",voice_reference_max_seconds},
+                    {"minSampleRate",voice_reference_min_rate},{"maxSampleRate",voice_reference_max_rate},
+                    {"operations",{"enroll","list","delete"}}
+                };
+                if (owners->multi_owner()) enrollment_doc["ownerId"] = caller.id;
+                result["voiceEnrollment"] = std::move(enrollment_doc);
+            }
             if (!adaptive_live.empty() || !adaptive_offline.empty()) {
                 auto adaptive_descriptors=[&](const VoiceCatalog& catalog,const VoiceCatalog& private_entries={},bool is_live=false) {
                     Json result=Json::array();
@@ -2464,6 +2850,8 @@ struct GatewayState {
         }
         if (request.path == "/v1/diagnostics/timings" && request.method == "GET") {
             if (!timings) return wire.error(404, "not_found");
+            if (owners && caller.role != OwnerRole::operator_role)
+                return wire.error(403, "operator_role_required");
             TimingRuntimeState runtime_state;
             runtime_state.active_play_slots = running.test(std::memory_order_relaxed) ? 1 : 0;
             runtime_state.max_play_slots = 1;
@@ -2477,6 +2865,8 @@ struct GatewayState {
         }
         if (request.path == "/v1/diagnostics/models" && request.method == "GET") {
             if (!timings) return wire.error(404, "not_found");
+            if (owners && caller.role != OwnerRole::operator_role)
+                return wire.error(403, "operator_role_required");
             std::size_t active_jobs = 0;
             if (jobs) {
                 std::lock_guard lock(jobs->mutex);
@@ -2516,6 +2906,10 @@ struct GatewayState {
                                  {"format","pcm_s16le"},{"channels",1}};
             return wire.json(200,nlohmann::json{{"voices",{voice}}}.dump());
         }
+        if (request.path == "/v1/audio/speech" && request.method == "POST") {
+            if (!addons.openai_speech_adapter) return wire.error(404, "not_found");
+            return openai_speech(request, wire);
+        }
         if (request.path != "/v1/synthesize" || request.method != "POST")
             return wire.error(404, "not_found");
         const auto body = read_body(request, wire);
@@ -2524,7 +2918,7 @@ struct GatewayState {
         const auto& active_live = active_gen->live ? active_gen->live : engine;
         std::optional<Payload> parsed;
         try {
-            const auto enrolled=private_profiles(enrolled_voices(),false);
+            const auto enrolled=owners ? private_profiles(enrolled_voices(caller.id),false) : PrivateProfiles{};
             parsed=parse_payload(*body,active_live,adaptive_live,addons.flash_live,flash_adaptive_live,mixed_live,mixed_flash_live,enrolled);
         }
         catch (const UnsupportedTextMode&) { return wire.error(422,"unsupported_text_mode"); }
@@ -2743,68 +3137,6 @@ struct GatewayState {
     }
 };
 
-std::vector<OwnerAuthEntry> load_owners_file(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw RuntimeError("owners_file_unreadable");
-    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (in.bad() || content.size() > 1024 * 1024) throw RuntimeError("owners_file_unreadable");
-
-    nlohmann::json root;
-    try {
-        root = nlohmann::json::parse(content);
-    } catch (...) {
-        throw RuntimeError("invalid_owners_config");
-    }
-    if (!root.is_object() || !root.contains("version") || !root.at("version").is_number_integer() ||
-        root.at("version").get<int>() != 1 || !root.contains("owners") || !root.at("owners").is_array() ||
-        root.at("owners").empty()) {
-        throw RuntimeError("invalid_owners_config");
-    }
-    std::vector<OwnerAuthEntry> result;
-    std::set<std::string> seen_ids;
-    std::set<std::string> seen_tokens;
-    for (const auto& entry : root.at("owners")) {
-        if (!entry.is_object() || !entry.contains("id") || !entry.at("id").is_string()) {
-            throw RuntimeError("invalid_owner_entry");
-        }
-        OwnerAuthEntry item;
-        item.id = entry.at("id").get<std::string>();
-        if (!valid_search_owner_id(item.id)) throw RuntimeError("invalid_owner_id");
-        if (!seen_ids.insert(item.id).second) throw RuntimeError("duplicate_owner_id");
-        if (entry.contains("displayName")) {
-            if (!entry.at("displayName").is_string()) throw RuntimeError("invalid_owner_display_name");
-            item.display_name = entry.at("displayName").get<std::string>();
-        }
-        if (entry.contains("role")) {
-            if (!entry.at("role").is_string()) throw RuntimeError("invalid_owner_role");
-            const auto r = entry.at("role").get<std::string>();
-            if (r != "owner" && r != "operator") throw RuntimeError("invalid_owner_role");
-            item.role = r;
-        }
-        if (entry.contains("revoked")) {
-            if (!entry.at("revoked").is_boolean()) throw RuntimeError("invalid_owner_revoked");
-            item.revoked = entry.at("revoked").get<bool>();
-        }
-        if (entry.contains("token")) {
-            if (!entry.at("token").is_string()) throw RuntimeError("invalid_owner_token");
-            item.tokens.push_back(entry.at("token").get<std::string>());
-        }
-        if (entry.contains("tokens")) {
-            if (!entry.at("tokens").is_array()) throw RuntimeError("invalid_owner_token");
-            for (const auto& t : entry.at("tokens")) {
-                if (!t.is_string()) throw RuntimeError("invalid_owner_token");
-                item.tokens.push_back(t.get<std::string>());
-            }
-        }
-        if (!item.revoked && item.tokens.empty()) throw RuntimeError("owner_token_required");
-        for (const auto& tok : item.tokens) {
-            if (!valid_bearer_token_str(tok)) throw RuntimeError("invalid_owner_token");
-            if (!seen_tokens.insert(tok).second) throw RuntimeError("duplicate_owner_token");
-        }
-        result.push_back(std::move(item));
-    }
-    return result;
-}
 
 PcmSink::PcmSink(std::function<bool()> cancelled, std::function<bool(std::span<const std::int16_t>)> send,
                  std::function<void(TimingSpan)> on_span)
@@ -2886,9 +3218,15 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
         if (!loopback && ipv6.sin6_addr.s6_addr[0] != 0xfd)
             throw std::invalid_argument("IPv6 bind requires loopback or locally assigned ULA");
     } else throw std::invalid_argument("numeric bind required");
+    if (state_->addons.owners) {
+        if (!token.empty()) throw std::invalid_argument("cannot combine single token with owner registry");
+        state_->owners = std::move(state_->addons.owners);
+    } else if (!token.empty()) {
+        state_->owners = OwnerRegistry::single_owner(token);
+    }
     if (state_->addons.paragraph_pacing) {
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
-        if (!loopback || token.empty() || !offline || !state_->engine->supports_prepared_text() ||
+        if (!loopback || !state_->owners || !offline || !state_->engine->supports_prepared_text() ||
             !offline->supports_prepared_text())
             throw std::invalid_argument("paragraph pacing requires authenticated loopback prepared narration");
 #else
@@ -2897,7 +3235,7 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
     }
     if (state_->addons.emotion) {
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
-        if(!loopback || token.empty() || !offline)
+        if(!loopback || !state_->owners || !offline)
             throw std::invalid_argument("emotion research requires authenticated loopback jobs");
 #else
         throw std::invalid_argument("emotion research requires the separate laboratory binary");
@@ -2905,49 +3243,17 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
     }
     if (state_->addons.contextual_stress) {
 #ifdef HOLOS_CONTEXTUAL_STRESS
-        if (!loopback || token.empty() || !offline || !state_->engine->supports_prepared_text() ||
+        if (!loopback || !state_->owners || !offline || !state_->engine->supports_prepared_text() ||
             !offline->supports_prepared_text())
             throw std::invalid_argument("contextual stress requires authenticated loopback prepared narration");
 #else
         throw std::invalid_argument("contextual stress support is disabled");
 #endif
     }
-    if (!token.empty() && !state_->addons.owners.empty())
-        throw std::invalid_argument("cannot combine single bearer token with multi-owner registry");
-    if (!token.empty()) {
-        if (!valid_bearer_token_str(token))
-            throw std::invalid_argument("bearer token must be 32–256 visible ASCII characters");
-        state_->auth = make_bearer_auth(token);
-    }
-    if (!state_->addons.owners.empty()) {
-        std::set<std::string> seen_ids;
-        std::set<std::string> seen_tokens;
-        for (const auto& entry : state_->addons.owners) {
-            if (!valid_search_owner_id(entry.id))
-                throw std::invalid_argument("invalid owner id");
-            if (!seen_ids.insert(entry.id).second)
-                throw std::invalid_argument("duplicate owner id");
-            if (entry.revoked) continue;
-            if (entry.tokens.empty())
-                throw std::invalid_argument("owner token required");
-            CompiledOwnerAuth compiled;
-            compiled.id = entry.id;
-            compiled.role = entry.role.empty() ? "owner" : entry.role;
-            for (const auto& tok : entry.tokens) {
-                if (!valid_bearer_token_str(tok))
-                    throw std::invalid_argument("invalid owner bearer token");
-                if (!seen_tokens.insert(tok).second)
-                    throw std::invalid_argument("duplicate owner bearer token");
-                compiled.tokens.push_back(make_bearer_auth(tok));
-            }
-            state_->owner_auth.push_back(std::move(compiled));
-        }
-    }
-    const bool has_auth_configured = state_->has_auth();
-    if (!loopback && !has_auth_configured) throw std::invalid_argument("non-loopback bind requires bearer token");
-    if (!has_auth_configured && (!state_->adaptive_offline.empty() || state_->addons.flash_offline))
+    if (!loopback && !state_->owners) throw std::invalid_argument("non-loopback bind requires bearer token");
+    if (!state_->owners && (!state_->adaptive_offline.empty() || state_->addons.flash_offline))
         throw std::invalid_argument("optional jobs require auth");
-    if (!has_auth_configured && state_->addons.search_store)
+    if (!state_->owners && state_->addons.search_store)
         throw std::invalid_argument("search store requires auth");
     if (state_->addons.timing_diagnostics) state_->timings = std::make_shared<TimingDiagnostics>();
     ProfileGeneration initial_profile;
@@ -2955,7 +3261,7 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
         ? std::string(state_->engine->recipe())
         : state_->addons.profile_id;
     initial_profile.live = state_->engine;
-    initial_profile.offline = (offline && has_auth_configured) ? offline : nullptr;
+    initial_profile.offline = (offline && state_->owners) ? offline : nullptr;
     initial_profile.warmed = state_->addons.warmed;
     initial_profile.init_ms = state_->addons.init_ms;
     initial_profile.warmup_ms = state_->addons.warmup_ms;
@@ -2964,7 +3270,14 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
     budget_policy.memory_reader = state_->addons.memory_reader;
     state_->profiles = std::make_unique<ProfileRegistry>(std::move(initial_profile), std::move(budget_policy));
     state_->engine.reset();
-    if (offline && has_auth_configured) state_->jobs = std::make_unique<Jobs>(std::move(offline), state_->timings);
+    if (offline && state_->owners) {
+        const std::size_t max_total_jobs = state_->owners->multi_owner()
+            ? std::min<std::size_t>(64, std::max<std::size_t>(
+                  default_owner_max_active_jobs,
+                  state_->owners->owner_count() * default_owner_max_active_jobs))
+            : default_owner_max_active_jobs;
+        state_->jobs = std::make_unique<Jobs>(std::move(offline), state_->timings, Jobs::ClockFn{}, max_total_jobs);
+    }
     Fd fd(::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     if (fd.get() < 0) throw std::system_error(errno, std::generic_category(), "socket setup failed");
     int yes = 1;
@@ -3014,6 +3327,10 @@ ProfileDiagnosticsSnapshot Gateway::profile_diagnostics() const {
             gen.offline ? std::string(gen.offline->recipe()) : std::string{}
         };
     });
+}
+
+std::shared_ptr<OwnerRegistry> Gateway::owner_registry() const noexcept {
+    return state_->owners;
 }
 
 void Gateway::serve() {

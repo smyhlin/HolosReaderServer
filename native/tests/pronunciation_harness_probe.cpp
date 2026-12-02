@@ -1,0 +1,520 @@
+#include "frontend.hpp"
+#include "holos/gateway.hpp"
+#include "holos/ort_cpu.hpp"
+#include "holos/speech.hpp"
+#include "holos/supertonic.hpp"
+#include "holos/voice_encoder.hpp"
+#ifdef HOLOS_CONTEXTUAL_STRESS
+#include "holos/contextual_stress.hpp"
+#endif
+
+#include <nlohmann/json.hpp>
+#include <openssl/evp.h>
+#include <sys/resource.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+std::string sha256_bytes_hex(const void* data, std::size_t size) {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1 ||
+        EVP_DigestUpdate(ctx.get(), data, size) != 1) {
+        throw std::runtime_error("sha256_failed");
+    }
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned int len = 0;
+    if (EVP_DigestFinal_ex(ctx.get(), digest.data(), &len) != 1) {
+        throw std::runtime_error("sha256_failed");
+    }
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0');
+    for (unsigned int i = 0; i < len; ++i) {
+        oss << std::setw(2) << static_cast<unsigned int>(digest[i]);
+    }
+    return oss.str();
+}
+
+std::string sha256_file_hex(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("failed_to_read_file: " + path.string());
+    std::string buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return sha256_bytes_hex(buf.data(), buf.size());
+}
+
+long peak_rss_kb() {
+    rusage ru{};
+    if (::getrusage(RUSAGE_SELF, &ru) == 0) return ru.ru_maxrss;
+    return -1;
+}
+
+void write_wav_pcm16_mono(const std::filesystem::path& path,
+                          const std::vector<std::int16_t>& samples,
+                          std::uint32_t sample_rate) {
+    const std::uint32_t data_bytes = static_cast<std::uint32_t>(samples.size() * 2);
+    const std::uint32_t riff_size = 36u + data_bytes;
+    const std::uint16_t audio_fmt = 1;
+    const std::uint16_t channels = 1;
+    const std::uint32_t byte_rate = sample_rate * 2;
+    const std::uint16_t block_align = 2;
+    const std::uint16_t bits_per_sample = 16;
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("failed_to_open_wav: " + path.string());
+    auto w16 = [&](std::uint16_t v) {
+        char b[2] = {static_cast<char>(v & 0xff), static_cast<char>((v >> 8) & 0xff)};
+        out.write(b, 2);
+    };
+    auto w32 = [&](std::uint32_t v) {
+        char b[4] = {
+            static_cast<char>(v & 0xff),
+            static_cast<char>((v >> 8) & 0xff),
+            static_cast<char>((v >> 16) & 0xff),
+            static_cast<char>((v >> 24) & 0xff),
+        };
+        out.write(b, 4);
+    };
+    out.write("RIFF", 4);
+    w32(riff_size);
+    out.write("WAVE", 4);
+    out.write("fmt ", 4);
+    w32(16);
+    w16(audio_fmt);
+    w16(channels);
+    w32(sample_rate);
+    w32(byte_rate);
+    w16(block_align);
+    w16(bits_per_sample);
+    out.write("data", 4);
+    w32(data_bytes);
+    for (std::int16_t s : samples) {
+        w16(static_cast<std::uint16_t>(s));
+    }
+    out.flush();
+    if (!out) throw std::runtime_error("failed_to_write_wav: " + path.string());
+}
+
+struct AudioStats {
+    double rms_dbfs = -120.0;
+    double peak_dbfs = -120.0;
+    double duration_ms = 0.0;
+};
+
+AudioStats compute_audio_stats(const std::vector<std::int16_t>& samples, std::uint32_t sample_rate) {
+    AudioStats st;
+    if (samples.empty() || sample_rate == 0) return st;
+    double sum_sq = 0.0;
+    double peak = 0.0;
+    for (std::int16_t s : samples) {
+        const double x = static_cast<double>(s) / 32768.0;
+        sum_sq += x * x;
+        peak = std::max(peak, std::abs(x));
+    }
+    const double rms = std::sqrt(sum_sq / static_cast<double>(samples.size()));
+    st.rms_dbfs = rms > 1e-12 ? 20.0 * std::log10(rms) : -120.0;
+    st.peak_dbfs = peak > 1e-12 ? 20.0 * std::log10(peak) : -120.0;
+    st.duration_ms = 1000.0 * static_cast<double>(samples.size()) / static_cast<double>(sample_rate);
+    return st;
+}
+
+nlohmann::json analyze_text_pair(std::string_view raw_text, std::string_view prepared_text) {
+    const auto raw_spelled = holos::frontend::spell_literal_digits(raw_text);
+    const auto raw_spans = holos::frontend::plan_speech_spans(raw_spelled, 100, false);
+    const auto prep_spans = holos::frontend::plan_speech_spans(prepared_text, 180, true);
+
+    auto encode_spans = [](const std::vector<holos::frontend::SpeechSpan>& spans) {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& s : spans) {
+            arr.push_back({
+                {"text", s.text},
+                {"ipa", holos::frontend::ipa(s.text)},
+                {"utf16_start", s.utf16_start},
+                {"utf16_end", s.utf16_end},
+            });
+        }
+        return arr;
+    };
+
+    return {
+        {"raw", {
+            {"input", raw_text},
+            {"input_sha256", sha256_bytes_hex(raw_text.data(), raw_text.size())},
+            {"has_literal_digits", holos::frontend::has_literal_digits(raw_text)},
+            {"contains_ukrainian", holos::frontend::contains_ukrainian(raw_text)},
+            {"spelled_literal_digits", raw_spelled},
+            {"ipa", holos::frontend::ipa(raw_spelled)},
+            {"span_count", raw_spans.size()},
+            {"spans", encode_spans(raw_spans)},
+        }},
+        {"prepared", {
+            {"input", prepared_text},
+            {"input_sha256", sha256_bytes_hex(prepared_text.data(), prepared_text.size())},
+            {"has_literal_digits", holos::frontend::has_literal_digits(prepared_text)},
+            {"contains_ukrainian", holos::frontend::contains_ukrainian(prepared_text)},
+            {"ipa", holos::frontend::ipa(prepared_text)},
+            {"span_count", prep_spans.size()},
+            {"spans", encode_spans(prep_spans)},
+        }},
+    };
+}
+
+int cmd_frontend_corpus(const std::filesystem::path& corpus_path) {
+    std::ifstream in(corpus_path);
+    if (!in) throw std::runtime_error("cannot_open_corpus: " + corpus_path.string());
+    nlohmann::json corpus;
+    in >> corpus;
+
+    nlohmann::json out = {
+        {"schemaVersion", corpus.value("schemaVersion", "")},
+        {"preparedTextMode", corpus.value("preparedTextMode", "")},
+        {"preparationRevision", corpus.value("preparationRevision", "")},
+        {"corpus_sha256", sha256_file_hex(corpus_path)},
+        {"normalizationCases", nlohmann::json::array()},
+        {"stressAndOverrideCases", nlohmann::json::array()},
+        {"passageContextCases", nlohmann::json::array()},
+        {"expectedUnsupportedCases", nlohmann::json::array()},
+    };
+
+    if (corpus.contains("normalizationCases")) {
+        for (const auto& c : corpus.at("normalizationCases")) {
+            const std::string raw = c.at("input").get<std::string>();
+            const std::string prep = c.at("expectedPrepared").get<std::string>();
+            auto analysis = analyze_text_pair(raw, prep);
+            const std::string expected_ipa = c.value("expectedIpa", "");
+            analysis["id"] = c.at("id");
+            analysis["category"] = c.at("category");
+            analysis["expected_ipa"] = expected_ipa;
+            analysis["prepared_ipa_matches_expected"] =
+                expected_ipa.empty() ? true : (analysis["prepared"]["ipa"].get<std::string>() == expected_ipa);
+            out["normalizationCases"].push_back(std::move(analysis));
+        }
+    }
+    if (corpus.contains("stressAndOverrideCases")) {
+        for (const auto& c : corpus.at("stressAndOverrideCases")) {
+            const std::string raw = c.at("input").get<std::string>();
+            const std::string prep = c.value("expectedPreparedWithStress", raw);
+            auto analysis = analyze_text_pair(raw, prep);
+            const std::string expected_ipa = c.value("expectedIpa", "");
+            analysis["id"] = c.at("id");
+            analysis["category"] = c.at("category");
+            analysis["expected_ipa"] = expected_ipa;
+            analysis["prepared_ipa_matches_expected"] =
+                expected_ipa.empty() ? true : (analysis["prepared"]["ipa"].get<std::string>() == expected_ipa);
+            out["stressAndOverrideCases"].push_back(std::move(analysis));
+        }
+    }
+    if (corpus.contains("passageContextCases")) {
+        for (const auto& c : corpus.at("passageContextCases")) {
+            const std::string raw = c.at("input").get<std::string>();
+            auto analysis = analyze_text_pair(raw, raw);
+            analysis["id"] = c.at("id");
+            analysis["category"] = c.at("category");
+            out["passageContextCases"].push_back(std::move(analysis));
+        }
+    }
+    if (corpus.contains("expectedUnsupportedCases")) {
+        for (const auto& c : corpus.at("expectedUnsupportedCases")) {
+            const std::string raw = c.at("input").get<std::string>();
+            const std::string cur = c.value("currentBehavior", raw);
+            auto analysis = analyze_text_pair(raw, cur);
+            analysis["id"] = c.at("id");
+            analysis["category"] = c.at("category");
+            analysis["status"] = c.value("status", "");
+            analysis["desiredFutureBehavior"] = c.value("desiredFutureBehavior", "");
+            out["expectedUnsupportedCases"].push_back(std::move(analysis));
+        }
+    }
+    std::cout << out.dump(2) << "\n";
+    return 0;
+}
+
+struct CollectedAudio {
+    bool got_first = false;
+    double first_pcm_ms = -1.0;
+    std::vector<std::int16_t> samples;
+};
+
+std::vector<float> load_f32le_256(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot_open_embedding: " + path.string());
+    std::array<unsigned char, 1024> raw{};
+    in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    if (in.gcount() != 1024) throw std::runtime_error("embedding_must_be_1024_bytes");
+    std::vector<float> out(256);
+    for (std::size_t i = 0; i < 256; ++i) {
+        std::uint32_t bits =
+            static_cast<std::uint32_t>(raw[i * 4]) |
+            (static_cast<std::uint32_t>(raw[i * 4 + 1]) << 8) |
+            (static_cast<std::uint32_t>(raw[i * 4 + 2]) << 16) |
+            (static_cast<std::uint32_t>(raw[i * 4 + 3]) << 24);
+        out[i] = std::bit_cast<float>(bits);
+    }
+    return out;
+}
+
+int cmd_render_holos(int argc, char** argv) {
+    if (argc < 6) {
+        throw std::runtime_error(
+            "usage: --render-holos <assets_dir> <ort_lib> <text> <out_wav> "
+            "[--prepared] [--int8] [--preset N] [--embedding-f32le path] [--l2-normalize] [--threads N]");
+    }
+    const std::filesystem::path assets = argv[2];
+    const std::filesystem::path ort_lib = argv[3];
+    const std::string text = argv[4];
+    const std::filesystem::path out_wav = argv[5];
+
+    bool prepared = false;
+    bool int8 = false;
+    int preset_id = 84;
+    std::filesystem::path embedding_path;
+    bool l2_normalize = false;
+    unsigned threads = 4;
+
+    for (int i = 6; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--prepared") prepared = true;
+        else if (arg == "--int8") int8 = true;
+        else if (arg == "--l2-normalize") l2_normalize = true;
+        else if (arg == "--preset" && i + 1 < argc) preset_id = std::stoi(argv[++i]);
+        else if (arg == "--embedding-f32le" && i + 1 < argc) embedding_path = argv[++i];
+        else if (arg == "--threads" && i + 1 < argc) threads = static_cast<unsigned>(std::stoul(argv[++i]));
+        else throw std::runtime_error("unknown_arg: " + arg);
+    }
+
+    const bool load_all = embedding_path.empty() && preset_id != 84 && preset_id != 43;
+    const bool load_adaptive = embedding_path.empty() && preset_id == 43;
+    auto t_load0 = Clock::now();
+    auto runtime = holos::open_ort_cpu(assets, ort_lib, threads, int8);
+    holos::SpeechModel model(assets, std::move(runtime), false, false, load_adaptive, load_all, int8);
+    const double load_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_load0).count();
+
+    std::unique_ptr<holos::SpeakerEmbedding> custom_emb;
+    double raw_norm = 0.0;
+    double used_norm = 0.0;
+    std::string embedding_mode = "factory_preset";
+
+    if (!embedding_path.empty()) {
+        auto vec = load_f32le_256(embedding_path);
+        double sum_sq = 0.0;
+        for (float v : vec) sum_sq += static_cast<double>(v) * v;
+        raw_norm = std::sqrt(sum_sq);
+        if (l2_normalize) {
+            for (float& v : vec) v = static_cast<float>(v / raw_norm);
+            used_norm = 1.0;
+            embedding_mode = "l2_normalized";
+            custom_emb = std::make_unique<holos::SpeakerEmbedding>(vec);
+        } else {
+            used_norm = raw_norm;
+            embedding_mode = "preserved_magnitude";
+            custom_emb = std::make_unique<holos::SpeakerEmbedding>(
+                holos::SpeakerEmbedding::from_preset_vector(vec));
+        }
+    }
+
+    std::vector<std::int16_t> samples;
+    auto t0 = Clock::now();
+    bool got_first = false;
+    double first_pcm_ms = -1.0;
+    model.render(
+        text,
+        1.0f,
+        [] { return false; },
+        [&](std::span<const std::int16_t> pcm) {
+            if (!got_first && !pcm.empty()) {
+                got_first = true;
+                first_pcm_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            }
+            samples.insert(samples.end(), pcm.begin(), pcm.end());
+            return true;
+        },
+        prepared,
+        static_cast<holos::HolosPreset>(preset_id),
+        custom_emb.get());
+    const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+
+    if (out_wav.has_parent_path()) std::filesystem::create_directories(out_wav.parent_path());
+    write_wav_pcm16_mono(out_wav, samples, 24000);
+    const auto stats = compute_audio_stats(samples, 24000);
+
+    nlohmann::json result = {
+        {"engine", int8 ? "holos-int8" : "holos-fp32"},
+        {"quantization", int8 ? "int8_u8s8" : "fp32"},
+        {"preprocessing_mode", prepared ? "reader-prepared-v1" : "raw"},
+        {"preset_id", preset_id},
+        {"embedding_mode", embedding_mode},
+        {"embedding_raw_l2_norm", raw_norm},
+        {"embedding_used_l2_norm", used_norm},
+        {"sample_rate", 24000},
+        {"channels", 1},
+        {"bits_per_sample", 16},
+        {"sample_count", samples.size()},
+        {"duration_ms", stats.duration_ms},
+        {"rms_dbfs", stats.rms_dbfs},
+        {"peak_dbfs", stats.peak_dbfs},
+        {"load_ms", load_ms},
+        {"first_pcm_ms", first_pcm_ms},
+        {"total_ms", total_ms},
+        {"peak_rss_kb", peak_rss_kb()},
+        {"input_sha256", sha256_bytes_hex(text.data(), text.size())},
+        {"wav_path", out_wav.string()},
+        {"wav_sha256", sha256_file_hex(out_wav)},
+    };
+    std::cout << result.dump(2) << "\n";
+    return 0;
+}
+
+int cmd_render_supertonic(int argc, char** argv) {
+    if (argc < 7) {
+        throw std::runtime_error(
+            "usage: --render-supertonic <assets_dir> <ort_lib> <voice> <text> <out_wav> [--prepared] [--threads N]");
+    }
+    const std::filesystem::path assets = argv[2];
+    const std::filesystem::path ort_lib = argv[3];
+    const std::string voice = argv[4];
+    const std::string text = argv[5];
+    const std::filesystem::path out_wav = argv[6];
+
+    bool prepared = false;
+    unsigned threads = 4;
+    for (int i = 7; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--prepared") prepared = true;
+        else if (arg == "--threads" && i + 1 < argc) threads = static_cast<unsigned>(std::stoul(argv[++i]));
+        else throw std::runtime_error("unknown_arg: " + arg);
+    }
+
+    auto t_load0 = Clock::now();
+    auto engine = holos::open_supertonic(assets, ort_lib, threads, voice);
+    const double load_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_load0).count();
+
+    auto t0 = Clock::now();
+    CollectedAudio collected;
+    holos::PcmSink sink(
+        [] { return false; },
+        [&](std::span<const std::int16_t> pcm) {
+            if (!collected.got_first && !pcm.empty()) {
+                collected.got_first = true;
+                collected.first_pcm_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            }
+            collected.samples.insert(collected.samples.end(), pcm.begin(), pcm.end());
+            return true;
+        });
+    const auto status = prepared
+        ? engine->synthesize_prepared(text, 1.0f, sink)
+        : engine->synthesize(text, 1.0f, sink);
+    const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    if (status != holos::EngineResult::completed) {
+        throw std::runtime_error("supertonic_synthesis_incomplete");
+    }
+
+    const std::uint32_t rate = static_cast<std::uint32_t>(engine->rate());
+    if (out_wav.has_parent_path()) std::filesystem::create_directories(out_wav.parent_path());
+    write_wav_pcm16_mono(out_wav, collected.samples, rate);
+    const auto stats = compute_audio_stats(collected.samples, rate);
+
+    nlohmann::json result = {
+        {"engine", "supertonic-3"},
+        {"quantization", "fp32_onnx"},
+        {"backend", std::string(engine->backend())},
+        {"recipe", std::string(engine->recipe())},
+        {"voice", voice},
+        {"preprocessing_mode", prepared ? "reader-prepared-v1" : "raw"},
+        {"sample_rate", rate},
+        {"channels", 1},
+        {"bits_per_sample", 16},
+        {"sample_count", collected.samples.size()},
+        {"duration_ms", stats.duration_ms},
+        {"rms_dbfs", stats.rms_dbfs},
+        {"peak_dbfs", stats.peak_dbfs},
+        {"load_ms", load_ms},
+        {"first_pcm_ms", collected.first_pcm_ms},
+        {"total_ms", total_ms},
+        {"peak_rss_kb", peak_rss_kb()},
+        {"input_sha256", sha256_bytes_hex(text.data(), text.size())},
+        {"wav_path", out_wav.string()},
+        {"wav_sha256", sha256_file_hex(out_wav)},
+    };
+    std::cout << result.dump(2) << "\n";
+    return 0;
+}
+
+int cmd_contextual_stress(int argc, char** argv) {
+#ifdef HOLOS_CONTEXTUAL_STRESS
+    if (argc < 5) {
+        throw std::runtime_error("usage: --contextual-stress <manifest.json> <ort_lib> <request.json>");
+    }
+    const std::filesystem::path manifest = argv[2];
+    const std::filesystem::path ort_lib = argv[3];
+    const std::filesystem::path req_path = argv[4];
+    std::ifstream in(req_path);
+    if (!in) throw std::runtime_error("cannot_open_request: " + req_path.string());
+    std::string req_body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    auto t_load0 = Clock::now();
+    holos::ContextualStress cs(manifest, ort_lib);
+    const double load_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_load0).count();
+
+    auto t0 = Clock::now();
+    const std::string resp_body = cs.resolve(req_body, [] { return false; });
+    const double resolve_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+
+    nlohmann::json result = {
+        {"profile", std::string(holos::contextual_profile)},
+        {"recipe", std::string(cs.recipe())},
+        {"load_ms", load_ms},
+        {"resolve_ms", resolve_ms},
+        {"peak_rss_kb", peak_rss_kb()},
+        {"response", nlohmann::json::parse(resp_body)},
+    };
+    std::cout << result.dump(2) << "\n";
+    return 0;
+#else
+    (void)argc;
+    (void)argv;
+    nlohmann::json result = {
+        {"error", "contextual_stress_not_compiled"},
+    };
+    std::cout << result.dump(2) << "\n";
+    return 2;
+#endif
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        if (argc < 2) {
+            std::cerr << "usage: holos_pronunciation_probe [--frontend-corpus|--render-holos|--render-supertonic|--contextual-stress] ...\n";
+            return 2;
+        }
+        const std::string mode = argv[1];
+        if (mode == "--frontend-corpus") {
+            if (argc != 3) throw std::runtime_error("usage: --frontend-corpus <corpus.json>");
+            return cmd_frontend_corpus(argv[2]);
+        }
+        if (mode == "--render-holos") return cmd_render_holos(argc, argv);
+        if (mode == "--render-supertonic") return cmd_render_supertonic(argc, argv);
+        if (mode == "--contextual-stress") return cmd_contextual_stress(argc, argv);
+        throw std::runtime_error("unknown_mode: " + mode);
+    } catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << "\n";
+        return 1;
+    }
+}

@@ -27,7 +27,11 @@ class SpeakerEmbedding {
 public:
     // Rehydration takes the exact stored recipe vector without renormalizing it.
     explicit SpeakerEmbedding(std::span<const float> normalized);
+    // Preset auditioning preserves the exact catalog vector magnitude (finite, non-zero).
+    static SpeakerEmbedding from_preset_vector(std::span<const float> values);
     std::span<const float> values() const noexcept { return std::get<F32>(tensor_.values); }
+private:
+    SpeakerEmbedding() = default;
 private:
     friend class SpeechModel;
     Tensor tensor_;

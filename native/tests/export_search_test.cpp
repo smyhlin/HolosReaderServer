@@ -1,3 +1,4 @@
+#undef NDEBUG
 #include "holos/annotation_export.hpp"
 #include "holos/gateway.hpp"
 #include "holos/library_search.hpp"
@@ -11,6 +12,7 @@
 #include <unistd.h>
 
 #include <cassert>
+#include <csignal>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -551,7 +553,7 @@ void test_gateway_http_owner_isolation_and_routes() {
     }
 
     holos::AudioAddonEngines addons;
-    addons.owners = holos::load_owners_file(owners_path.string());
+    addons.owners = holos::OwnerRegistry::from_file(owners_path);
     addons.search_store = std::make_shared<holos::LibrarySearchStore>(tmp.path / "store", true);
 
     auto engine = std::make_shared<DummyEngine>();
@@ -677,6 +679,7 @@ void test_gateway_http_owner_isolation_and_routes() {
 } // namespace
 
 int main() {
+    ::signal(SIGPIPE, SIG_IGN);
     test_annotation_export_unit();
     test_ukrainian_normalization_and_search();
     test_search_store_lifecycle_timing_and_isolation();

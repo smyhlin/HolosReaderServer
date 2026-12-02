@@ -119,6 +119,41 @@ def main() -> int:
         assert v_summary["vote_count"] == 0
         assert v_summary["human_vote_status"] == "HUMAN_VOTE_REQUIRED"
 
+        # 4. Run verbalize-bench on Ukrainian+English corpus (S#36)
+        vb_corpus = corpus_json.parent / "verbalization-benchmark-v1.json"
+        vb_dir = tmp / "verbalize_bench"
+        proc4 = subprocess.run(
+            [
+                sys.executable, "-B", str(harness), "verbalize-bench",
+                "--corpus", str(vb_corpus),
+                "--probe-bin", str(probe_bin),
+                "--warm-iters", "20",
+                "--output-dir", str(vb_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        vb_summary = json.loads(proc4.stdout)
+        assert vb_summary["status"] == "ok"
+        assert vb_summary["total_cases"] == 36
+        assert vb_summary["uk_total"] == 24
+        assert vb_summary["uk_exact"] == 20
+        assert vb_summary["clean_control_drift"] == 0
+        assert vb_summary["gemma_present_locally"] is False
+
+        vb_report = json.loads((vb_dir / "verbalization_benchmark_report.json").read_text(encoding="utf-8"))
+        assert vb_report["gemma_270m_int8"]["llm_metrics_measured"] is False
+        assert vb_report["gemma_270m_int8"]["fabricated_metrics"] is False
+        sf = vb_report["server_deterministic_frontend"]
+        assert sf["server_raw_fallback"]["digits_remaining_count"] == 0
+        assert sf["server_raw_fallback"]["clean_controls_drifted"] == 0
+        assert sf["server_raw_fallback"]["idempotent_count"] == 36
+        assert sf["memory"]["peak_rss_bytes"] > 0
+        budget_rows = {r["profile"]: r for r in vb_report["profile_registry_budget_impact"]["matrix"]}
+        assert budget_rows["holos-int8 (rules-only)"]["single_gen_fit_by_budget_mb"]["1024"] is True
+        assert budget_rows["holos-int8 + gemma-3-270m-int8 (est.)"]["single_gen_fit_by_budget_mb"]["1024"] is False
+
     print("uk_pronunciation_harness_contract: PASS")
     return 0
 

@@ -35,6 +35,20 @@ python3 -B native/tools/uk_pronunciation_harness.py compare \
   --output-dir /tmp/uk-pronunciation-run
 ```
 
+### Ukrainian + English Verbalization Benchmark (`#36`)
+
+Run the controlled 36-case Ukrainian (`24`) + English (`12`) verbalization benchmark (`native/tests/fixtures/verbalization-benchmark-v1.json`) covering numbers, dates, abbreviations, currency, Roman numerals, and tricky prose, including native C++ frontend cold/warm p50/p95 latency, `VmHWM` peak RSS, clean-control drift checks, and `ProfileRegistry` `HOLOS_MEMORY_BUDGET_MB` impact analysis:
+
+```sh
+python3 -B native/tools/uk_pronunciation_harness.py verbalize-bench \
+  --corpus native/tests/fixtures/verbalization-benchmark-v1.json \
+  --probe-bin build/native/holos_pronunciation_probe \
+  --warm-iters 200 \
+  --output-dir /tmp/verbalization-bench
+```
+
+Pass `--gemma-int8-dir /path/to/gemma-3-270m-uk-verbalizer-int8` if the pinned Gemma-3-270M INT8 weights and tokenizer are provisioned locally after verifying Gemma Terms of Use; when absent, the harness records the exact missing-artifact blocker without fabricating LLM metrics.
+
 ### CC0 Holos Presets Blind A/B Listening Pack (`#42`)
 
 ```sh

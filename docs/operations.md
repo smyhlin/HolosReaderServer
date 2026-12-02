@@ -14,8 +14,10 @@ CLI options override their corresponding environment variables. Paths are resolv
 | `HOLOS_SUPERTONIC_VOICE` | | `F1`. Select F1–F5 or M1–M5 with Supertonic 3. |
 | `HOLOS_BIND` | `--bind` | `127.0.0.1`. Native listener accepts a numeric IPv4 address. The HTTPS proxy can front it on IPv4 or IPv6. |
 | `HOLOS_PORT` | `--port` | `8787`. Use 0 to allocate a loopback test port. |
-| `HOLOS_TOKEN_FILE` | `--token-file` | Unset. Required for the recommended authenticated deployment. Use a private file with a 32–256 character visible ASCII token, such as the hex token generated in the README. |
+| `HOLOS_TOKEN_FILE` | `--token-file` | Unset. Required for the recommended single-owner authenticated deployment. Use a private file with a 32–256 character visible ASCII token, such as the hex token generated in the README. |
+| `HOLOS_OWNERS_FILE` | `--owners-file` | Unset. Opt-in multi-owner JSON configuration (version 1) defining per-owner `id`, optional `displayName`, `role` (`owner` or `operator`), bearer `token`/`tokens`, optional `revoked` flag, and optional `maxPrivateVoices`/`maxActiveJobs` quotas. Mutually exclusive with `HOLOS_TOKEN_FILE` and `HOLOS_TOKEN`. Supports live file reload for credential rotation/revocation without restart. |
 | `HOLOS_TOKEN` | | Optional environment token source. Configure exactly one token source. |
+| | `--migrate-voice-store` | Optional CLI utility path. Atomically migrates legacy flat single-owner voice records into `<dir>/owners/<owner-id>/` (use with `--migrate-owner`, default `deployment-owner-v1`) and exits. |
 | `HOLOS_OFFLINE` | | `0`. Set to `1` for Save Audio and provide a token. Uses separate inference sessions or a separate CUDA worker connection. |
 | `HOLOS_THREADS` | `--threads` | `4`. Direct CPU live ORT intra-op threads, from 1 to 8. The offline worker uses one CPU thread. |
 | `HOLOS_BACKEND` | `--backend` | `cpu`. `triton` is the legacy HolosTTS Play route. Use `triton-cuda` for NVIDIA Holos Play and Save. Supertonic 3 stays on CPU. |

@@ -14,6 +14,7 @@ namespace holos {
 
 class ContextualStress;
 class OpdsCatalog;
+class SyncStore;
 class VoiceEnrollment;
 struct PrivateVoice;
 inline constexpr std::string_view voice_id = "holos-uk";
@@ -95,6 +96,8 @@ struct AudioAddonEngines {
     std::function<std::shared_ptr<Engine>(const PrivateVoice&, bool offline, bool flash)> private_voice;
     // Optional read-only OPDS 1.2 catalog for an operator-owned EPUB directory. Off by default.
     std::shared_ptr<OpdsCatalog> opds_catalog;
+    // Optional opt-in cross-device metadata sync store (#27). Off by default.
+    std::shared_ptr<SyncStore> sync_store;
     // Opt-in sanitized monotonic timing diagnostics (/v1/diagnostics/timings). Off by default.
     bool timing_diagnostics = false;
     // Optional overrides (ms) for socket I/O stall timeout and per-request connection deadline.

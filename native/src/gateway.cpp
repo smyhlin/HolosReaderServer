@@ -1,5 +1,6 @@
 #include "holos/gateway.hpp"
 #include "holos/opds_catalog.hpp"
+#include "holos/sync_store.hpp"
 #include "opus_ogg.hpp"
 #include "holos/voice_enrollment.hpp"
 #ifdef HOLOS_CONTEXTUAL_STRESS
@@ -937,6 +938,58 @@ struct GatewayState {
                 }
                 return;
             }
+        }
+        return wire.error(404, "not_found");
+    }
+
+    void sync_request(const Request& request, const Connection& wire, const OwnerIdentity& caller) {
+        if (!addons.sync_store) return wire.error(422, "sync_unavailable");
+        const auto q = request.path.find('?');
+        const auto path = (q == std::string_view::npos) ? request.path : request.path.substr(0, q);
+        const auto query = (q == std::string_view::npos) ? std::string_view{} : request.path.substr(q + 1);
+        const std::string_view owner_id = caller.id;
+
+        if (path == "/v1/sync/status" && request.method == "GET") {
+            const auto res = addons.sync_store->status(owner_id);
+            if (res.status != 200) return wire.error(res.status, res.error_code);
+            return wire.json(200, res.body_json);
+        }
+        if (path == "/v1/sync/events" && request.method == "GET") {
+            std::uint64_t since = 0;
+            std::size_t limit = 100;
+            std::size_t pos = 0;
+            while (pos < query.size()) {
+                const auto amp = query.find('&', pos);
+                const auto part = (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+                const auto eq = part.find('=');
+                if (eq != std::string_view::npos) {
+                    const auto k = part.substr(0, eq);
+                    const auto v = part.substr(eq + 1);
+                    if (k == "since") {
+                        std::uint64_t parsed = 0;
+                        const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), parsed);
+                        if (ec != std::errc{} || ptr != v.data() + v.size()) return wire.error(400, "invalid_since");
+                        since = parsed;
+                    } else if (k == "limit") {
+                        std::size_t parsed = 0;
+                        const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), parsed);
+                        if (ec != std::errc{} || ptr != v.data() + v.size() || parsed == 0) return wire.error(400, "invalid_limit");
+                        limit = parsed;
+                    }
+                }
+                if (amp == std::string_view::npos) break;
+                pos = amp + 1;
+            }
+            const auto res = addons.sync_store->pull_events(owner_id, since, limit);
+            if (res.status != 200) return wire.error(res.status, res.error_code);
+            return wire.json(200, res.body_json);
+        }
+        if (path == "/v1/sync/events" && request.method == "POST") {
+            const auto body = read_body(request, wire, sync_max_request_bytes);
+            if (!body) return;
+            const auto res = addons.sync_store->push_events(owner_id, *body);
+            if (res.status != 200) return wire.error(res.status, res.error_code);
+            return wire.json(200, res.body_json);
         }
         return wire.error(404, "not_found");
     }
@@ -1953,6 +2006,8 @@ struct GatewayState {
         }
         if (request.path=="/v1/private-voices" || request.path.starts_with("/v1/private-voices/") ||
             request.path.starts_with("/v1/voice-enrollments/")) return private_voice_request(request,wire,caller);
+        if (request.path == "/v1/sync" || request.path.starts_with("/v1/sync/") ||
+            request.path.starts_with("/v1/sync?")) return sync_request(request, wire, caller);
         if (request.path == "/v1/jobs" || request.path.starts_with("/v1/jobs/")) return offline(request,wire,caller);
         if (request.path == "/v1/capabilities" && request.method == "GET") {
             using Json=nlohmann::json;
@@ -1996,6 +2051,19 @@ struct GatewayState {
                     {"mediaType", "application/atom+xml;profile=opds-catalog;kind=acquisition"},
                     {"readOnly", true}
                 };
+            }
+            if (addons.sync_store) {
+                Json sync_doc = {
+                    {"version", 1},
+                    {"endpoint", "/v1/sync"},
+                    {"ownerScope", (owners && owners->multi_owner()) ? "multi-owner-v1" : std::string(default_sync_owner_id)},
+                    {"fields", {"position", "bookmarks", "annotations"}},
+                    {"excludes", {"epub_bytes", "audio", "reading_stats"}},
+                    {"maxEventsPerBatch", sync_max_events_per_batch},
+                    {"maxRequestBytes", sync_max_request_bytes}
+                };
+                if (owners && owners->multi_owner()) sync_doc["ownerId"] = caller.id;
+                result["sync"] = std::move(sync_doc);
             }
             if (addons.openai_speech_adapter) {
                 Json models = Json::array({"holos-tts", "tts-1", "tts-1-hd"});

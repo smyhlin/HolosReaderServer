@@ -1,0 +1,58 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+namespace holos {
+
+inline constexpr std::string_view default_sync_owner_id = "deployment-owner-v1";
+inline constexpr std::size_t sync_max_events_per_batch = 64;
+inline constexpr std::size_t sync_max_request_bytes = 262144;
+inline constexpr std::size_t sync_max_payload_bytes = 32768;
+inline constexpr std::size_t sync_max_pull_limit = 256;
+
+bool valid_sync_owner_id(std::string_view id) noexcept;
+
+struct SyncResponse {
+    int status = 200;
+    std::string body_json;
+    std::string error_code;
+};
+
+// Owner-partitioned durable metadata sync store (#27).
+// Storage layout matches C11's OwnerScopedStore contract:
+//   <state_root>/owners/<owner_id>/sync/state.json (0700 dirs, 0600 files, O_NOFOLLOW, atomic rename)
+//   <state_root>/owners/<owner_id>/sync/.generation
+class SyncStore {
+public:
+    explicit SyncStore(std::filesystem::path state_root);
+    ~SyncStore();
+    SyncStore(const SyncStore&) = delete;
+    SyncStore& operator=(const SyncStore&) = delete;
+
+    const std::filesystem::path& state_root() const noexcept { return state_root_; }
+
+    SyncResponse status(std::string_view owner_id = default_sync_owner_id);
+    SyncResponse push_events(std::string_view owner_id, std::string_view request_body);
+    SyncResponse pull_events(std::string_view owner_id, std::uint64_t since_seq, std::size_t limit = 100);
+
+private:
+    struct OwnerLog;
+
+    OwnerLog& load_owner_locked(const std::string& owner_id);
+    void persist_owner_locked(const std::string& owner_id, const OwnerLog& log);
+    std::filesystem::path owner_sync_dir(const std::string& owner_id) const;
+
+    std::filesystem::path state_root_;
+    std::mutex mutex_;
+    std::unordered_map<std::string, std::unique_ptr<OwnerLog>> owners_;
+};
+
+} // namespace holos

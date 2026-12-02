@@ -158,3 +158,14 @@ When configured with `--opds-library-dir <path>` (or `HOLOS_OPDS_LIBRARY_DIR`), 
   - `GET /v1/opds/books/{id}/cover`: returns the EPUB's cover image (`image/jpeg`, `image/png`, `image/webp`, or `image/gif`), or `404` if absent.
   - `GET /v1/opds/books/{id}/download`: streams the raw EPUB (`application/epub+zip`) with `Content-Length`, `Content-Disposition`, and `X-Holos-Content-SHA256`.
 - **Auth & bounds**: When a server token is configured, `/v1/opds*` accepts `Authorization: Bearer <token>` or HTTP `Authorization: Basic` where the password equals the server token (for OPDS 1.2 clients); non-OPDS routes remain strictly Bearer-only. Symlinks escaping the library root and path-traversal attempts are rejected.
+
+## Opt-in cross-device metadata sync (`--sync-state-dir`)
+
+When configured with `--sync-state-dir <path>` (or `HOLOS_SYNC_STATE_DIR`) alongside an active bearer token, the gateway serves an opt-in metadata sync delta log for reading positions, bookmarks, and annotations (see [sync design](sync-design.md)). When omitted, `GET /v1/capabilities` omits `sync` and `/v1/sync/*` returns `422 {"error":"sync_unavailable"}`.
+
+- **Capability**: When enabled, `GET /v1/capabilities` includes `"sync": {"version": 1, "endpoint": "/v1/sync", "ownerScope": "deployment-owner-v1", "fields": ["position", "bookmarks", "annotations"], "excludes": ["epub_bytes", "audio", "reading_stats"], "maxEventsPerBatch": 64, "maxRequestBytes": 262144}`.
+- **Endpoints** (Bearer token required):
+  - `GET /v1/sync/status`: returns `{apiVersion, ownerId, latestSeq, generation, entityCounts}`.
+  - `POST /v1/sync/events`: submits up to 64 mutation events (`eventId`, `entityType`, `syncId`, `bookSha256`, `editionGroupId`, `baseRevision`, `op`: `"upsert"|"delete"`, `clientUpdatedAtMs`, `payload`). Retrying a previously committed `eventId` returns `status: "duplicate"` without mutating state. Stale `baseRevision != currentRevision` returns `status: "conflict"` with authoritative `serverEntity` (no wall-clock auto-win).
+  - `GET /v1/sync/events?since=<seq>&limit=<1..256>`: returns ordered committed events (`serverSeq > since`), including durable `op: "delete"` tombstones, with `latestSeq` and `hasMore`.
+- **Storage & isolation**: Persisted atomically under `<sync_state_dir>/owners/<owner_id>/sync/` (`0700` dirs, `0600` files, `O_NOFOLLOW`, `.pending` -> `.json` rename, monotonic `.generation`), compatible with the `OwnerScopedStore` layout.

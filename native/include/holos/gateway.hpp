@@ -13,9 +13,21 @@
 namespace holos {
 
 class ContextualStress;
+class LibrarySearchStore;
 class OpdsCatalog;
 class VoiceEnrollment;
 struct PrivateVoice;
+
+struct OwnerAuthEntry {
+    std::string id;
+    std::string display_name;
+    std::string role = "owner";
+    std::vector<std::string> tokens;
+    bool revoked = false;
+};
+
+// Loads C11-compatible multi-owner JSON config (version 1, owners[].id/token(s)/role/revoked).
+std::vector<OwnerAuthEntry> load_owners_file(const std::string& path);
 inline constexpr std::string_view voice_id = "holos-uk";
 inline constexpr int sample_rate = 24000;
 
@@ -95,6 +107,10 @@ struct AudioAddonEngines {
     std::function<std::shared_ptr<Engine>(const PrivateVoice&, bool offline, bool flash)> private_voice;
     // Optional read-only OPDS 1.2 catalog for an operator-owned EPUB directory. Off by default.
     std::shared_ptr<OpdsCatalog> opds_catalog;
+    // Optional owner-scoped library search & annotation export store (#25, #29). Off by default.
+    std::shared_ptr<LibrarySearchStore> search_store;
+    // Optional multi-owner credentials compatible with C11 --owners-file. Empty uses single token.
+    std::vector<OwnerAuthEntry> owners;
     // Opt-in sanitized monotonic timing diagnostics (/v1/diagnostics/timings). Off by default.
     bool timing_diagnostics = false;
     // Optional overrides (ms) for socket I/O stall timeout and per-request connection deadline.

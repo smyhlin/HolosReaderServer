@@ -102,10 +102,27 @@ def main() -> int:
                 assert abs(p[side]["matched_rms_dbfs"] - (-18.0)) < 0.2
                 assert (cc0_dir / p[side]["blind_wav"]).is_file()
 
-        # 3. Run verbalize-bench on Ukrainian+English corpus (S#36)
+        # 3. Run verify-cc0-pack against the generated pack
+        proc3 = subprocess.run(
+            [
+                sys.executable, "-B", str(harness), "verify-cc0-pack",
+                "--pack-dir", str(cc0_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        v_summary = json.loads(proc3.stdout)
+        assert v_summary["status"] == "ok"
+        assert v_summary["checked_wavs"] == 6
+        assert v_summary["mismatches"] == 0
+        assert v_summary["vote_count"] == 0
+        assert v_summary["human_vote_status"] == "HUMAN_VOTE_REQUIRED"
+
+        # 4. Run verbalize-bench on Ukrainian+English corpus (S#36)
         vb_corpus = corpus_json.parent / "verbalization-benchmark-v1.json"
         vb_dir = tmp / "verbalize_bench"
-        proc3 = subprocess.run(
+        proc4 = subprocess.run(
             [
                 sys.executable, "-B", str(harness), "verbalize-bench",
                 "--corpus", str(vb_corpus),
@@ -117,7 +134,7 @@ def main() -> int:
             text=True,
             check=True,
         )
-        vb_summary = json.loads(proc3.stdout)
+        vb_summary = json.loads(proc4.stdout)
         assert vb_summary["status"] == "ok"
         assert vb_summary["total_cases"] == 36
         assert vb_summary["uk_total"] == 24

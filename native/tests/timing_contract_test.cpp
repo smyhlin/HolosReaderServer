@@ -20,6 +20,32 @@ int main() {
     assert(save_cap.at("version") == 1);
     assert(save_cap.at("granularity") == "block");
     assert(save_cap.at("sidecar") == "chapter.wav.timing.v1.json");
+    assert(!save_cap.contains("wireFormat"));
+
+    const auto live_sent_cap = to_json(default_timing_capability(true, TimingGranularity::sentence, kLiveTimingWireFormat));
+    assert(live_sent_cap.at("version") == 1);
+    assert(live_sent_cap.at("granularity") == "sentence");
+    assert(live_sent_cap.at("wireFormat") == "framed-v1");
+    assert(!live_sent_cap.contains("sidecar"));
+
+    const auto span_j = live_timing_span_json(TimingGranularity::sentence, "utf16_prepared", 24000, 0, 21, 0, 12000);
+    assert(span_j.at("version") == 1);
+    assert(span_j.at("granularity") == "sentence");
+    assert(span_j.at("textUnits") == "utf16_prepared");
+    assert(span_j.at("sampleRate") == 24000);
+    assert(span_j.at("utf16Start") == 0 && span_j.at("utf16End") == 21);
+    assert(span_j.at("startFrame") == 0 && span_j.at("endFrame") == 12000);
+
+    const auto end_pcm_j = live_timing_end_json(TimingGranularity::sentence, "utf16_prepared", 24000, 26400, 7200, 2);
+    assert(end_pcm_j.at("speechFrames") == 26400);
+    assert(end_pcm_j.at("breakFrames") == 7200);
+    assert(end_pcm_j.at("totalFrames") == 33600);
+    assert(end_pcm_j.at("spanCount") == 2);
+    assert(!end_pcm_j.contains("preSkip48k"));
+
+    const auto end_opus_j = live_timing_end_json(TimingGranularity::sentence, "utf16_prepared", 48000, 52800, 0, 2, 312);
+    assert(end_opus_j.at("preSkip48k") == 312);
+    assert(end_opus_j.at("opusOutputSampleRate") == 48000);
 
     // 2. Old/new contract fixture with Ukrainian punctuation, expanded date/rank,
     //    combining acute accent, and one untrustworthy block falling back cleanly.

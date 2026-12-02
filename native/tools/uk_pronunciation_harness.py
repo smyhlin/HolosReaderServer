@@ -1068,6 +1068,96 @@ def cmd_cc0_pack(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_verify_cc0_pack(args: argparse.Namespace) -> int:
+    pack_dir = Path(args.pack_dir).resolve()
+    required_files = ["manifest.json", "blind_key.json", "RUBRIC.md", "ballot_template.json"]
+    missing_files = [f for f in required_files if not (pack_dir / f).is_file()]
+    if missing_files:
+        raise FileNotFoundError(f"Missing required CC0 listening pack files: {missing_files}")
+
+    manifest = json.loads((pack_dir / "manifest.json").read_text(encoding="utf-8"))
+    blind_key = json.loads((pack_dir / "blind_key.json").read_text(encoding="utf-8"))
+    ballot = json.loads((pack_dir / "ballot_template.json").read_text(encoding="utf-8"))
+    rubric = (pack_dir / "RUBRIC.md").read_text(encoding="utf-8")
+
+    errors: list[str] = []
+    if manifest.get("schema") != "holos-cc0-listening-pack-v1":
+        errors.append(f"Unexpected manifest schema: {manifest.get('schema')}")
+
+    manifest_pairs = manifest.get("pairs", [])
+    blind_pairs = blind_key.get("pairs", [])
+    ballot_entries = ballot.get("ballot_entries", [])
+
+    manifest_ids = [p.get("pair_id") for p in manifest_pairs]
+    blind_ids = [p.get("pair_id") for p in blind_pairs]
+    ballot_ids = [e.get("pair_id") for e in ballot_entries]
+    if manifest_ids != blind_ids:
+        errors.append(f"blind_key pair_ids mismatch: {blind_ids} != {manifest_ids}")
+    if manifest_ids != ballot_ids:
+        errors.append(f"ballot_template pair_ids mismatch: {ballot_ids} != {manifest_ids}")
+    for pid in manifest_ids:
+        if pid not in rubric:
+            errors.append(f"RUBRIC.md missing pair_id: {pid}")
+
+    non_null_ballot_votes = sum(1 for e in ballot_entries if e.get("preference") is not None)
+    manifest_vote_count = int(manifest.get("vote_count", -1))
+    ballot_vote_count = int(ballot.get("vote_count", -1))
+    if manifest_vote_count != len(manifest.get("human_votes", [])):
+        errors.append("manifest vote_count != len(human_votes)")
+    if ballot_vote_count != len(ballot.get("human_votes", [])):
+        errors.append("ballot vote_count != len(human_votes)")
+    if ballot_vote_count != non_null_ballot_votes:
+        errors.append(f"ballot vote_count ({ballot_vote_count}) != non-null preferences ({non_null_ballot_votes})")
+
+    peak_ceiling = float(manifest.get("level_matching_peak_ceiling_dbfs", -1.0))
+    checked_wavs = 0
+    for pair in manifest_pairs:
+        pid = pair["pair_id"]
+        for side in ("A", "B"):
+            info = pair[side]
+            wav_path = pack_dir / info["blind_wav"]
+            if not wav_path.is_file():
+                errors.append(f"Missing WAV for {pid} {side}: {wav_path}")
+                continue
+            actual_sha = sha256_file(wav_path)
+            if actual_sha != info["matched_wav_sha256"]:
+                errors.append(f"SHA-256 mismatch for {pid} {side}")
+            sr, ch, samples = read_wav_pcm16(wav_path)
+            if sr != int(info["sample_rate"]):
+                errors.append(f"Sample rate mismatch for {pid} {side}: {sr} != {info['sample_rate']}")
+            if ch != int(info["channels"]):
+                errors.append(f"Channel mismatch for {pid} {side}: {ch} != {info['channels']}")
+            stats = wav_stats(samples, sr)
+            dur_ms = stats["duration_ms"]
+            if abs(dur_ms - float(info["duration_ms"])) >= 1.0:
+                errors.append(f"Duration mismatch for {pid} {side}: {dur_ms} != {info['duration_ms']}")
+            rms_db = stats["rms_dbfs"]
+            peak_db = stats["peak_dbfs"]
+            if abs(rms_db - float(info["matched_rms_dbfs"])) >= 0.05:
+                errors.append(f"RMS mismatch for {pid} {side}: {rms_db} != {info['matched_rms_dbfs']}")
+            if abs(peak_db - float(info["matched_peak_dbfs"])) >= 0.05:
+                errors.append(f"Peak mismatch for {pid} {side}: {peak_db} != {info['matched_peak_dbfs']}")
+            if peak_db > peak_ceiling + 0.05:
+                errors.append(f"Peak exceeds ceiling for {pid} {side}: {peak_db} > {peak_ceiling}")
+            checked_wavs += 1
+
+    human_vote_status = "HUMAN_VOTE_REQUIRED" if manifest_vote_count == 0 and non_null_ballot_votes == 0 else "VOTES_RECORDED"
+    result = {
+        "status": "ok" if not errors else "failed",
+        "pack_dir": str(pack_dir),
+        "pair_count": len(manifest_pairs),
+        "checked_wavs": checked_wavs,
+        "mismatches": len(errors),
+        "errors": errors,
+        "vote_count": manifest_vote_count,
+        "non_null_ballot_votes": non_null_ballot_votes,
+        "human_vote_status": human_vote_status,
+        "source_verified": bool(manifest.get("source_verification", {}).get("verified", False)),
+    }
+    print(json.dumps(result, indent=2))
+    return 0 if not errors else 1
+
+
 def build_profile_registry_budget_matrix(
     holos_int8_rss_mb: float,
     holos_fp32_rss_mb: float,
@@ -1274,6 +1364,10 @@ def main() -> int:
     p_cc0.add_argument("--target-rms-dbfs", type=float, default=-18.0, help="Target level-matched RMS in dBFS")
     p_cc0.add_argument("--dry-run", action="store_true", help="Run deterministic offline verification with synthetic WAVs")
     p_cc0.set_defaults(func=cmd_cc0_pack)
+
+    p_verify = sub.add_parser("verify-cc0-pack", help="Verify CC0 blind A/B listening pack audio hashes, level matching, and vote integrity")
+    p_verify.add_argument("--pack-dir", required=True, help="Path to generated CC0 listening pack directory")
+    p_verify.set_defaults(func=cmd_verify_cc0_pack)
 
     p_vb = sub.add_parser("verbalize-bench", help="Run Ukrainian+English verbalization benchmark (S#36)")
     p_vb.add_argument("--corpus", required=True, help="Path to verbalization-benchmark-v1.json")

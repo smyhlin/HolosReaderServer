@@ -2,6 +2,7 @@
 #include "holos/library_search.hpp"
 #include "holos/opds_catalog.hpp"
 #include "holos/sync_store.hpp"
+#include "holos/dictionary_service.hpp"
 #include "opus_ogg.hpp"
 #include "holos/voice_enrollment.hpp"
 #ifdef HOLOS_CONTEXTUAL_STRESS
@@ -1117,6 +1118,110 @@ struct GatewayState {
 
     static nlohmann::json private_voice_descriptor(const PrivateVoice& voice) {
         return {{"id",voice.id},{"model","holos-tts"}};
+    }
+
+    void dictionary_request(const Request& request, const Connection& wire, const OwnerIdentity& caller) {
+        if (!addons.dictionary_service) return wire.error(404, "not_found");
+        using Json = nlohmann::json;
+        const auto qpos = request.path.find('?');
+        const auto path = (qpos == std::string_view::npos) ? request.path : request.path.substr(0, qpos);
+        if (path != "/v1/dictionary/lookup") return wire.error(404, "not_found");
+        if (request.method != "POST") return wire.error(405, "method_not_allowed");
+
+        const auto body = read_body(request, wire, max_dictionary_request_bytes);
+        if (!body) return;
+
+        DictionaryLookupRequest dreq;
+        try {
+            const Json root = Json::parse(*body);
+            if (!root.is_object() || !root.contains("text") || !root["text"].is_string()) {
+                return wire.error(400, "invalid_dictionary_request");
+            }
+            dreq.text = root["text"].get<std::string>();
+            bool valid_utf8 = true;
+            const auto text_cps = DictionaryService::count_utf8_code_points(dreq.text, valid_utf8);
+            if (!valid_utf8) return wire.error(400, "invalid_utf8");
+            if (text_cps == 0) return wire.error(400, "empty_text");
+            if (text_cps > max_dictionary_text_code_points) return wire.error(413, "text_too_long");
+
+            if (root.contains("source_lang")) {
+                if (!root["source_lang"].is_string()) return wire.error(400, "invalid_dictionary_request");
+                dreq.source_lang = root["source_lang"].get<std::string>();
+            }
+            if (root.contains("target_lang")) {
+                if (!root["target_lang"].is_string()) return wire.error(400, "invalid_dictionary_request");
+                dreq.target_lang = root["target_lang"].get<std::string>();
+            }
+            if (root.contains("mode")) {
+                if (!root["mode"].is_string()) return wire.error(400, "invalid_dictionary_request");
+                const std::string mode = root["mode"].get<std::string>();
+                if (mode != "lookup" && mode != "translate") return wire.error(400, "invalid_dictionary_mode");
+                dreq.mode = mode;
+            }
+            if (root.contains("allow_external_transfer")) {
+                if (!root["allow_external_transfer"].is_boolean()) return wire.error(400, "invalid_dictionary_request");
+                dreq.allow_external_transfer = root["allow_external_transfer"].get<bool>();
+            }
+            if (root.contains("approved_context") && !root["approved_context"].is_null()) {
+                if (!root["approved_context"].is_string()) return wire.error(400, "invalid_dictionary_request");
+                std::string ctx = root["approved_context"].get<std::string>();
+                bool ctx_utf8 = true;
+                const auto ctx_cps = DictionaryService::count_utf8_code_points(ctx, ctx_utf8);
+                if (!ctx_utf8) return wire.error(400, "invalid_utf8");
+                if (ctx_cps > max_dictionary_context_code_points) return wire.error(413, "context_too_long");
+                if (ctx_cps > 0) dreq.approved_context = std::move(ctx);
+            }
+        } catch (...) {
+            return wire.error(400, "invalid_dictionary_request");
+        }
+
+        const auto resp = addons.dictionary_service->lookup(dreq);
+        if (resp.status == "unsupported_language_pair") {
+            return wire.json(422, Json{
+                {"error", "unsupported_language_pair"},
+                {"mode", resp.mode},
+                {"source_lang", resp.source_lang},
+                {"target_lang", resp.target_lang},
+                {"source_id", resp.source_id},
+                {"source_version", resp.source_version},
+                {"external_transfer", false},
+                {"privacy_policy", resp.privacy_policy},
+            }.dump());
+        }
+
+        Json entries = Json::array();
+        for (const auto& e : resp.entries) {
+            entries.push_back(Json{
+                {"headword", e.headword},
+                {"stressed", e.stressed},
+                {"lemma", e.lemma},
+                {"pos", e.pos},
+                {"definition", e.definition},
+                {"translation", e.translation},
+                {"example", e.example},
+                {"source_lang", e.source_lang},
+                {"target_lang", e.target_lang},
+                {"source_id", e.source_id},
+                {"source_name", e.source_name},
+                {"license", e.license},
+            });
+        }
+        return wire.json(200, Json{
+            {"mode", resp.mode},
+            {"status", resp.status},
+            {"query", resp.query},
+            {"normalized_query", resp.normalized_query},
+            {"source_lang", resp.source_lang},
+            {"target_lang", resp.target_lang},
+            {"source_id", resp.source_id},
+            {"source_version", resp.source_version},
+            {"external_transfer", resp.external_transfer},
+            {"privacy_policy", resp.privacy_policy},
+            {"context_used", resp.context_used},
+            {"owner_scope", caller.id},
+            {"translation", resp.translation},
+            {"entries", std::move(entries)},
+        }.dump());
     }
 
     void search_request(const Request& request, const Connection& wire, const std::string& owner_id) {
@@ -2623,6 +2728,9 @@ struct GatewayState {
             if (!authed) return wire.error(401, "unauthorized", "WWW-Authenticate: Bearer\r\n");
             caller = std::move(*authed);
         }
+        if (request.path == "/v1/dictionary" || request.path.starts_with("/v1/dictionary/")) {
+            return dictionary_request(request, wire, caller);
+        }
         if (request.path == "/v1/search" || request.path.starts_with("/v1/search/")) {
             return search_request(request, wire, caller.id);
         }
@@ -2695,6 +2803,45 @@ struct GatewayState {
                     {"catalog", "/v1/opds/catalog.xml"},
                     {"mediaType", "application/atom+xml;profile=opds-catalog;kind=acquisition"},
                     {"readOnly", true}
+                };
+            }
+            if (addons.dictionary_service) {
+                Json sources = Json::array();
+                for (const auto& s : addons.dictionary_service->sources()) {
+                    sources.push_back(Json{
+                        {"id", s.id},
+                        {"name", s.name},
+                        {"sourceLang", s.source_lang},
+                        {"targetLang", s.target_lang},
+                        {"modes", s.modes},
+                        {"license", s.license},
+                        {"attribution", s.attribution},
+                        {"version", s.version},
+                        {"entryCount", s.entry_count},
+                        {"localOnly", s.local_only},
+                    });
+                }
+                Json pairs = Json::array();
+                for (const auto& lp : addons.dictionary_service->language_pairs()) {
+                    pairs.push_back(Json{
+                        {"source", lp.source},
+                        {"target", lp.target},
+                        {"modes", lp.modes},
+                    });
+                }
+                result["dictionary"] = Json{
+                    {"version", 1},
+                    {"endpoint", "/v1/dictionary/lookup"},
+                    {"modes", {"lookup", "translate"}},
+                    {"ownerScope", caller.id},
+                    {"sourceId", addons.dictionary_service->source_id()},
+                    {"sourceVersion", addons.dictionary_service->source_version()},
+                    {"sources", std::move(sources)},
+                    {"languagePairs", std::move(pairs)},
+                    {"externalTransfer", false},
+                    {"maxTextCodePoints", max_dictionary_text_code_points},
+                    {"maxContextCodePoints", max_dictionary_context_code_points},
+                    {"privacyPolicy", dictionary_privacy_policy},
                 };
             }
             if (addons.search_store) {
@@ -3255,6 +3402,8 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
         throw std::invalid_argument("optional jobs require auth");
     if (!state_->owners && state_->addons.search_store)
         throw std::invalid_argument("search store requires auth");
+    if (!state_->owners && state_->addons.dictionary_service)
+        throw std::invalid_argument("dictionary service requires auth");
     if (state_->addons.timing_diagnostics) state_->timings = std::make_shared<TimingDiagnostics>();
     ProfileGeneration initial_profile;
     initial_profile.profile_id = state_->addons.profile_id.empty()

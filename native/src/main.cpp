@@ -4,6 +4,7 @@
 #include "holos/opds_catalog.hpp"
 #include "holos/owner_store.hpp"
 #include "holos/sync_store.hpp"
+#include "holos/dictionary_service.hpp"
 #ifdef HOLOS_CONTEXTUAL_STRESS
 #include "holos/contextual_stress.hpp"
 #endif
@@ -209,7 +210,8 @@ int main(int argc,char** argv) {
             triton_decoder_batch=env("HOLOS_TRITON_DECODER_BATCH","1"),
             opds_library_dir=env("HOLOS_OPDS_LIBRARY_DIR"),
             sync_state_dir=env("HOLOS_SYNC_STATE_DIR"),
-            search_store_dir=env("HOLOS_SEARCH_STORE");
+            search_store_dir=env("HOLOS_SEARCH_STORE"),
+            dictionary_dir=env("HOLOS_DICTIONARY_DIR");
         bool probe=false, stress=env("HOLOS_STRESS","0")=="1", private_lan_http=false,
              adaptive=env("HOLOS_ADAPTIVE_VOICES","0")=="1", flashsr=env("HOLOS_FLASHSR","0")=="1",
              timing_diagnostics=env("HOLOS_TIMING_DIAGNOSTICS","0")=="1",
@@ -269,6 +271,7 @@ int main(int argc,char** argv) {
             else if(arg=="--opds-library-dir") opds_library_dir=value;
             else if(arg=="--sync-state-dir") sync_state_dir=value;
             else if(arg=="--search-store") search_store_dir=value;
+            else if(arg=="--dictionary-dir") dictionary_dir=value;
             else if(arg=="--memory-budget-mb") memory_budget_mb=value;
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
             else if(arg=="--local-emotion-manifest") {
@@ -377,6 +380,10 @@ int main(int argc,char** argv) {
         if (!search_store_dir.empty()) {
             if (!has_auth) throw holos::RuntimeError("search_store_requires_auth");
             addons.search_store = std::make_shared<holos::LibrarySearchStore>(search_store_dir, annotation_indexing);
+        }
+        if (!dictionary_dir.empty()) {
+            if (!has_auth) throw holos::RuntimeError("dictionary_requires_auth");
+            addons.dictionary_service = std::make_shared<holos::DictionaryService>(dictionary_dir);
         }
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
         const auto pacing_assets=env("HOLOS_EMOTION_ASSETS");

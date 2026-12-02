@@ -168,3 +168,7 @@ The classifier reads the beginning of each prepared paragraph within its 128-tok
 ## Private voice enrollment
 
 See the [private Holos voice enrollment guide](private-voice-enrollment.md) for the pinned encoder, private state directory, HTTPS configuration, and compatibility contract.
+
+## Optional local dictionary and translation
+
+Set `HOLOS_DICTIONARY_DIR` or pass `--dictionary-dir <path>` (a directory of `.hdict` packs or a single `.hdict` file) alongside bearer token or multi-owner authentication to advertise optional server dictionary and translation support in `GET /v1/capabilities`. The feature is off by default, uses only operator-configured local packs (`externalTransfer: false`), and never logs or retains queried words or approved context snippets.

@@ -169,3 +169,14 @@ When configured with `--sync-state-dir <path>` (or `HOLOS_SYNC_STATE_DIR`) along
   - `POST /v1/sync/events`: submits up to 64 mutation events (`eventId`, `entityType`, `syncId`, `bookSha256`, `editionGroupId`, `baseRevision`, `op`: `"upsert"|"delete"`, `clientUpdatedAtMs`, `payload`). Retrying a previously committed `eventId` returns `status: "duplicate"` without mutating state. Stale `baseRevision != currentRevision` returns `status: "conflict"` with authoritative `serverEntity` (no wall-clock auto-win).
   - `GET /v1/sync/events?since=<seq>&limit=<1..256>`: returns ordered committed events (`serverSeq > since`), including durable `op: "delete"` tombstones, with `latestSeq` and `hasMore`.
 - **Storage & isolation**: Persisted atomically under `<sync_state_dir>/owners/<owner_id>/sync/` (`0700` dirs, `0600` files, `O_NOFOLLOW`, `.pending` -> `.json` rename, monotonic `.generation`), compatible with the `OwnerScopedStore` layout.
+
+## Opt-in server dictionary and translation (`--dictionary-dir`)
+
+When configured with `--dictionary-dir <path>` (or `HOLOS_DICTIONARY_DIR`) alongside an active bearer token or multi-owner auth, the gateway serves structured local Ukrainian/bilingual dictionary lookup and translation from operator-provisioned `.hdict` packs. When omitted, `GET /v1/capabilities` omits `dictionary` and `/v1/dictionary/*` returns `404 {"error":"not_found"}`.
+
+- **Capability**: When enabled, `GET /v1/capabilities` includes `"dictionary": {"version": 1, "endpoint": "/v1/dictionary/lookup", "modes": ["lookup", "translate"], "ownerScope": "...", "sourceId": "...", "sourceVersion": "sha256:...", "sources": [...], "languagePairs": [...], "externalTransfer": false, "maxTextCodePoints": 128, "maxContextCodePoints": 256, "privacyPolicy": "no_retention_local_only"}`.
+- **Endpoint** (`POST /v1/dictionary/lookup`, Bearer auth required):
+  - Accepts JSON `{"text": "<word or phrase>", "source_lang": "auto|uk|en", "target_lang": "en|uk", "mode": "lookup|translate", "allow_external_transfer": false, "approved_context": "<optional bounded snippet>"}`.
+  - Normalizes Ukrainian apostrophe variants (`'`, `’`, `ʼ`), strips combining acute stress marks (`\u0301`) for lemma resolution while prioritizing matching stressed homographs (`за́мок` vs `замо́к`), and resolves common Ukrainian/English inflections.
+  - Returns `200` with structured `entries`, `status` (`"found"`, `"ambiguous"`, `"not_found"`), `mode`, `source_id`, `source_version`, `external_transfer: false`, `privacy_policy`, `context_used`, and `translation`; or `422 {"error":"unsupported_language_pair"}` when the requested language pair or translation direction is unavailable.
+- **Privacy & independence**: Queried words and optional `approved_context` are never logged or retained on disk. Lookups run independently of live or offline narration jobs.

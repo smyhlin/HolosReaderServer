@@ -14,6 +14,7 @@
 namespace holos {
 
 class ContextualStress;
+class DictionaryService;
 class LibrarySearchStore;
 class OpdsCatalog;
 class SyncStore;
@@ -105,6 +106,8 @@ struct AudioAddonEngines {
     std::shared_ptr<SyncStore> sync_store;
     // Optional owner-scoped library search & annotation export store (#25, #29). Off by default.
     std::shared_ptr<LibrarySearchStore> search_store;
+    // Optional opt-in local dictionary & translation service (#28). Off by default.
+    std::shared_ptr<DictionaryService> dictionary_service;
     // Opt-in sanitized monotonic timing diagnostics (/v1/diagnostics/timings). Off by default.
     bool timing_diagnostics = false;
     // Opt-in OpenAI-compatible POST /v1/audio/speech adapter. Off by default.

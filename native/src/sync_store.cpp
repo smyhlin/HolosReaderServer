@@ -1,5 +1,6 @@
 #include "holos/sync_store.hpp"
 
+#include "holos/owner_store.hpp"
 #include "holos/runtime.hpp"
 
 #include <nlohmann/json.hpp>
@@ -131,14 +132,7 @@ std::optional<std::string> read_file_nofollow(const std::filesystem::path& path)
 } // namespace
 
 bool valid_sync_owner_id(std::string_view id) noexcept {
-    if (id.empty() || id.size() > 64) return false;
-    if (id.front() == '.') return false;
-    if (id.find("..") != std::string_view::npos) return false;
-    for (char c : id) {
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
-        if (!ok) return false;
-    }
-    return true;
+    return valid_owner_id(id);
 }
 
 struct SyncStore::OwnerLog {
@@ -169,9 +163,9 @@ SyncStore::OwnerLog& SyncStore::load_owner_locked(const std::string& owner_id) {
     if (it != owners_.end()) return *it->second;
 
     auto log = std::make_unique<OwnerLog>();
-    const auto dir = owner_sync_dir(owner_id);
-    const auto state_path = dir / "state.json";
-    if (const auto raw = read_file_nofollow(state_path)) {
+    OwnerStoreRoot store_root(state_root_);
+    OwnerScopedStore scoped = store_root.for_owner_id(owner_id, "sync");
+    if (const auto raw = scoped.read_blob("state")) {
         const auto parsed = Json::parse(*raw, nullptr, false);
         if (parsed.is_object()) {
             log->latest_seq = parsed.value("latestSeq", std::uint64_t{0});
@@ -199,9 +193,8 @@ SyncStore::OwnerLog& SyncStore::load_owner_locked(const std::string& owner_id) {
 }
 
 void SyncStore::persist_owner_locked(const std::string& owner_id, const OwnerLog& log) {
-    ensure_dir_0700(state_root_ / "owners" / owner_id);
-    const auto dir = owner_sync_dir(owner_id);
-    ensure_dir_0700(dir);
+    OwnerStoreRoot store_root(state_root_);
+    OwnerScopedStore scoped = store_root.for_owner_id(owner_id, "sync");
 
     Json entities_obj = Json::object();
     for (const auto& [k, v] : log.entities) entities_obj[k] = v;
@@ -217,8 +210,8 @@ void SyncStore::persist_owner_locked(const std::string& owner_id, const OwnerLog
         {"events", log.events},
         {"appliedEvents", std::move(applied_obj)},
     };
-    write_file_atomic_0600(dir / "state.json", root.dump());
-    write_file_atomic_0600(dir / ".generation", std::to_string(log.generation) + "\n");
+    scoped.write_blob_atomic("state", root.dump());
+    (void)scoped.bump_generation();
 }
 
 SyncResponse SyncStore::status(std::string_view owner_id_sv) {

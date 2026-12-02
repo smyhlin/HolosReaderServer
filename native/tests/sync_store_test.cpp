@@ -1,4 +1,5 @@
 #include "holos/gateway.hpp"
+#include "holos/owner_store.hpp"
 #include "holos/sync_store.hpp"
 
 #include <nlohmann/json.hpp>
@@ -304,10 +305,72 @@ void test_gateway_http_contract() {
 
 } // namespace
 
+void test_gateway_multi_owner_sync_isolation() {
+    auto engine = std::make_shared<DummyEngine>();
+    const std::string tok_alice = "c12-multi-alice-token-0123456789abcdef";
+    const std::string tok_bob   = "c12-multi-bob-token-fedcba9876543210";
+    const Json owners_cfg{
+        {"version", 1},
+        {"owners", Json::array({
+            {{"id", "alice"}, {"displayName", "Alice"}, {"role", "owner"}, {"tokens", Json::array({tok_alice})}},
+            {{"id", "bob"},   {"displayName", "Bob"},   {"role", "owner"}, {"tokens", Json::array({tok_bob})}},
+        })}
+    };
+    auto owners = holos::OwnerRegistry::from_json(owners_cfg.dump());
+    const auto tmp = std::filesystem::temp_directory_path() / ("holos_sync_multi_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(tmp);
+    {
+        holos::AudioAddonEngines addons;
+        addons.owners = owners;
+        addons.sync_store = std::make_shared<holos::SyncStore>(tmp);
+        holos::Gateway gw("127.0.0.1", 0, "", engine, {}, {}, std::move(addons));
+        std::thread srv([&] { gw.serve(); });
+        const auto port = gw.port();
+
+        auto cap_a = http_request(port, "GET", "/v1/capabilities", tok_alice);
+        require(cap_a.status == 200, "multi cap alice");
+        auto jca = Json::parse(cap_a.body);
+        require(jca["sync"]["ownerScope"] == "multi-owner-v1", "multi ownerScope");
+        require(jca["sync"]["ownerId"] == "alice", "multi ownerId alice");
+
+        Json batch{
+            {"deviceId", "dev-alice"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-alice-1"},
+                    {"entityType", "position"},
+                    {"syncId", "pos:work-shared"},
+                    {"editionGroupId", "work-shared"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"payload", {{"spineIndex", 1}, {"blockIndex", 3}}},
+                }
+            })}
+        };
+        auto push_a = http_request(port, "POST", "/v1/sync/events", tok_alice, batch.dump());
+        require(push_a.status == 200 && Json::parse(push_a.body)["latestSeq"] == 1, "alice push");
+
+        auto st_b = http_request(port, "GET", "/v1/sync/status", tok_bob);
+        require(st_b.status == 200, "bob sync status");
+        auto jsb = Json::parse(st_b.body);
+        require(jsb["ownerId"] == "bob" && jsb["latestSeq"] == 0, "bob status ownerId isolated");
+
+        auto pull_b = http_request(port, "GET", "/v1/sync/events?since=0&limit=10", tok_bob);
+        require(pull_b.status == 200, "bob pull status");
+        auto jpb = Json::parse(pull_b.body);
+        require(jpb["latestSeq"] == 0 && jpb["events"].empty(), "bob isolated from alice");
+
+        gw.stop();
+        srv.join();
+    }
+    std::filesystem::remove_all(tmp);
+}
+
 int main() {
     ::signal(SIGPIPE, SIG_IGN);
     test_store_owner_isolation_conflicts_and_restart();
     test_gateway_http_contract();
+    test_gateway_multi_owner_sync_isolation();
     std::cout << "sync_store_test: PASS\n";
     return 0;
 }

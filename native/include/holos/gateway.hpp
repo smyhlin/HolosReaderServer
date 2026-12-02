@@ -1,6 +1,7 @@
 #pragma once
 
 #include "holos/narration_controls.hpp"
+#include "holos/owner_store.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -91,6 +92,8 @@ struct AudioAddonEngines {
     std::shared_ptr<research::EmotionExperiment> emotion; // Experimental binary only; otherwise rejected.
     std::shared_ptr<ContextualStress> contextual_stress;
     std::shared_ptr<research::ParagraphPacing> paragraph_pacing;
+    // Optional opt-in multi-owner registry. When null, Gateway preserves single-operator token behavior.
+    std::shared_ptr<OwnerRegistry> owners;
     // Optional owner-only voice registry, with shared live and offline Holos engines.
     std::shared_ptr<VoiceEnrollment> voice_enrollment;
     std::function<std::shared_ptr<Engine>(const PrivateVoice&, bool offline, bool flash)> private_voice;
@@ -100,6 +103,8 @@ struct AudioAddonEngines {
     std::shared_ptr<SyncStore> sync_store;
     // Opt-in sanitized monotonic timing diagnostics (/v1/diagnostics/timings). Off by default.
     bool timing_diagnostics = false;
+    // Opt-in OpenAI-compatible POST /v1/audio/speech adapter. Off by default.
+    bool openai_speech_adapter = false;
     // Optional overrides (ms) for socket I/O stall timeout and per-request connection deadline.
     // Zero keeps production defaults (10s stall timeout, 120s connection deadline).
     std::uint32_t io_timeout_ms = 0;
@@ -130,6 +135,7 @@ public:
     std::shared_ptr<const ProfileGeneration> stage_and_activate(std::function<ProfileGeneration()> loader);
     std::size_t retire_under_pressure();
     ProfileDiagnosticsSnapshot profile_diagnostics() const;
+    std::shared_ptr<OwnerRegistry> owner_registry() const noexcept;
 private:
     int listener_ = -1;
     std::uint16_t port_ = 0;

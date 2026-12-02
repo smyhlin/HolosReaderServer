@@ -9,6 +9,7 @@
 #endif
 #include "holos/flashsr.hpp"
 #include "holos/ort_cpu.hpp"
+#include "holos/recipe_identity.hpp"
 #include "holos/speech.hpp"
 #include "holos/voice_enrollment.hpp"
 #include "holos/triton.hpp"
@@ -85,46 +86,35 @@ class HolosEngine final: public holos::Engine {
     holos::HolosPreset preset_;
     std::shared_ptr<const holos::SpeakerEmbedding> speaker_;
     std::shared_ptr<holos::FlashSr> flash_;
-    std::string_view backend_;
     bool stress_;
-    std::string voice_id_, recipe_id_;
+    std::string voice_id_, recipe_id_, backend_id_, device_id_;
 public:
     HolosEngine(std::shared_ptr<holos::SpeechModel> model,holos::HolosPreset preset,std::string_view backend,bool stress,
-                std::shared_ptr<holos::FlashSr> flash={},bool long_phrases=false,bool int8=false)
-      :model_(std::move(model)),preset_(preset),flash_(std::move(flash)),backend_(backend),stress_(stress) {
-        const auto name=preset==holos::HolosPreset::haska ? std::string("haska")
-            : "speaker"+std::to_string(static_cast<int>(preset));
-        voice_id_=preset==holos::HolosPreset::speaker84 ? std::string(holos::voice_id) : "holos-uk-"+name;
-        recipe_id_=std::string(int8 ? "holos-int8-" : "holos-fp32-")+name;
+                std::shared_ptr<holos::FlashSr> flash={},bool long_phrases=false,
+                std::string_view device_label="cpu",bool int8=false)
+      :model_(std::move(model)),preset_(preset),flash_(std::move(flash)),stress_(stress),
+       voice_id_(holos::holos_voice_id(preset)),
+       backend_id_(holos::canonical_holos_backend(backend)),
+       device_id_(device_label.empty() ? "cpu" : device_label) {
         (void)long_phrases;
-        if (flash_) recipe_id_+="-flashsr-pcm16-r3";
-        else {
-            if (backend_=="triton-ort") recipe_id_+="-triton";
-            if (stress_) recipe_id_+="-stress";
-            recipe_id_+="-r4";
-        }
-        tag_cuda_recipe();
+        recipe_id_=holos::holos_preset_recipe(preset_,backend_id_,stress_,static_cast<bool>(flash_),int8);
     }
     HolosEngine(std::shared_ptr<holos::SpeechModel> model,const holos::PrivateVoice& voice,
-                std::string_view backend,std::shared_ptr<holos::FlashSr> flash,bool long_phrases)
+                std::string_view backend,std::shared_ptr<holos::FlashSr> flash,bool long_phrases,
+                std::string_view device_label="cpu")
         : model_(std::move(model)),preset_(holos::HolosPreset::speaker84),speaker_(voice.speaker),
-          flash_(std::move(flash)),backend_(backend),stress_(false),voice_id_(voice.id),recipe_id_(voice.recipe) {
+          flash_(std::move(flash)),stress_(false),voice_id_(voice.id),
+          backend_id_(holos::canonical_holos_backend(backend)),
+          device_id_(device_label.empty() ? "cpu" : device_label) {
         (void)long_phrases;
-        if (backend_=="ort-cpu") {
-            if (flash_) recipe_id_+="-flash-fp32-r3";
-            else recipe_id_+="-fp32-r4";
-        } else {
-            // A private recipe already includes its 64-digit vector digest.
-            // Leave room for the mixed PCM suffix within Reader's 96-byte cap.
-            recipe_id_+=backend_=="triton-ort-cuda-batch" ? "-cub" : "-cu";
-            recipe_id_+=flash_ ? "48-r3" : "24-r4";
-        }
+        recipe_id_=holos::holos_private_voice_recipe(voice.recipe,backend_id_,static_cast<bool>(flash_));
     }
     int rate() const noexcept override { return flash_ ? holos::FlashSr::output_rate : holos::sample_rate; }
     std::string_view model_id() const noexcept override { return "holos-tts"; }
     std::string_view voice() const noexcept override { return voice_id_; }
     std::string_view recipe() const noexcept override { return recipe_id_; }
-    std::string_view backend() const noexcept override {return backend_;}
+    std::string_view backend() const noexcept override { return backend_id_; }
+    std::string_view device() const noexcept override { return device_id_; }
     std::string_view offline_timing_granularity() const noexcept override { return "sentence"; }
     bool supports_prepared_text() const noexcept override { return true; }
     bool valid_prepared_text(std::string_view text) const override {
@@ -137,10 +127,6 @@ public:
         return render(text,speed,sink,true);
     }
 private:
-    void tag_cuda_recipe() {
-        if (backend_=="triton-ort-cuda") recipe_id_+="-triton-cuda";
-        if (backend_=="triton-ort-cuda-batch") recipe_id_+="-triton-cuda-batch";
-    }
     holos::EngineResult render(std::string_view text,float speed,holos::PcmSink& sink,bool prepared) {
         try {
             auto cancelled=[&]{return sink.cancelled();};
@@ -191,7 +177,8 @@ public:
         if(!has_wave || total<static_cast<std::size_t>(rate())) throw holos::RuntimeError("synthesis_probe_failed");
         if(report) {
             const auto completion=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-            std::cout<<"{\"backend\":\""<<backend()<<"\",\"sample_rate\":"<<rate()<<",\"samples\":"<<total
+            std::cout<<"{\"backend\":\""<<backend()<<"\",\"device\":\""<<device()
+                     <<"\",\"sample_rate\":"<<rate()<<",\"samples\":"<<total
                      <<",\"first_pcm_ms\":"<<first_ms<<",\"completion_ms\":"<<completion<<"}\n";
         }
     }
@@ -209,7 +196,9 @@ int main(int argc,char** argv) {
             triton_decoder_batch=env("HOLOS_TRITON_DECODER_BATCH","1"),
             opds_library_dir=env("HOLOS_OPDS_LIBRARY_DIR"),
             sync_state_dir=env("HOLOS_SYNC_STATE_DIR"),
-            search_store_dir=env("HOLOS_SEARCH_STORE");
+            search_store_dir=env("HOLOS_SEARCH_STORE"),
+            device_id_raw=env("HOLOS_DEVICE_ID","0"),
+            openvino_device=env("HOLOS_OPENVINO_DEVICE","GPU");
         bool probe=false, stress=env("HOLOS_STRESS","0")=="1", private_lan_http=false,
              adaptive=env("HOLOS_ADAPTIVE_VOICES","0")=="1", flashsr=env("HOLOS_FLASHSR","0")=="1",
              timing_diagnostics=env("HOLOS_TIMING_DIAGNOSTICS","0")=="1",
@@ -228,7 +217,8 @@ int main(int argc,char** argv) {
             const std::string_view arg=argv[i];
             if(arg=="--help") {
                 std::cout<<"holos-reader-server [--assets path] [--ort-library so] [--bind IP] [--port n]"
-                         <<" [--token-file path | --owners-file path] [--threads n] [--backend cpu|triton|triton-cuda]"
+                         <<" [--token-file path | --owners-file path] [--threads n] [--backend cpu|ort-cpu|triton|triton-cuda|cuda|ort-cuda|openvino-gpu|ort-openvino-gpu|migraphx|ort-migraphx]"
+                         <<" [--device-id n] [--openvino-device GPU[.n]]"
                          <<" [--triton-url http://host:8000] [--triton-decoder-batch 1..8] [--stress] [--probe]"
                          <<" [--allow-private-lan-http] [--adaptive-voices] [--all-holos-voices] [--flashsr]"
                          <<" [--opds-library-dir path] [--sync-state-dir path] [--search-store path] [--disable-annotation-indexing]"
@@ -264,6 +254,8 @@ int main(int argc,char** argv) {
             else if(arg=="--migrate-owner") migrate_owner=value;
             else if(arg=="--threads") threads=value;
             else if(arg=="--backend") backend=value;
+            else if(arg=="--device-id") device_id_raw=value;
+            else if(arg=="--openvino-device") openvino_device=value;
             else if(arg=="--triton-url") triton_url=value;
             else if(arg=="--triton-decoder-batch") triton_decoder_batch=value;
             else if(arg=="--opds-library-dir") opds_library_dir=value;
@@ -316,13 +308,14 @@ int main(int argc,char** argv) {
         const bool has_auth = !token.empty() || static_cast<bool>(owners_registry);
         const bool has_file_auth = (!tokenfile.empty() && !token.empty()) || (!ownersfile.empty() && static_cast<bool>(owners_registry));
         const auto thread_count=number(threads,1,8);
-        const auto gpu=backend=="triton-cuda";
+        const auto selected_backend=holos::parse_server_backend(backend);
+        const auto backend_caps=holos::describe_server_backend(selected_backend);
+        const auto gpu=backend_caps.is_triton_cuda;
         const auto decoder_batch=number(triton_decoder_batch,1,8);
-        if (!gpu && decoder_batch!=1) throw holos::RuntimeError("decoder_batch_requires_triton_cuda");
-        const bool prepared_backend=backend=="cpu" || gpu;
+        if (!backend_caps.supports_decoder_batch && decoder_batch!=1) throw holos::RuntimeError("decoder_batch_requires_triton_cuda");
+        const bool prepared_backend=backend_caps.supports_prepared_addons;
         const auto cuda_backend=decoder_batch>1 ? "triton-ort-cuda-batch" : "triton-ort-cuda";
-        const std::string_view live_backend=gpu ? cuda_backend : backend=="triton" ? "triton-ort" : "ort-cpu";
-        const std::string_view save_backend=gpu ? cuda_backend : "ort-cpu";
+        const std::string_view live_backend=gpu ? cuda_backend : backend_caps.is_remote_triton ? "triton-ort" : "ort-cpu";
         const auto listen_port=static_cast<std::uint16_t>(number(port,0,65535));
         if (private_lan_http) {
             if (!has_auth || listen_port==0)
@@ -346,7 +339,7 @@ int main(int argc,char** argv) {
         if(!emotion_manifest.empty()) {
             try {
                 if(!has_file_auth||private_lan_http||(bind!="127.0.0.1"&&bind!="::1")||
-                   model!="holos"||backend!="cpu"||stress||flashsr||!jobs||!adaptive||all_voices||probe||thread_count!=1)
+                   model!="holos"||!backend_caps.supports_operator_local_emotion||stress||flashsr||!jobs||!adaptive||all_voices||probe||thread_count!=1)
                     throw holos::research::BlockError("emotion_local_requires_loopback_auth_holos_cpu_prepared_jobs");
                 local_emotion=holos::research::open_local_emotion_manifest(emotion_manifest);
                 emotion_resources=holos::research::LocalEmotionResources::open_system(*local_emotion);
@@ -405,7 +398,7 @@ int main(int argc,char** argv) {
         if (flashsr && (!is_holos || !prepared_backend || stress))
             throw holos::RuntimeError("flashsr_requires_holos_without_builtin_stress");
         if (model=="supertonic-3") {
-            if (backend!="cpu") throw holos::RuntimeError("unsupported_supertonic_backend");
+            if (!backend_caps.supports_supertonic) throw holos::RuntimeError("unsupported_supertonic_backend");
             auto voice=env("HOLOS_SUPERTONIC_VOICE","F1");
             engine=holos::open_supertonic(asset,lib,thread_count,voice);
             init_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - init_started_at).count();
@@ -428,18 +421,30 @@ int main(int argc,char** argv) {
             }
             if (jobs) offline=holos::open_supertonic(asset,lib,1,voice);
         } else if (is_holos) {
-            if (holos_int8 && backend!="cpu") throw holos::RuntimeError("holos_int8_requires_cpu_backend");
+            if (holos_int8 && !backend_caps.is_local_cpu) throw holos::RuntimeError("holos_int8_requires_cpu_backend");
             auto remote_runtime=[&](unsigned window_batch) {
                 auto remote=std::make_unique<holos::TritonRuntime>(triton_url,gpu,decoder_batch,window_batch);
                 remote->ready();
                 return remote;
             };
             std::unique_ptr<holos::Runtime> runtime;
-            if (backend=="cpu") runtime=holos::open_ort_cpu(asset,lib,thread_count,holos_int8);
-            else if (backend=="triton" || gpu) runtime=remote_runtime(1);
-            else throw holos::RuntimeError("invalid_backend");
-            const auto live_model=std::make_shared<holos::SpeechModel>(asset,std::move(runtime),backend!="cpu",stress,adaptive,all_voices,holos_int8);
-            const auto holos_engine=std::make_shared<HolosEngine>(live_model,holos::HolosPreset::speaker84,live_backend,stress,nullptr,all_voices,holos_int8);
+            std::string runtime_backend(live_backend);
+            std::string runtime_device = gpu ? "triton-cuda" : (backend_caps.is_remote_triton ? "triton" : "cpu");
+            const bool remote_model = backend_caps.is_remote_triton;
+            holos::OrtProviderConfig provider_cfg;
+            if (remote_model) {
+                runtime = remote_runtime(1);
+            } else {
+                provider_cfg.provider = *backend_caps.ort_provider;
+                provider_cfg.device_id = static_cast<int>(number(device_id_raw, 0, 64));
+                provider_cfg.openvino_device_type = openvino_device;
+                provider_cfg.int8 = holos_int8;
+                runtime = holos::open_ort_runtime(asset, lib, thread_count, provider_cfg);
+            }
+            runtime_backend = std::string(runtime->backend_label());
+            runtime_device = std::string(runtime->device_label());
+            const auto live_model=std::make_shared<holos::SpeechModel>(asset,std::move(runtime),remote_model,stress,adaptive,all_voices,holos_int8);
+            const auto holos_engine=std::make_shared<HolosEngine>(live_model,holos::HolosPreset::speaker84,runtime_backend,stress,nullptr,all_voices,runtime_device,holos_int8);
             init_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - init_started_at).count();
             // Do not claim readiness before synthetic PCM has traversed each configured preset (unless --no-warmup).
             if (warmup || probe) {
@@ -453,14 +458,15 @@ int main(int argc,char** argv) {
                     if (preset!=holos::HolosPreset::speaker84) alternates.push_back(preset);
             } else if (adaptive) alternates.push_back(holos::HolosPreset::speaker43);
             auto add_voices=[&](const auto& engine_model,auto& catalog,std::string_view worker,
-                               const std::shared_ptr<holos::FlashSr>& processor={}) {
+                               const std::shared_ptr<holos::FlashSr>& processor={},
+                               std::string_view device_label="cpu") {
                 for (auto preset:alternates) {
-                    auto voice=std::make_shared<HolosEngine>(engine_model,preset,worker,false,processor,all_voices,holos_int8);
+                    auto voice=std::make_shared<HolosEngine>(engine_model,preset,worker,false,processor,all_voices,device_label,holos_int8);
                     if ((warmup || probe) && preset==holos::HolosPreset::speaker43) voice->probe(false);
                     catalog.push_back(std::move(voice));
                 }
             };
-            add_voices(live_model,catalog.live,live_backend);
+            add_voices(live_model,catalog.live,runtime_backend,{},runtime_device);
             auto register_supertonic=[&](auto& voices,unsigned threads) {
                 if (supertonic_assets.empty()) return;
                 auto presets=holos::open_supertonic_presets(supertonic_assets,lib,threads);
@@ -469,26 +475,30 @@ int main(int argc,char** argv) {
             register_supertonic(catalog.live,thread_count);
             std::shared_ptr<holos::FlashSr> live_flash_processor, offline_flash_processor;
             auto make_flash=[&](const std::shared_ptr<holos::SpeechModel>& model, auto& flash_catalog,std::string_view worker,
-                                std::shared_ptr<holos::FlashSr>& processor) {
+                                std::shared_ptr<holos::FlashSr>& processor,
+                                std::string_view device_label="cpu") {
                 processor=std::make_shared<holos::FlashSr>(asset,lib);
-                auto up=std::make_shared<HolosEngine>(model,holos::HolosPreset::speaker84,worker,false,processor,all_voices,holos_int8);
+                auto up=std::make_shared<HolosEngine>(model,holos::HolosPreset::speaker84,worker,false,processor,all_voices,device_label,holos_int8);
                 if (warmup || probe) up->probe(false);
-                add_voices(model,flash_catalog,worker,processor);
+                add_voices(model,flash_catalog,worker,processor,device_label);
                 return up;
             };
-            if (flashsr) addons.flash_live=make_flash(live_model,addons.flash_adaptive.live,live_backend,live_flash_processor);
+            if (flashsr) addons.flash_live=make_flash(live_model,addons.flash_adaptive.live,runtime_backend,live_flash_processor,runtime_device);
             if(probe) return 0;
             engine=holos_engine;
             if(jobs) {
                 std::unique_ptr<holos::Runtime> save_runtime;
                 if (gpu) save_runtime=remote_runtime(decoder_batch);
-                else save_runtime=holos::open_ort_cpu(asset,lib,1,holos_int8);
+                else if (remote_model) save_runtime=holos::open_ort_cpu(asset,lib,1,holos_int8);
+                else save_runtime=holos::open_ort_runtime(asset,lib,1,provider_cfg);
+                const std::string save_runtime_backend=std::string(save_runtime->backend_label());
+                const std::string save_runtime_device=std::string(save_runtime->device_label());
                 const auto jobs_model=std::make_shared<holos::SpeechModel>(asset,std::move(save_runtime),gpu,stress,adaptive,all_voices,holos_int8);
-                auto primary=std::make_shared<HolosEngine>(jobs_model,holos::HolosPreset::speaker84,save_backend,stress,nullptr,all_voices,holos_int8);
+                auto primary=std::make_shared<HolosEngine>(jobs_model,holos::HolosPreset::speaker84,save_runtime_backend,stress,nullptr,all_voices,save_runtime_device,holos_int8);
                 if ((warmup || probe) && (adaptive || gpu)) primary->probe(false);
-                add_voices(jobs_model,catalog.offline,save_backend);
+                add_voices(jobs_model,catalog.offline,save_runtime_backend,{},save_runtime_device);
                 register_supertonic(catalog.offline,1);
-                if (flashsr) addons.flash_offline=make_flash(jobs_model,addons.flash_adaptive.offline,save_backend,offline_flash_processor);
+                if (flashsr) addons.flash_offline=make_flash(jobs_model,addons.flash_adaptive.offline,save_runtime_backend,offline_flash_processor,save_runtime_device);
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)
                 if(local_emotion) {
                     const auto limits=*emotion_resources;
@@ -514,13 +524,14 @@ int main(int argc,char** argv) {
                             !has_file_auth || private_lan_http || (bind!="127.0.0.1" && bind!="::1"))
                             throw holos::RuntimeError("private_voice_requires_authenticated_prepared_holos");
                         addons.voice_enrollment=std::make_shared<holos::VoiceEnrollment>(voice_store,voice_assets,lib);
-                        addons.private_voice=[live_model,jobs_model,live_flash_processor,offline_flash_processor,all_voices,live_backend,save_backend](
+                        addons.private_voice=[live_model,jobs_model,live_flash_processor,offline_flash_processor,all_voices,runtime_backend,runtime_device,save_runtime_backend,save_runtime_device](
                             const holos::PrivateVoice& voice,bool offline,bool flash) -> std::shared_ptr<holos::Engine> {
                             const auto processor=offline ? offline_flash_processor : live_flash_processor;
                             if (flash && !processor) return {};
                             return std::make_shared<HolosEngine>(offline ? jobs_model : live_model,voice,
-                                                                 offline ? save_backend : live_backend,
-                                                                 flash ? processor : nullptr,all_voices);
+                                                                 offline ? save_runtime_backend : runtime_backend,
+                                                                 flash ? processor : nullptr,all_voices,
+                                                                 offline ? save_runtime_device : runtime_device);
                         };
                     } catch (...) {
                         addons.voice_enrollment.reset();

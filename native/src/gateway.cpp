@@ -594,6 +594,16 @@ struct InvalidNarrationControl {};
 using VoiceCatalog = std::vector<std::shared_ptr<Engine>>;
 constexpr std::string_view voice_plan_prefix = "holos-adaptive-voice-plan-v1\n";
 
+std::string_view bounded_device_label(std::string_view raw) noexcept {
+    if (raw.empty() || raw.size() > 64) return "unknown";
+    for (unsigned char c : raw) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':' || c == '.';
+        if (!ok) return "unknown";
+    }
+    return raw;
+}
+
 bool valid_adaptive_id(std::string_view id) {
     constexpr std::string_view allowed="abcdefghijklmnopqrstuvwxyz0123456789-_.";
     return !id.empty() && id.size()<=96 && id.find_first_not_of(allowed)==id.npos;
@@ -675,6 +685,7 @@ public:
     std::string_view recipe() const noexcept override { return recipe_; }
     std::string_view model_id() const noexcept override { return source_->model_id(); }
     std::string_view backend() const noexcept override { return source_->backend(); }
+    std::string_view device() const noexcept override { return source_->device(); }
     int rate() const noexcept override { return 48000; }
     bool supports_prepared_text() const noexcept override { return source_->supports_prepared_text(); }
     bool valid_prepared_text(std::string_view text) const override { return source_->valid_prepared_text(text); }
@@ -2658,7 +2669,8 @@ struct GatewayState {
             using Json=nlohmann::json;
             auto describe=[](const Engine& selected, bool is_live = false) {
                 Json descriptor{{"voice",selected.voice()},{"recipe",selected.recipe()},{"sampleRate",selected.rate()},
-                            {"backend",selected.backend()},{"channels",1},{"format","pcm_s16le"}};
+                            {"backend",selected.backend()},{"device",bounded_device_label(selected.device())},
+                            {"channels",1},{"format","pcm_s16le"}};
                 if (selected.supports_prepared_text()) descriptor["textModes"]={prepared_text_mode};
                 const auto offline_gran = parse_timing_granularity(selected.offline_timing_granularity())
                     .value_or(TimingGranularity::block);
@@ -2861,7 +2873,19 @@ struct GatewayState {
                 std::lock_guard lock(jobs->mutex);
                 jobs->fill_runtime_state(runtime_state);
             }
-            return wire.json(200, timings->snapshot(runtime_state).dump());
+            const auto active_gen = profiles->active();
+            const auto& active_live = active_gen->live ? active_gen->live : engine;
+            auto snapshot = timings->snapshot(runtime_state);
+            snapshot["backend"] = active_live->backend();
+            snapshot["device"] = bounded_device_label(active_live->device());
+            if (jobs) {
+                const auto& active_off = active_gen->offline ? active_gen->offline : jobs->engine_handle();
+                if (active_off) {
+                    snapshot["offlineBackend"] = active_off->backend();
+                    snapshot["offlineDevice"] = bounded_device_label(active_off->device());
+                }
+            }
+            return wire.json(200, snapshot.dump());
         }
         if (request.path == "/v1/diagnostics/models" && request.method == "GET") {
             if (!timings) return wire.error(404, "not_found");

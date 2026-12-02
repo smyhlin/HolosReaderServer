@@ -1,4 +1,5 @@
 #pragma once
+#include "holos/ort_provider.hpp"
 #include "holos/runtime.hpp"
 #include <filesystem>
 #include <memory>

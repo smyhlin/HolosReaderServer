@@ -135,6 +135,33 @@ int main(int argc, char** argv) {
                 f180[1].text.find("під ним:") != std::string::npos,
                 "fortress clause split must not break 'під ним:'");
 
+        // StressDictionary authored grave protection & 4-apostrophe-variant lookup parity (#228 / Server #37)
+        {
+            const auto tmp_dict = std::filesystem::temp_directory_path() / "holos_d12_stress_parity_test.tsv";
+            {
+                std::ofstream out(tmp_dict, std::ios::binary | std::ios::trunc);
+                out << "замок\t-\n"
+                    << "коло\t2\n"
+                    << "п'ять\t3\n"
+                    << "привіт\t5\n"
+                    << "слово\t3\n";
+            }
+            struct Cleanup {
+                std::filesystem::path p;
+                ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+            } cleanup{tmp_dict};
+            StressDictionary mini_dict(tmp_dict);
+            require(mini_dict.apply("коло") == "ко́ло", "dictionary must stress unstressed entry");
+            require(mini_dict.apply("коло̀") == "коло̀", "authored combining grave must stay protected");
+            require(mini_dict.apply("при́віт") == "при́віт", "authored combining acute must stay protected");
+            require(mini_dict.apply("замок") == "замок", "ambiguous '-' entry must remain unstressed");
+            require(mini_dict.apply("п'ять") == "п'я́ть", "ASCII apostrophe lookup failed");
+            require(mini_dict.apply("п’ять") == "п’я́ть", "U+2019 apostrophe lookup must preserve surface char");
+            require(mini_dict.apply("пʼять") == "пʼя́ть", "U+02BC apostrophe lookup must preserve surface char");
+            require(mini_dict.apply("п`ять") == "п`я́ть", "backtick apostrophe lookup must preserve surface char");
+            require(mini_dict.apply("`слово`") == "`сло́во`", "markdown backticks must stay outside word");
+        }
+
         std::cout << tested << " upstream IPA fixtures and segmentation/tokenizer passed\n";
         if (argc == 5) {
             StressDictionary dictionary(argv[2]);

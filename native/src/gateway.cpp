@@ -590,6 +590,7 @@ struct UnsupportedAudioAddon {};
 struct UnsupportedAudioFormat {};
 struct StaleRecipe {};
 struct UnsupportedNarrationControlsVersion {};
+struct UnsupportedLiveTimingVersion {};
 struct UnsupportedNarrationControl {};
 struct InvalidNarrationControl {};
 using VoiceCatalog = std::vector<std::shared_ptr<Engine>>;
@@ -677,6 +678,12 @@ public:
     std::string_view model_id() const noexcept override { return source_->model_id(); }
     std::string_view backend() const noexcept override { return source_->backend(); }
     int rate() const noexcept override { return 48000; }
+    std::string_view offline_timing_granularity() const noexcept override {
+        return source_->offline_timing_granularity();
+    }
+    std::string_view live_timing_granularity() const noexcept override {
+        return source_->live_timing_granularity();
+    }
     bool supports_prepared_text() const noexcept override { return source_->supports_prepared_text(); }
     bool valid_prepared_text(std::string_view text) const override { return source_->valid_prepared_text(text); }
     NarrationControlSupport narration_control_support(bool is_live) const noexcept override {
@@ -716,6 +723,13 @@ public:
                 ++seen;
             }
             return flush();
+        }, [&](TimingSpan span) {
+            sink.emit_span(TimingSpan{
+                span.utf16_start,
+                span.utf16_end,
+                scale_presentation_frames(span.start_frame, static_cast<unsigned>(source_rate), static_cast<unsigned>(output_rate)),
+                scale_presentation_frames(span.end_frame, static_cast<unsigned>(source_rate), static_cast<unsigned>(output_rate)),
+            });
         });
         const auto result=source_->synthesize_prepared(text,speed,input);
         if (result!=EngineResult::completed) return result;
@@ -892,6 +906,7 @@ struct Payload {
     bool adaptive;
     bool flashsr;
     bool ogg_opus;
+    bool live_timing;
     NarrationControl narration_control;
     std::shared_ptr<Engine> engine;
 };
@@ -966,7 +981,8 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
         if (item.key()!="text" && item.key()!="voice" && item.key()!="speed" && item.key()!="textMode" &&
             item.key()!="adaptiveVoiceVersion" && item.key()!="recipe" && item.key()!="audioAddonVersion" &&
             item.key()!="audioAddons" && item.key()!="audioFormat" &&
-            item.key()!="narrationControlsVersion" && item.key()!="narrationControl") throw InvalidPayload{};
+            item.key()!="narrationControlsVersion" && item.key()!="narrationControl" &&
+            item.key()!="liveTimingVersion") throw InvalidPayload{};
     }
     double speed = 1.0;
     if (object.contains("speed")) {
@@ -1026,12 +1042,19 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
             throw UnsupportedNarrationControlsVersion{};
         narration_control = parse_narration_control(object.at("narrationControl"), *engine, true);
     }
+    bool live_timing = false;
+    if (object.contains("liveTimingVersion")) {
+        const auto& ltv = object.at("liveTimingVersion");
+        if (!ltv.is_number_integer() || ltv.is_boolean() || ltv.get<int>() != kLiveTimingVersion)
+            throw UnsupportedLiveTimingVersion{};
+        live_timing = true;
+    }
     const auto prepared=parse_text_mode(object,*engine);
     const float effective_speed = narration_control.active
         ? effective_narration_speed(speed, narration_control)
         : static_cast<float>(speed);
     return {checked_text(object["text"].get<std::string>(),*engine,prepared),effective_speed,
-            prepared,adaptive,flashsr,ogg_opus,narration_control,std::move(engine)};
+            prepared,adaptive,flashsr,ogg_opus,live_timing,narration_control,std::move(engine)};
 }
 
 constexpr std::string_view pcm_header =
@@ -2768,9 +2791,11 @@ struct GatewayState {
                 Json descriptor{{"voice",selected.voice()},{"recipe",selected.recipe()},{"sampleRate",selected.rate()},
                             {"backend",selected.backend()},{"channels",1},{"format","pcm_s16le"}};
                 if (selected.supports_prepared_text()) descriptor["textModes"]={prepared_text_mode};
-                const auto offline_gran = parse_timing_granularity(selected.offline_timing_granularity())
+                const auto timing_gran = parse_timing_granularity(
+                    is_live ? selected.live_timing_granularity() : selected.offline_timing_granularity())
                     .value_or(TimingGranularity::block);
-                descriptor["timing"] = to_json(default_timing_capability(is_live, offline_gran));
+                descriptor["timing"] = to_json(default_timing_capability(
+                    is_live, timing_gran, is_live ? kLiveTimingWireFormat : std::string_view{}));
                 descriptor["narrationControls"] = narration_controls_descriptor(selected, is_live);
 #ifdef HOLOS_OGG_OPUS
                 if (selected.rate() == 24000 || selected.rate() == 48000) {
@@ -3078,6 +3103,7 @@ struct GatewayState {
         catch (const UnsupportedNarrationControlsVersion&) { return wire.error(400,"unsupported_narration_controls_version"); }
         catch (const UnsupportedNarrationControl&) { return wire.error(400,"unsupported_narration_control"); }
         catch (const InvalidNarrationControl&) { return wire.error(400,"invalid_narration_control"); }
+        catch (const UnsupportedLiveTimingVersion&) { return wire.error(400,"unsupported_live_timing_version"); }
         catch (...) { return wire.error(400,"invalid_synthesis_request"); }
         const auto accepted_at = timings ? clock_type::now() : clock_type::time_point{};
         if (running.test_and_set(std::memory_order_acquire)) {
@@ -3111,6 +3137,15 @@ struct GatewayState {
         const auto synth_started_at = timings ? clock_type::now() : clock_type::time_point{};
         std::optional<clock_type::time_point> first_pcm_at;
         std::uint64_t pcm_frames = 0;
+        std::uint64_t speech_frames = 0;
+        std::uint64_t break_frames = 0;
+        bool in_break = false;
+        const auto live_gran = parse_timing_granularity(parsed->engine->live_timing_granularity())
+            .value_or(TimingGranularity::block);
+        const std::string_view live_text_units = parsed->prepared ? "utf16_prepared" : "utf16_original";
+        std::size_t emitted_span_count = 0;
+        std::uint64_t last_span_end_frame = 0;
+        std::vector<TimingSpan> pending_spans;
         bool started = false, failed = false, write_failed = false;
         const auto write_chunk = [&](const char* data, std::size_t len) -> bool {
             if (len == 0) return true;
@@ -3124,6 +3159,44 @@ struct GatewayState {
             chunk.insert(chunk.end(), {'\r','\n'});
             return wire.write({chunk.data(), chunk.size()});
         };
+        const auto write_framed = [&](std::uint8_t frame_type, const char* data, std::size_t len) -> bool {
+            if (len > 0xFFFFFFFFu) return false;
+            std::vector<char> frame;
+            frame.reserve(5 + len);
+            frame.push_back(static_cast<char>(frame_type));
+            frame.push_back(static_cast<char>((len >> 24) & 0xFFu));
+            frame.push_back(static_cast<char>((len >> 16) & 0xFFu));
+            frame.push_back(static_cast<char>((len >> 8) & 0xFFu));
+            frame.push_back(static_cast<char>(len & 0xFFu));
+            if (len > 0) frame.insert(frame.end(), data, data + len);
+            return write_chunk(frame.data(), frame.size());
+        };
+        const auto emit_timing_span_frame = [&](const TimingSpan& sp) -> bool {
+            if (sp.utf16_end <= sp.utf16_start || sp.end_frame <= sp.start_frame || sp.start_frame < last_span_end_frame) {
+                return true;
+            }
+            const auto payload = live_timing_span_json(
+                live_gran, live_text_units, static_cast<unsigned>(parsed->engine->rate()),
+                sp.utf16_start, sp.utf16_end, sp.start_frame, sp.end_frame).dump();
+            if (!write_framed(kLiveFrameTimingSpan, payload.data(), payload.size())) {
+                write_failed = true;
+                failed = true;
+                return false;
+            }
+            last_span_end_frame = sp.end_frame;
+            ++emitted_span_count;
+            return true;
+        };
+        const auto flush_pending_spans = [&]() -> bool {
+            for (const auto& sp : pending_spans) {
+                if (!emit_timing_span_frame(sp)) {
+                    pending_spans.clear();
+                    return false;
+                }
+            }
+            pending_spans.clear();
+            return true;
+        };
 #ifdef HOLOS_OGG_OPUS
         std::unique_ptr<OggOpusStreamEncoder> opus_encoder;
         if (parsed->ogg_opus) {
@@ -3131,7 +3204,10 @@ struct GatewayState {
                 parsed->engine->rate(),
                 [&](std::span<const std::uint8_t> page) {
                     if (failed) return false;
-                    if (!write_chunk(reinterpret_cast<const char*>(page.data()), page.size())) {
+                    const bool ok = parsed->live_timing
+                        ? write_framed(kLiveFrameAudio, reinterpret_cast<const char*>(page.data()), page.size())
+                        : write_chunk(reinterpret_cast<const char*>(page.data()), page.size());
+                    if (!ok) {
                         write_failed = true;
                         failed = true;
                         return false;
@@ -3146,6 +3222,8 @@ struct GatewayState {
                     failed = true;
                     return false;
                 }
+                if (in_break) break_frames += samples.size();
+                else speech_frames += samples.size();
                 if (timings) {
                     if (!first_pcm_at) first_pcm_at = clock_type::now();
                     pcm_frames += samples.size();
@@ -3153,7 +3231,15 @@ struct GatewayState {
                 if (!started) {
                     started = true;
                     std::string header(pcm_header);
-                    if (parsed->ogg_opus) {
+                    if (parsed->live_timing) {
+                        header.replace(header.find("audio/pcm"), 9, std::string(kLiveTimedMediaType));
+                        if (parsed->ogg_opus) {
+                            header.replace(header.find("pcm_s16le"), 9, "ogg_opus");
+                        }
+                        header.insert(header.size()-2,"X-Holos-Timing-Version: "+std::to_string(kLiveTimingVersion)+"\r\n");
+                        header.insert(header.size()-2,"X-Holos-Timing-Granularity: "+std::string(to_string(live_gran))+"\r\n");
+                        header.insert(header.size()-2,"X-Holos-Timing-Text-Units: "+std::string(live_text_units)+"\r\n");
+                    } else if (parsed->ogg_opus) {
                         header.replace(header.find("audio/pcm"), 9, "audio/ogg; codecs=opus");
                         header.replace(header.find("pcm_s16le"), 9, "ogg_opus");
                     }
@@ -3168,6 +3254,7 @@ struct GatewayState {
                     if (parsed->narration_control.active)
                         header.insert(header.size()-2,"X-Holos-Narration-Controls-Recipe: "+live_narration_control_recipe(parsed->narration_control)+"\r\n");
                     if (!wire.write(header)) { write_failed = true; failed = true; return false; }
+                    if (parsed->live_timing && !flush_pending_spans()) return false;
                 }
 #ifdef HOLOS_OGG_OPUS
                 if (opus_encoder) {
@@ -3182,11 +3269,22 @@ struct GatewayState {
                     pcm_bytes.push_back(static_cast<char>(word & 255));
                     pcm_bytes.push_back(static_cast<char>(word >> 8));
                 }
-                if (!write_chunk(pcm_bytes.data(), pcm_bytes.size())) {
+                const bool ok = parsed->live_timing
+                    ? write_framed(kLiveFrameAudio, pcm_bytes.data(), pcm_bytes.size())
+                    : write_chunk(pcm_bytes.data(), pcm_bytes.size());
+                if (!ok) {
                     write_failed = true;
                     failed = true;
                 }
                 return !failed;
+            },
+            [&](TimingSpan sp) {
+                if (!parsed->live_timing || failed || live_gran == TimingGranularity::block) return;
+                if (!started) {
+                    pending_spans.push_back(sp);
+                } else {
+                    emit_timing_span_frame(sp);
+                }
             });
         EngineResult result = EngineResult::failed;
         try {
@@ -3196,6 +3294,7 @@ struct GatewayState {
                 if (result == EngineResult::completed && started && !failed &&
                     parsed->narration_control.active && parsed->narration_control.has_break_ms &&
                     parsed->narration_control.break_ms > 0) {
+                    in_break = true;
                     if (!emit_narration_break(parsed->narration_control.break_ms, parsed->engine->rate(),
                                               [&](auto pcm) { return sink.send(pcm); },
                                               [&] { return sink.cancelled(); })) {
@@ -3266,6 +3365,27 @@ struct GatewayState {
                 return;
             }
 #endif
+            if (parsed->live_timing) {
+                if (!flush_pending_spans()) {
+                    record_play(TimingOutcome::delivery_failed,
+                                TimingSynthesisStatus::succeeded,
+                                TimingDeliveryStatus::failed);
+                    return;
+                }
+                std::optional<std::uint16_t> opus_pre_skip;
+#ifdef HOLOS_OGG_OPUS
+                if (opus_encoder) opus_pre_skip = opus_encoder->pre_skip_48k();
+#endif
+                const auto end_payload = live_timing_end_json(
+                    live_gran, live_text_units, static_cast<unsigned>(parsed->engine->rate()),
+                    speech_frames, break_frames, emitted_span_count, opus_pre_skip).dump();
+                if (!write_framed(kLiveFrameTimingEnd, end_payload.data(), end_payload.size())) {
+                    record_play(TimingOutcome::delivery_failed,
+                                TimingSynthesisStatus::succeeded,
+                                TimingDeliveryStatus::failed);
+                    return;
+                }
+            }
             if (wire.cancelled() || !wire.write("0\r\n\r\n")) {
                 record_play(TimingOutcome::delivery_failed,
                             TimingSynthesisStatus::succeeded,

@@ -31,12 +31,20 @@ inline std::optional<TimingGranularity> parse_timing_granularity(std::string_vie
     return std::nullopt;
 }
 
+inline constexpr int kLiveTimingVersion = 1;
+inline constexpr std::string_view kLiveTimingWireFormat = "framed-v1";
+inline constexpr std::string_view kLiveTimedMediaType = "application/vnd.holos.timed-audio.v1";
+inline constexpr std::uint8_t kLiveFrameAudio = 0x01;
+inline constexpr std::uint8_t kLiveFrameTimingSpan = 0x02;
+inline constexpr std::uint8_t kLiveFrameTimingEnd = 0x03;
+
 struct TimingCapability {
     int version = 1;
     TimingGranularity granularity = TimingGranularity::block;
     std::string coordinate_space = "decoded_presentation_frames";
     std::string text_units = "utf16_original";
     std::string sidecar_artifact; // non-empty for offline Save Audio descriptors
+    std::string wire_format;      // non-empty for live Play framed timing descriptors
 };
 
 inline nlohmann::json to_json(const TimingCapability& cap) {
@@ -49,21 +57,64 @@ inline nlohmann::json to_json(const TimingCapability& cap) {
     if (!cap.sidecar_artifact.empty()) {
         out["sidecar"] = cap.sidecar_artifact;
     }
+    if (!cap.wire_format.empty()) {
+        out["wireFormat"] = cap.wire_format;
+    }
     return out;
 }
 
 inline TimingCapability default_timing_capability(
-    bool is_live, TimingGranularity offline_granularity = TimingGranularity::block) {
+    bool is_live, TimingGranularity granularity = TimingGranularity::block,
+    std::string_view live_wire_format = {}) {
     TimingCapability cap;
     cap.version = 1;
-    // Live Play streams raw PCM/Ogg Opus without wire timestamps (block baseline).
-    // Offline Save advertises the verified granularity of the selected engine profile
-    // (e.g. "sentence" for HolosTTS speech-span emission; "block" for Supertonic 3).
-    cap.granularity = is_live ? TimingGranularity::block : offline_granularity;
+    // Advertises the verified granularity of the selected engine profile separately for
+    // Live Play and Offline Save (e.g. "sentence" for HolosTTS speech-span emission;
+    // "block" for Supertonic 3). Word granularity is never advertised without a verified aligner.
+    cap.granularity = granularity;
     if (!is_live) {
         cap.sidecar_artifact = "chapter.wav.timing.v1.json";
+    } else if (!live_wire_format.empty()) {
+        cap.wire_format = std::string(live_wire_format);
     }
     return cap;
+}
+
+inline nlohmann::json live_timing_span_json(
+    TimingGranularity granularity, std::string_view text_units, unsigned sample_rate,
+    std::size_t utf16_start, std::size_t utf16_end,
+    std::uint64_t start_frame, std::uint64_t end_frame) {
+    return nlohmann::json{
+        {"version", kLiveTimingVersion},
+        {"granularity", to_string(granularity)},
+        {"textUnits", text_units},
+        {"sampleRate", sample_rate},
+        {"utf16Start", utf16_start},
+        {"utf16End", utf16_end},
+        {"startFrame", start_frame},
+        {"endFrame", end_frame},
+    };
+}
+
+inline nlohmann::json live_timing_end_json(
+    TimingGranularity granularity, std::string_view text_units, unsigned sample_rate,
+    std::uint64_t speech_frames, std::uint64_t break_frames, std::size_t span_count,
+    std::optional<std::uint16_t> opus_pre_skip_48k = std::nullopt) {
+    nlohmann::json out{
+        {"version", kLiveTimingVersion},
+        {"granularity", to_string(granularity)},
+        {"textUnits", text_units},
+        {"sampleRate", sample_rate},
+        {"speechFrames", speech_frames},
+        {"breakFrames", break_frames},
+        {"totalFrames", speech_frames + break_frames},
+        {"spanCount", span_count},
+    };
+    if (opus_pre_skip_48k.has_value()) {
+        out["preSkip48k"] = *opus_pre_skip_48k;
+        out["opusOutputSampleRate"] = 48000;
+    }
+    return out;
 }
 
 struct TimedSpan {

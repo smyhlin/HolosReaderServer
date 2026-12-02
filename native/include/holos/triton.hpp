@@ -19,6 +19,13 @@ public:
                              const Inputs& inputs,
                              std::span<const std::string_view> outputs) override;
 
+    std::string_view backend_label() const noexcept override {
+        if (!require_gpu_) return "triton-ort";
+        return model_batch_ > 1 ? "triton-ort-cuda-batch" : "triton-ort-cuda";
+    }
+    std::string_view device_label() const noexcept override {
+        return require_gpu_ ? "triton-cuda" : "triton";
+    }
     unsigned decoder_window_limit() const noexcept override { return window_batch_; }
     std::vector<Tensor> decode_windows(std::span<const DecoderWindow> windows) override;
 

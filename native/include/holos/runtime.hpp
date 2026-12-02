@@ -27,6 +27,8 @@ public:
 class Runtime {
 public:
     virtual ~Runtime() = default;
+    virtual std::string_view backend_label() const noexcept { return "ort-cpu"; }
+    virtual std::string_view device_label() const noexcept { return "cpu"; }
     virtual std::vector<Tensor> infer(Stage, const Inputs&, std::span<const std::string_view>) = 0;
     virtual unsigned decoder_window_limit() const noexcept { return 1; }
     virtual std::vector<Tensor> decode_windows(std::span<const DecoderWindow> windows);

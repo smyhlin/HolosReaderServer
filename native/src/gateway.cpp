@@ -1570,6 +1570,326 @@ struct GatewayState {
         }
     }
 #endif
+    void openai_speech(const Request& request, const Connection& wire) {
+        using Json = nlohmann::json;
+        const auto body = read_body(request, wire);
+        if (!body) return;
+        const auto active_gen = profiles->active();
+        const auto& active_live = active_gen->live ? active_gen->live : engine;
+
+        std::string input_text;
+        std::string format = "wav";
+        float speed = 1.0f;
+        std::shared_ptr<Engine> selected;
+        try {
+            const auto obj = Json::parse(*body);
+            if (!obj.is_object()) return wire.error(400, "invalid_openai_speech_request");
+            for (const auto& [k, _] : obj.items()) {
+                if (k != "model" && k != "input" && k != "voice" && k != "response_format" && k != "speed")
+                    return wire.error(400, "invalid_openai_speech_request");
+            }
+            if (!obj.contains("model") || !obj.at("model").is_string())
+                return wire.error(400, "unsupported_model");
+            const std::string model = obj.at("model").get<std::string>();
+            const bool model_ok = (model == "holos-tts" || model == "tts-1" || model == "tts-1-hd" ||
+                                   (!active_live->model_id().empty() && model == active_live->model_id()) ||
+                                   model == active_live->recipe());
+            if (!model_ok) return wire.error(400, "unsupported_model");
+
+            if (!obj.contains("voice") || !obj.at("voice").is_string())
+                return wire.error(400, "unknown_voice");
+            const std::string voice = obj.at("voice").get<std::string>();
+            if (voice == "alloy" || voice == active_live->voice()) {
+                selected = active_live;
+            } else {
+                const std::string target = (voice == "nova") ? std::string("holos-uk-f2") : voice;
+                for (const auto& alt : adaptive_live) {
+                    if (alt->voice() == target) {
+                        selected = alt;
+                        break;
+                    }
+                }
+            }
+            if (!selected) return wire.error(400, "unknown_voice");
+
+            if (obj.contains("response_format")) {
+                if (!obj.at("response_format").is_string())
+                    return wire.error(400, "unsupported_response_format");
+                format = obj.at("response_format").get<std::string>();
+            }
+            const bool is_wav = (format == "wav");
+            const bool is_pcm = (format == "pcm");
+            bool is_opus = false;
+#ifdef HOLOS_OGG_OPUS
+            if (format == "opus") {
+                if (selected->rate() != 24000 && selected->rate() != 48000)
+                    return wire.error(400, "unsupported_response_format");
+                is_opus = true;
+            }
+#endif
+            if (!is_wav && !is_pcm && !is_opus)
+                return wire.error(400, "unsupported_response_format");
+
+            if (obj.contains("speed")) {
+                if (!obj.at("speed").is_number())
+                    return wire.error(400, "invalid_openai_speech_request");
+                const double s = obj.at("speed").get<double>();
+                if (!std::isfinite(s) || s < 0.5 || s > 2.5)
+                    return wire.error(400, "invalid_openai_speech_request");
+                speed = static_cast<float>(s);
+            }
+
+            if (!obj.contains("input") || !obj.at("input").is_string())
+                return wire.error(400, "invalid_openai_speech_input");
+            try {
+                input_text = checked_text(obj.at("input").get<std::string>(), *selected, false);
+            } catch (...) {
+                return wire.error(400, "invalid_openai_speech_input");
+            }
+        } catch (...) {
+            return wire.error(400, "invalid_openai_speech_request");
+        }
+
+        const bool is_wav = (format == "wav");
+        const bool is_opus = (format == "opus");
+        const auto accepted_at = timings ? clock_type::now() : clock_type::time_point{};
+        if (running.test_and_set(std::memory_order_acquire)) {
+            if (timings) {
+                timings->record(TimingEvent{
+                    .operation = TimingOperation::play,
+                    .queued = false,
+                    .outcome = TimingOutcome::rejected_busy,
+                    .synthesis_status = TimingSynthesisStatus::not_started,
+                    .delivery_status = TimingDeliveryStatus::not_started,
+                    .queue_wait_ms = 0.0,
+                    .server_first_pcm_ms = std::nullopt,
+                    .synthesis_ms = 0.0,
+                    .total_ms = duration_ms(clock_type::now() - accepted_at),
+                    .pcm_frames = 0,
+                    .sample_rate = selected->rate(),
+                    .addons = TimingAddonStages{
+                        .prepared_text = false,
+                        .adaptive_voice = (selected != active_live),
+                        .flashsr = false,
+                        .ogg_opus = is_opus,
+                    },
+                });
+            }
+            return wire.error(503, "synthesis_busy", "Retry-After: 1\r\n");
+        }
+        struct ReleaseSlot {
+            std::atomic_flag& flag;
+            ~ReleaseSlot() { flag.clear(std::memory_order_release); }
+        } release{running};
+
+        const auto synth_started_at = timings ? clock_type::now() : clock_type::time_point{};
+        std::optional<clock_type::time_point> first_pcm_at;
+        std::uint64_t pcm_frames = 0;
+        bool started = false, failed = false, write_failed = false;
+
+        const auto write_chunk = [&](const char* data, std::size_t len) -> bool {
+            if (len == 0) return true;
+            std::array<char, 32> length{};
+            const auto encoded = std::to_chars(length.data(), length.data() + length.size(), len, 16);
+            std::vector<char> chunk;
+            chunk.reserve((encoded.ptr - length.data()) + 4 + len);
+            chunk.insert(chunk.end(), length.data(), encoded.ptr);
+            chunk.insert(chunk.end(), {'\r', '\n'});
+            chunk.insert(chunk.end(), data, data + len);
+            chunk.insert(chunk.end(), {'\r', '\n'});
+            return wire.write({chunk.data(), chunk.size()});
+        };
+
+        // Bounded buffer for canonical RIFF/WAVE responses (64 MiB cap).
+        constexpr std::size_t max_wav_pcm_bytes = 64u * 1024u * 1024u;
+        std::vector<char> wav_pcm;
+#ifdef HOLOS_OGG_OPUS
+        std::unique_ptr<OggOpusStreamEncoder> opus_encoder;
+        if (is_opus) {
+            opus_encoder = std::make_unique<OggOpusStreamEncoder>(
+                selected->rate(),
+                [&](std::span<const std::uint8_t> page) {
+                    if (failed) return false;
+                    if (!write_chunk(reinterpret_cast<const char*>(page.data()), page.size())) {
+                        write_failed = true;
+                        failed = true;
+                        return false;
+                    }
+                    return true;
+                });
+        }
+#endif
+        PcmSink sink([&] { return stopped.load(std::memory_order_acquire) || wire.cancelled(); },
+            [&](std::span<const std::int16_t> samples) {
+                if (failed || samples.empty() || samples.size() > max_samples) {
+                    failed = true;
+                    return false;
+                }
+                if (timings) {
+                    if (!first_pcm_at) first_pcm_at = clock_type::now();
+                    pcm_frames += samples.size();
+                }
+                if (is_wav) {
+                    if (wav_pcm.size() + samples.size_bytes() > max_wav_pcm_bytes) {
+                        failed = true;
+                        return false;
+                    }
+                    const std::size_t old_sz = wav_pcm.size();
+                    wav_pcm.resize(old_sz + samples.size_bytes());
+                    char* dst = wav_pcm.data() + old_sz;
+                    for (const auto sample : samples) {
+                        const auto word = static_cast<std::uint16_t>(sample);
+                        *dst++ = static_cast<char>(word & 255);
+                        *dst++ = static_cast<char>(word >> 8);
+                    }
+                    return true;
+                }
+                if (!started) {
+                    started = true;
+                    std::string header(pcm_header);
+                    if (is_opus) {
+                        header.replace(header.find("audio/pcm"), 9, "audio/ogg; codecs=opus");
+                        header.replace(header.find("pcm_s16le"), 9, "ogg_opus");
+                    }
+                    header.replace(header.find("24000"), 5, std::to_string(selected->rate()));
+                    header.insert(header.size() - 2, "X-Holos-Recipe: " + std::string(selected->recipe()) + "\r\n");
+                    header.insert(header.size() - 2, "X-Holos-Voice: " + std::string(selected->voice()) + "\r\n");
+                    if (!wire.write(header)) { write_failed = true; failed = true; return false; }
+                }
+#ifdef HOLOS_OGG_OPUS
+                if (opus_encoder) {
+                    if (!opus_encoder->push_pcm(samples)) failed = true;
+                    return !failed;
+                }
+#endif
+                std::vector<char> pcm_bytes;
+                pcm_bytes.reserve(samples.size_bytes());
+                for (const auto sample : samples) {
+                    const auto word = static_cast<std::uint16_t>(sample);
+                    pcm_bytes.push_back(static_cast<char>(word & 255));
+                    pcm_bytes.push_back(static_cast<char>(word >> 8));
+                }
+                if (!write_chunk(pcm_bytes.data(), pcm_bytes.size())) {
+                    write_failed = true;
+                    failed = true;
+                }
+                return !failed;
+            });
+
+        EngineResult result = EngineResult::failed;
+        try {
+            if (!sink.cancelled()) {
+                result = selected->synthesize(input_text, speed, sink);
+            }
+        } catch (...) {
+            // Never log raw input text or adapter exceptions.
+        }
+        const auto synth_ended_at = timings ? clock_type::now() : clock_type::time_point{};
+        const auto record_openai = [&](TimingOutcome outcome,
+                                       TimingSynthesisStatus synth_status,
+                                       TimingDeliveryStatus delivery_status) {
+            if (!timings) return;
+            const auto ended = clock_type::now();
+            std::optional<double> first_pcm_ms;
+            if (first_pcm_at) first_pcm_ms = duration_ms(*first_pcm_at - accepted_at);
+            timings->record(TimingEvent{
+                .operation = TimingOperation::play,
+                .queued = false,
+                .outcome = outcome,
+                .synthesis_status = synth_status,
+                .delivery_status = delivery_status,
+                .queue_wait_ms = 0.0,
+                .server_first_pcm_ms = first_pcm_ms,
+                .synthesis_ms = duration_ms(synth_ended_at - synth_started_at),
+                .total_ms = duration_ms(ended - accepted_at),
+                .pcm_frames = pcm_frames,
+                .sample_rate = selected->rate(),
+                .addons = TimingAddonStages{
+                    .prepared_text = false,
+                    .adaptive_voice = (selected != active_live),
+                    .flashsr = false,
+                    .ogg_opus = is_opus,
+                },
+            });
+        };
+
+        if (sink.cancelled() || result == EngineResult::cancelled) {
+            record_openai(TimingOutcome::cancelled, TimingSynthesisStatus::cancelled,
+                          started ? TimingDeliveryStatus::failed : TimingDeliveryStatus::not_started);
+            return;
+        }
+        if (result != EngineResult::completed || failed) {
+            if (!started) wire.error(500, "synthesis_failed");
+            record_openai(TimingOutcome::failed, TimingSynthesisStatus::failed,
+                          write_failed ? TimingDeliveryStatus::failed : TimingDeliveryStatus::not_started);
+            return;
+        }
+        if (is_wav) {
+            if (wav_pcm.empty()) {
+                wire.error(422, "no_speech");
+                record_openai(TimingOutcome::failed, TimingSynthesisStatus::succeeded, TimingDeliveryStatus::not_started);
+                return;
+            }
+            const auto data_bytes = static_cast<std::uint32_t>(wav_pcm.size());
+            const auto sr = static_cast<std::uint32_t>(selected->rate());
+            const auto byte_rate = sr * 2u;
+            std::array<char, 44> hdr{};
+            auto put_u32 = [&](std::size_t off, std::uint32_t v) {
+                hdr[off + 0] = static_cast<char>(v & 0xffu);
+                hdr[off + 1] = static_cast<char>((v >> 8) & 0xffu);
+                hdr[off + 2] = static_cast<char>((v >> 16) & 0xffu);
+                hdr[off + 3] = static_cast<char>((v >> 24) & 0xffu);
+            };
+            auto put_u16 = [&](std::size_t off, std::uint16_t v) {
+                hdr[off + 0] = static_cast<char>(v & 0xffu);
+                hdr[off + 1] = static_cast<char>((v >> 8) & 0xffu);
+            };
+            std::memcpy(hdr.data() + 0, "RIFF", 4);
+            put_u32(4, 36u + data_bytes);
+            std::memcpy(hdr.data() + 8, "WAVEfmt ", 8);
+            put_u32(16, 16u);
+            put_u16(20, 1u);   // PCM
+            put_u16(22, 1u);   // mono
+            put_u32(24, sr);
+            put_u32(28, byte_rate);
+            put_u16(32, 2u);   // block align
+            put_u16(34, 16u);  // bits per sample
+            std::memcpy(hdr.data() + 36, "data", 4);
+            put_u32(40, data_bytes);
+            std::string resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
+                               "Content-Type: audio/wav\r\nX-Holos-Audio-Format: wav\r\n"
+                               "X-Holos-Sample-Rate: " + std::to_string(sr) + "\r\n"
+                               "X-Holos-Channels: 1\r\n"
+                               "X-Holos-Recipe: " + std::string(selected->recipe()) + "\r\n"
+                               "X-Holos-Voice: " + std::string(selected->voice()) + "\r\n"
+                               "Content-Length: " + std::to_string(hdr.size() + wav_pcm.size()) + "\r\n\r\n";
+            bool ok = wire.write(resp, false) &&
+                      wire.write({hdr.data(), hdr.size()}, false) &&
+                      wire.write({wav_pcm.data(), wav_pcm.size()}, false);
+            record_openai(ok ? TimingOutcome::completed : TimingOutcome::failed,
+                          TimingSynthesisStatus::succeeded,
+                          ok ? TimingDeliveryStatus::succeeded : TimingDeliveryStatus::failed);
+            return;
+        }
+#ifdef HOLOS_OGG_OPUS
+        if (opus_encoder && started) {
+            if (!opus_encoder->finish()) {
+                record_openai(TimingOutcome::failed, TimingSynthesisStatus::succeeded, TimingDeliveryStatus::failed);
+                return;
+            }
+        }
+#endif
+        if (!started) {
+            wire.error(422, "no_speech");
+            record_openai(TimingOutcome::failed, TimingSynthesisStatus::succeeded, TimingDeliveryStatus::not_started);
+            return;
+        }
+        const bool ok = wire.write("0\r\n\r\n");
+        record_openai(ok ? TimingOutcome::completed : TimingOutcome::failed,
+                      TimingSynthesisStatus::succeeded,
+                      ok ? TimingDeliveryStatus::succeeded : TimingDeliveryStatus::failed);
+    }
+
     void connection(int fd) {
         const auto io_limit = addons.io_timeout_ms > 0
             ? std::chrono::milliseconds(addons.io_timeout_ms)
@@ -1675,6 +1995,41 @@ struct GatewayState {
                     {"catalog", "/v1/opds/catalog.xml"},
                     {"mediaType", "application/atom+xml;profile=opds-catalog;kind=acquisition"},
                     {"readOnly", true}
+                };
+            }
+            if (addons.openai_speech_adapter) {
+                Json models = Json::array({"holos-tts", "tts-1", "tts-1-hd"});
+                if (!active_live->model_id().empty()) {
+                    const std::string mid(active_live->model_id());
+                    if (std::find(models.begin(), models.end(), mid) == models.end())
+                        models.push_back(mid);
+                }
+                Json voices = Json::array({std::string(active_live->voice())});
+                Json aliases = Json::object({{"alloy", std::string(active_live->voice())}});
+                for (const auto& alt : adaptive_live) {
+                    const std::string vid(alt->voice());
+                    if (std::find(voices.begin(), voices.end(), vid) == voices.end())
+                        voices.push_back(vid);
+                    if (vid == "holos-uk-f2")
+                        aliases["nova"] = vid;
+                }
+                Json formats = Json::array({"wav", "pcm"});
+#ifdef HOLOS_OGG_OPUS
+                if (active_live->rate() == 24000 || active_live->rate() == 48000)
+                    formats.push_back("opus");
+#endif
+                result["openaiSpeechAdapter"] = {
+                    {"version", 1},
+                    {"endpoint", "/v1/audio/speech"},
+                    {"models", std::move(models)},
+                    {"voices", std::move(voices)},
+                    {"voiceAliases", std::move(aliases)},
+                    {"responseFormats", std::move(formats)},
+                    {"defaultFormat", "wav"},
+                    {"speedRange", {0.5, 2.5}},
+                    {"maxInputCodePoints", max_text},
+                    {"authRequired", static_cast<bool>(owners)},
+                    {"inputProcessing", "raw_adapter_only"}
                 };
             }
 #ifdef HOLOS_CONTEXTUAL_STRESS
@@ -1817,6 +2172,10 @@ struct GatewayState {
             nlohmann::json voice{{"id",active_live->voice()},{"language","uk-UA"},{"sample_rate",active_live->rate()},
                                  {"format","pcm_s16le"},{"channels",1}};
             return wire.json(200,nlohmann::json{{"voices",{voice}}}.dump());
+        }
+        if (request.path == "/v1/audio/speech" && request.method == "POST") {
+            if (!addons.openai_speech_adapter) return wire.error(404, "not_found");
+            return openai_speech(request, wire);
         }
         if (request.path != "/v1/synthesize" || request.method != "POST")
             return wire.error(404, "not_found");

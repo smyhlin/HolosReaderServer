@@ -628,7 +628,72 @@ void test_single_owner_compatibility_and_migration() {
 
 } // namespace
 
+
+void test_s83_voice_enrollment_idempotent_on_generation_fault() {
+    const auto dir = std::filesystem::temp_directory_path() / ("holos-s83-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    ::chmod(dir.c_str(), 0700);
+
+
+    std::atomic<int> extract_calls{0};
+    auto make_extractor = [&]() {
+        return [&](std::string_view) -> holos::SpeakerEmbedding {
+            extract_calls.fetch_add(1);
+            std::vector<float> v(256, 0.0f);
+            v[0] = 1.0f;
+            return holos::SpeakerEmbedding(std::move(v));
+        };
+    };
+
+    const std::string key = "0123456789abcdef0123456789abcdef";
+    const std::string fp = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    std::string voice_id;
+    std::uint64_t gen_after_enroll = 0;
+    {
+        holos::VoiceEnrollment store(dir, make_extractor());
+        // Inject fault: replace `.generation` with a directory so write_generation fails after write_record.
+        std::filesystem::create_directories(dir / ".generation");
+        ::chmod((dir / ".generation").c_str(), 0700);
+        const auto v1 = store.enroll(key, fp, "wav", [] { return false; });
+        voice_id = v1.id;
+        gen_after_enroll = store.catalog_generation();
+        if (gen_after_enroll < 1) throw std::runtime_error("s83 generation must advance on enroll");
+        if (extract_calls.load() != 1) throw std::runtime_error("s83 extractor called once");
+        // Retry same key while running: must return identical ID without re-extracting.
+        const auto v2 = store.enroll(key, fp, "wav", [] { return false; });
+        if (v2.id != voice_id) throw std::runtime_error("s83 live retry must return same voice id");
+        if (extract_calls.load() != 1) throw std::runtime_error("s83 live retry must not re-extract");
+    }
+    // Remove fault directory (so `.generation` is absent on disk) and reopen: generation must recover from <key>.json!
+    std::filesystem::remove_all(dir / ".generation");
+    {
+        holos::VoiceEnrollment reopened(dir, make_extractor());
+        if (reopened.catalog_generation() != gen_after_enroll)
+            throw std::runtime_error("s83 reopened generation mismatch");
+        const auto v3 = reopened.enroll(key, fp, "wav", [] { return false; });
+        if (v3.id != voice_id || extract_calls.load() != 1)
+            throw std::runtime_error("s83 reopened retry must be idempotent");
+        // Inject fault again for erase: tombstone must commit and advance generation even if `.generation` write fails.
+        std::filesystem::create_directories(dir / ".generation");
+        ::chmod((dir / ".generation").c_str(), 0700);
+        if (!reopened.erase(voice_id)) throw std::runtime_error("s83 erase failed");
+        if (reopened.catalog_generation() <= gen_after_enroll)
+            throw std::runtime_error("s83 erase must advance generation");
+    }
+    std::filesystem::remove_all(dir / ".generation");
+    // Reopen after erase: tombstone must NOT resurrect.
+    {
+        holos::VoiceEnrollment after_erase(dir, make_extractor());
+        if (!after_erase.list().empty()) throw std::runtime_error("s83 tombstone resurrected after reopen");
+        if (after_erase.catalog_generation() <= gen_after_enroll)
+            throw std::runtime_error("s83 generation regressed after erase reopen");
+    }
+    std::filesystem::remove_all(dir);
+}
+
 int main() {
+    test_s83_voice_enrollment_idempotent_on_generation_fault();
     try {
         test_owner_scoped_store_contract();
         test_redaction_helper();

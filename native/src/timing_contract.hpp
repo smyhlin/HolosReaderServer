@@ -71,7 +71,7 @@ inline TimingCapability default_timing_capability(
     // Advertises the verified granularity of the selected engine profile separately for
     // Live Play and Offline Save (e.g. "sentence" for HolosTTS speech-span emission;
     // "block" for Supertonic 3). Word granularity is never advertised without a verified aligner.
-    cap.granularity = granularity;
+    cap.granularity = (is_live && live_wire_format.empty()) ? TimingGranularity::block : granularity;
     if (!is_live) {
         cap.sidecar_artifact = "chapter.wav.timing.v1.json";
     } else if (!live_wire_format.empty()) {

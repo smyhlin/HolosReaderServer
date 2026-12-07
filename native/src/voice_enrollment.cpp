@@ -59,6 +59,7 @@ struct Record {
     std::string fingerprint;
     PrivateVoice voice;
     bool legacy_flat = false;
+    std::uint64_t generation = 0;
 };
 
 struct OwnerBucket {
@@ -118,6 +119,9 @@ Record read_record(int directory, const std::string& name, std::string_view expe
     Record result{json.at("fingerprint").get<std::string>(), {json.at("id").get<std::string>(), {}, {}}, legacy_flat};
     if (!is_hex(result.fingerprint, 32) || !valid_id(result.voice.id))
         throw RuntimeError("invalid_voice_storage_record");
+    if (json.contains("generation") && json.at("generation").is_number_unsigned()) {
+        result.generation = json.at("generation").get<std::uint64_t>();
+    }
     if (const auto& vector = json.at("vector"); !vector.is_null()) {
         result.voice.speaker = std::make_shared<SpeakerEmbedding>(vector.get<F32>());
         result.voice.recipe = voice_recipe(*result.voice.speaker);
@@ -155,6 +159,7 @@ void write_record(int directory, const std::string& key, std::string_view owner_
         {"encoder", encoder_digest},
         {"fingerprint", record.fingerprint},
         {"id", record.voice.id},
+        {"generation", record.generation},
     };
     if (record.voice.speaker) {
         const auto values = record.voice.speaker->values();
@@ -207,8 +212,12 @@ void load_records_from_dir(int dir_fd, std::string_view owner_id, bool legacy_fl
             bucket.records.emplace(std::string(key), read_record(dir_fd, name, owner_id, legacy_flat));
         }
     }
+    std::uint64_t max_record_gen = 0;
+    for (const auto& [k, rec] : bucket.records) {
+        max_record_gen = std::max(max_record_gen, rec.generation);
+    }
     const auto persisted = read_generation(dir_fd);
-    bucket.generation = std::max(bucket.generation, persisted);
+    bucket.generation = std::max({bucket.generation, persisted, max_record_gen});
     if (bucket.generation == 0 && !bucket.records.empty()) {
         bucket.generation = static_cast<std::uint64_t>(bucket.records.size());
     }
@@ -343,19 +352,26 @@ PrivateVoice VoiceEnrollment::enroll(std::string_view key, std::string_view fing
     auto& bucket = state_->owners[std::string(owner_id)];
     const bool use_legacy_flat = (owner_id == default_single_owner_id) &&
                                  (::faccessat(state_->directory.fd, "owners", F_OK, 0) != 0);
-    Record record{std::string(fingerprint), {new_id(), speaker, voice_recipe(*speaker)}, use_legacy_flat};
+    const auto next_gen = bucket.generation + 1;
+    Record record{std::string(fingerprint), {new_id(), speaker, voice_recipe(*speaker)}, use_legacy_flat, next_gen};
     const std::string owned_key(key);
     auto [where, inserted] = bucket.records.emplace(owned_key, std::move(record));
     if (!inserted) throw RuntimeError("voice_enrollment_state_error");
+    std::unique_ptr<File> dir_holder;
+    int target_fd = -1;
     try {
-        std::unique_ptr<File> dir_holder;
-        const int target_fd = state_->target_dir_for_write(owner_id, use_legacy_flat, dir_holder);
+        target_fd = state_->target_dir_for_write(owner_id, use_legacy_flat, dir_holder);
         write_record(target_fd, owned_key, owner_id, where->second, cancelled);
-        ++bucket.generation;
-        write_generation(target_fd, bucket.generation);
     } catch (...) {
         bucket.records.erase(where);
         throw;
+    }
+    // Single atomic commit boundary: <key>.json (carrying next_gen) is durably published.
+    bucket.generation = next_gen;
+    try {
+        write_generation(target_fd, bucket.generation);
+    } catch (...) {
+        // Best-effort cache file; startup recovers generation monotonically from committed records.
     }
     return where->second.voice;
 }
@@ -369,14 +385,20 @@ bool VoiceEnrollment::erase(std::string_view id, std::string_view owner_id) {
     for (auto& [key, record] : bucket.records) {
         if (record.voice.id != id) continue;
         if (!record.voice.speaker) return true;
-        const Record erased{record.fingerprint, {record.voice.id, {}, {}}, record.legacy_flat};
+        const auto next_gen = bucket.generation + 1;
+        const Record erased{record.fingerprint, {record.voice.id, {}, {}}, record.legacy_flat, next_gen};
         std::unique_ptr<File> dir_holder;
         const int target_fd = state_->target_dir_for_write(owner_id, record.legacy_flat, dir_holder);
         write_record(target_fd, key, owner_id, erased, [] { return false; });
         record.voice.speaker.reset();
         record.voice.recipe.clear();
-        ++bucket.generation;
-        write_generation(target_fd, bucket.generation);
+        record.generation = next_gen;
+        bucket.generation = next_gen;
+        try {
+            write_generation(target_fd, bucket.generation);
+        } catch (...) {
+            // Tombstone and generation are durably persisted in <key>.json.
+        }
         return true;
     }
     return false;

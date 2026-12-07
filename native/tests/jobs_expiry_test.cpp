@@ -258,7 +258,82 @@ void run_fake_clock_expiry_while_worker_busy() {
 
 } // namespace
 
+
+void run_s79_named_owner_timing_generation() {
+    auto engine = std::make_shared<ControllableEngine>();
+    engine->hold_first.store(false, std::memory_order_release);
+    holos::Jobs jobs(engine);
+
+    const std::string fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const std::string recipe = "recipe-v1";
+    std::string job_id;
+    {
+        std::lock_guard lock(jobs.mutex);
+        job_id = jobs.create(make_chapter(engine, "hello"), false, 1.0, false,
+                             "s79-key", fp, recipe, "", engine->rate(), false, false, "", "", {}, "owner-alice");
+        require(!job_id.empty(), "s79 create named-owner job");
+    }
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::lock_guard lock(jobs.mutex);
+            auto job = jobs.lookup("owner-alice", job_id);
+            if (job && job->state == "ready") break;
+            std::this_thread::sleep_for(2ms);
+        }
+    }
+    std::filesystem::path sidecar;
+    {
+        std::lock_guard lock(jobs.mutex);
+        auto job = jobs.lookup("owner-alice", job_id);
+        require(job != nullptr && job->state == "ready", "s79 lookup owner-alice");
+        require(jobs.lookup("owner-bob", job_id) == nullptr, "s79 cross-owner lookup denied");
+        sidecar = job->dir / "1" / "chapter.wav.timing.v1.json";
+    }
+    require(std::filesystem::exists(sidecar), "s79 timing sidecar exists");
+    std::ifstream in(sidecar);
+    const auto parsed = nlohmann::json::parse(in);
+    const std::string expected_gen = holos::sha256_hex_string(recipe + ":" + fp + ":" + job_id).substr(0, 40);
+    require(parsed.at("generation").get<std::string>() == expected_gen,
+            "s79 named-owner timing generation must match Reader API v1 owner-free formula");
+}
+
+void run_s80_chapter_limit_maps_to_output_limit() {
+    // Emit 16 MiB chunks until hitting ChapterWriter's 256 MiB chapter cap (well below 1 GiB book cap).
+    class BigChunkEngine final : public holos::Engine {
+    public:
+        std::string_view backend() const noexcept override { return "onnx-test"; }
+        holos::EngineResult synthesize(std::string_view, float, holos::PcmSink& sink) override {
+            std::vector<std::int16_t> chunk(8 * 1024 * 1024, 1); // 16 MiB per send
+            for (int i = 0; i < 17; ++i) {
+                if (!sink.send(chunk)) return holos::EngineResult::cancelled;
+            }
+            return holos::EngineResult::completed;
+        }
+    };
+    auto engine = std::make_shared<BigChunkEngine>();
+    holos::Jobs jobs(engine);
+    std::string job_id;
+    {
+        std::lock_guard lock(jobs.mutex);
+        job_id = jobs.create(make_chapter(engine, "huge"), false, 1.0, false,
+                             "s80-key", "fp-s80", "r1", "", engine->rate(), false);
+        require(!job_id.empty(), "s80 create job");
+    }
+    wait_for_state(jobs, job_id, "failed");
+    std::lock_guard lock(jobs.mutex);
+    auto job = jobs.lookup(job_id);
+    require(job != nullptr, "s80 job present");
+    require(job->failure == "output_limit",
+            "s80 chapter PCM cap must map to output_limit, got: " + std::string(job->failure));
+    require(!std::filesystem::exists(job->dir / "1" / "chapter.wav.ready"),
+            "s80 failed chapter must not publish chapter.wav.ready");
+}
+
 int main() {
+    run_s79_named_owner_timing_generation();
+    run_s80_chapter_limit_maps_to_output_limit();
+
     try {
         run_fake_clock_expiry();
         run_fake_clock_expiry_while_worker_busy();

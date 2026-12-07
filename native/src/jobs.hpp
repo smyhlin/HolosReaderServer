@@ -281,9 +281,9 @@ private:
                 auto& chapter = job->chapters.at(job->completed_chapters);
                 auto path = job->dir / std::to_string(chapter.id);
                 ChapterWriter writer(path,job->rate,job->ogg_opus);
-                const auto gen_seed = (job->owner_id == default_single_owner_id)
-                    ? (job->recipe + ":" + job->fingerprint + ":" + job->id)
-                    : (job->owner_id + ":" + job->recipe + ":" + job->fingerprint + ":" + job->id);
+                // Reader API v1 contract (#79): sha256(recipe:requestSha256:jobId)[0..39] for all owners.
+                // Owner isolation is enforced by owner-partitioned job lookup, storage, and artifact access.
+                const auto gen_seed = job->recipe + ":" + job->fingerprint + ":" + job->id;
                 const auto generation = sha256_hex_string(gen_seed).substr(0, 40);
                 writer.configure_timing(generation, job->prepared ? "utf16_prepared" : "utf16_original");
                 size_t rendered = 0;
@@ -413,6 +413,8 @@ private:
                     }
                     ok=true;
                 }
+            } catch (const ChapterLimitError&) {
+                failure = "output_limit";
             } catch (...) {}
             const auto chapter_ended = timings_ ? now_() : Clock::time_point{};
             lock.lock();

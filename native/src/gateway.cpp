@@ -2918,26 +2918,43 @@ struct GatewayState {
                     if (std::find(models.begin(), models.end(), mid) == models.end())
                         models.push_back(mid);
                 }
+                auto supports_opus_rate = [](int rate) -> bool {
+#ifdef HOLOS_OGG_OPUS
+                    return rate == 24000 || rate == 48000;
+#else
+                    (void)rate;
+                    return false;
+#endif
+                };
+                auto formats_for_rate = [&](int rate) -> Json {
+                    Json fmts = Json::array({"wav", "pcm"});
+                    if (supports_opus_rate(rate)) fmts.push_back("opus");
+                    return fmts;
+                };
                 Json voices = Json::array({std::string(active_live->voice())});
                 Json aliases = Json::object({{"alloy", std::string(active_live->voice())}});
+                Json voice_formats = Json::object({{std::string(active_live->voice()), formats_for_rate(active_live->rate())}});
+                bool all_voices_support_opus = supports_opus_rate(active_live->rate());
                 for (const auto& alt : adaptive_live) {
                     const std::string vid(alt->voice());
                     if (std::find(voices.begin(), voices.end(), vid) == voices.end())
                         voices.push_back(vid);
+                    if (!voice_formats.contains(vid)) {
+                        voice_formats[vid] = formats_for_rate(alt->rate());
+                        if (!supports_opus_rate(alt->rate())) all_voices_support_opus = false;
+                    }
                     if (vid == "holos-uk-f2")
                         aliases["nova"] = vid;
                 }
                 Json formats = Json::array({"wav", "pcm"});
-#ifdef HOLOS_OGG_OPUS
-                if (active_live->rate() == 24000 || active_live->rate() == 48000)
-                    formats.push_back("opus");
-#endif
+                if (all_voices_support_opus) formats.push_back("opus");
                 result["openaiSpeechAdapter"] = {
                     {"version", 1},
                     {"endpoint", "/v1/audio/speech"},
                     {"models", std::move(models)},
                     {"voices", std::move(voices)},
                     {"voiceAliases", std::move(aliases)},
+                    {"voiceFormats", std::move(voice_formats)},
                     {"responseFormats", std::move(formats)},
                     {"defaultFormat", "wav"},
                     {"speedRange", {0.5, 2.5}},

@@ -28,6 +28,7 @@ using std::string_view;
 constexpr std::size_t max_input_bytes = 64 * 1024;
 constexpr std::uintmax_t max_dictionary = 160 * 1024 * 1024;
 constexpr UChar32 acute = 0x0301;
+constexpr UChar32 grave = 0x0300;
 constexpr std::u32string_view uk_vowels = U"аеєиіїоуюяАЕЄИІЇОУЮЯ";
 
 void check_icu(UErrorCode status) {
@@ -127,7 +128,9 @@ bool onset(string_view value) {
 }
 
 const RegexPattern& word_pattern() {
-    static const auto value = compile("[А-ЩЬЮЯЄІЇҐа-щьюяєіїґ][А-ЩЬЮЯЄІЇҐа-щьюяєіїґ'’ʼ́-]*");
+    static const auto value = compile(
+        "[А-ЩЬЮЯЄІЇҐа-щьюяєіїґ][А-ЩЬЮЯЄІЇҐа-щьюяєіїґ'’ʼ\u0301\u0300-]*"
+        "(?:`[А-ЩЬЮЯЄІЇҐа-щьюяєіїґ][А-ЩЬЮЯЄІЇҐа-щьюяєіїґ'’ʼ\u0301\u0300-]*)*");
     return *value;
 }
 
@@ -691,13 +694,38 @@ std::string StressDictionary::apply(string_view text) const {
 
     return to_utf8(each_match(word_pattern(), normalized, [this](RegexMatcher& m, UErrorCode& s) {
         auto word = m.group(s);
-        if (word.indexOf(acute) >= 0) {
+        if (word.indexOf(acute) >= 0 || word.indexOf(grave) >= 0) {
             return word;
         }
-        auto accents = positions(to_utf8(word));
+        auto lookup_with_apostrophes = [this](const UnicodeString& candidate) -> string_view {
+            auto found = positions(to_utf8(candidate));
+            if (!found.empty()) {
+                return found;
+            }
+            UnicodeString ascii_apos = candidate;
+            ascii_apos.findAndReplace(UnicodeString(u"’"), UnicodeString(u"'"));
+            ascii_apos.findAndReplace(UnicodeString(u"ʼ"), UnicodeString(u"'"));
+            ascii_apos.findAndReplace(UnicodeString(u"`"), UnicodeString(u"'"));
+            if (ascii_apos != candidate) {
+                found = positions(to_utf8(ascii_apos));
+                if (!found.empty()) {
+                    return found;
+                }
+            }
+            UnicodeString typo_apos = ascii_apos;
+            typo_apos.findAndReplace(UnicodeString(u"'"), UnicodeString(u"’"));
+            if (typo_apos != candidate) {
+                found = positions(to_utf8(typo_apos));
+                if (!found.empty()) {
+                    return found;
+                }
+            }
+            return {};
+        };
+        auto accents = lookup_with_apostrophes(word);
         if (accents.empty()) {
             auto lowercase = UnicodeString(word).toLower(icu::Locale::getRoot());
-            accents = positions(to_utf8(lowercase));
+            accents = lookup_with_apostrophes(lowercase);
         }
         if (accents.empty() || accents == "-") {
             return word;

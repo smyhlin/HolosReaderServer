@@ -1,6 +1,7 @@
 #include "frontend.hpp"
 #include "holos/gateway.hpp"
 #include "holos/ort_cpu.hpp"
+#include "holos/profile_registry.hpp"
 #include "holos/speech.hpp"
 #include "holos/supertonic.hpp"
 #include "holos/voice_encoder.hpp"
@@ -498,16 +499,152 @@ int cmd_contextual_stress(int argc, char** argv) {
 
 }  // namespace
 
+double percentile_us(std::vector<double> values, double pct) {
+    if (values.empty()) return 0.0;
+    std::sort(values.begin(), values.end());
+    const std::size_t idx = static_cast<std::size_t>((pct / 100.0) * static_cast<double>(values.size() - 1));
+    return values[std::min(idx, values.size() - 1)];
+}
+
+int cmd_verbalization_bench(const std::filesystem::path& corpus_path, int warm_iters) {
+    std::ifstream in(corpus_path);
+    if (!in) throw std::runtime_error("cannot_open_corpus: " + corpus_path.string());
+    const auto corpus = nlohmann::json::parse(in);
+    const auto& cases = corpus.at("cases");
+
+    constexpr std::size_t span_limit = 250;
+    std::vector<double> raw_cold_us;
+    std::vector<double> raw_warm_all_us;
+    std::vector<double> prep_cold_us;
+    std::vector<double> prep_warm_all_us;
+
+    nlohmann::json results = nlohmann::json::array();
+    int clean_controls_total = 0;
+    int clean_controls_drifted = 0;
+    int raw_digits_remaining = 0;
+    int raw_idempotent_count = 0;
+
+    for (const auto& c : cases) {
+        const std::string id = c.at("id").get<std::string>();
+        const std::string lang = c.at("language").get<std::string>();
+        const std::string cat = c.at("category").get<std::string>();
+        const std::string raw = c.at("rawInput").get<std::string>();
+        const std::string prepared = c.at("readerRoutedOutput").get<std::string>();
+        const bool clean_ctrl = c.value("cleanControl", false);
+
+        auto t0 = Clock::now();
+        const std::string raw_spelled = holos::frontend::spell_literal_digits(raw);
+        const std::string raw_ipa = (lang == "uk") ? holos::frontend::ipa(raw_spelled) : std::string{};
+        const auto raw_spans = holos::frontend::plan_speech_spans(raw, span_limit, false);
+        const double raw_c_us = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+        raw_cold_us.push_back(raw_c_us);
+
+        const bool idempotent = (holos::frontend::spell_literal_digits(raw_spelled) == raw_spelled);
+        if (idempotent) ++raw_idempotent_count;
+        const bool has_digits_after = holos::frontend::has_literal_digits(raw_spelled);
+        if (has_digits_after) ++raw_digits_remaining;
+        if (clean_ctrl) {
+            ++clean_controls_total;
+            if (raw_spelled != raw) ++clean_controls_drifted;
+        }
+
+        auto tp0 = Clock::now();
+        const std::string prep_ipa = (lang == "uk") ? holos::frontend::ipa(prepared) : std::string{};
+        const auto prep_spans = holos::frontend::plan_speech_spans(prepared, span_limit, true);
+        const double prep_c_us = std::chrono::duration<double, std::micro>(Clock::now() - tp0).count();
+        prep_cold_us.push_back(prep_c_us);
+
+        std::vector<double> case_raw_warm;
+        std::vector<double> case_prep_warm;
+        case_raw_warm.reserve(static_cast<std::size_t>(warm_iters));
+        case_prep_warm.reserve(static_cast<std::size_t>(warm_iters));
+        for (int iter = 0; iter < warm_iters; ++iter) {
+            auto tw0 = Clock::now();
+            auto s = holos::frontend::spell_literal_digits(raw);
+            if (lang == "uk") (void)holos::frontend::ipa(s);
+            (void)holos::frontend::plan_speech_spans(raw, span_limit, false);
+            const double w_us = std::chrono::duration<double, std::micro>(Clock::now() - tw0).count();
+            case_raw_warm.push_back(w_us);
+            raw_warm_all_us.push_back(w_us);
+
+            auto tpw0 = Clock::now();
+            if (lang == "uk") (void)holos::frontend::ipa(prepared);
+            (void)holos::frontend::plan_speech_spans(prepared, span_limit, true);
+            const double pw_us = std::chrono::duration<double, std::micro>(Clock::now() - tpw0).count();
+            case_prep_warm.push_back(pw_us);
+            prep_warm_all_us.push_back(pw_us);
+        }
+
+        results.push_back(nlohmann::json{
+            {"id", id},
+            {"language", lang},
+            {"category", cat},
+            {"clean_control", clean_ctrl},
+            {"raw_spelled_fallback", raw_spelled},
+            {"raw_spelled_idempotent", idempotent},
+            {"raw_digits_remaining", has_digits_after},
+            {"raw_span_count", raw_spans.size()},
+            {"prepared_span_count", prep_spans.size()},
+            {"raw_ipa", raw_ipa},
+            {"prepared_ipa", prep_ipa},
+            {"raw_cold_us", raw_c_us},
+            {"raw_warm_p50_us", percentile_us(case_raw_warm, 50.0)},
+            {"raw_warm_p95_us", percentile_us(case_raw_warm, 95.0)},
+            {"prepared_cold_us", prep_c_us},
+            {"prepared_warm_p50_us", percentile_us(case_prep_warm, 50.0)},
+            {"prepared_warm_p95_us", percentile_us(case_prep_warm, 95.0)},
+        });
+    }
+
+    const auto mem = holos::read_process_memory();
+    nlohmann::json out = {
+        {"schemaVersion", corpus.value("schemaVersion", "verbalization-benchmark-v1")},
+        {"case_count", cases.size()},
+        {"warm_iters", warm_iters},
+        {"server_raw_fallback", {
+            {"cold_first_call_us", raw_cold_us.empty() ? 0.0 : raw_cold_us.front()},
+            {"cold_p50_us", percentile_us(raw_cold_us, 50.0)},
+            {"cold_p95_us", percentile_us(raw_cold_us, 95.0)},
+            {"warm_p50_us", percentile_us(raw_warm_all_us, 50.0)},
+            {"warm_p95_us", percentile_us(raw_warm_all_us, 95.0)},
+            {"digits_remaining_count", raw_digits_remaining},
+            {"idempotent_count", raw_idempotent_count},
+            {"clean_controls_total", clean_controls_total},
+            {"clean_controls_drifted", clean_controls_drifted},
+        }},
+        {"server_prepared_frontend", {
+            {"cold_first_call_us", prep_cold_us.empty() ? 0.0 : prep_cold_us.front()},
+            {"cold_p50_us", percentile_us(prep_cold_us, 50.0)},
+            {"cold_p95_us", percentile_us(prep_cold_us, 95.0)},
+            {"warm_p50_us", percentile_us(prep_warm_all_us, 50.0)},
+            {"warm_p95_us", percentile_us(prep_warm_all_us, 95.0)},
+        }},
+        {"memory", {
+            {"rss_bytes", mem.rss_bytes},
+            {"peak_rss_bytes", mem.peak_rss_bytes},
+            {"peak_rss_kb", peak_rss_kb()},
+        }},
+        {"cases", std::move(results)},
+    };
+    std::cout << out.dump(2) << "\n";
+    return 0;
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc < 2) {
-            std::cerr << "usage: holos_pronunciation_probe [--frontend-corpus|--render-holos|--render-supertonic|--contextual-stress] ...\n";
+            std::cerr << "usage: holos_pronunciation_probe [--frontend-corpus|--verbalization-bench|--render-holos|--render-supertonic|--contextual-stress] ...\n";
             return 2;
         }
         const std::string mode = argv[1];
         if (mode == "--frontend-corpus") {
             if (argc != 3) throw std::runtime_error("usage: --frontend-corpus <corpus.json>");
             return cmd_frontend_corpus(argv[2]);
+        }
+        if (mode == "--verbalization-bench") {
+            if (argc < 3 || argc > 4) throw std::runtime_error("usage: --verbalization-bench <corpus.json> [warm_iters]");
+            const int iters = (argc == 4) ? std::max(1, std::stoi(argv[3])) : 200;
+            return cmd_verbalization_bench(argv[2], iters);
         }
         if (mode == "--render-holos") return cmd_render_holos(argc, argv);
         if (mode == "--render-supertonic") return cmd_render_supertonic(argc, argv);

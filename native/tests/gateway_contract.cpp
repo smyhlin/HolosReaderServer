@@ -1301,12 +1301,13 @@ void run_timing_sidecar_emission_contract() {
         ~StopGuard() { g.stop(); t.join(); }
     } stop{gateway, worker};
 
-    // 1. Capabilities truthfully advertise live=block (no sidecar) and offline=sentence (with sidecar)
+    // 1. Capabilities truthfully advertise live=sentence (with wireFormat, no sidecar) and offline=sentence (with sidecar)
     auto caps_resp = Client(gateway.port(), req("/v1/capabilities")).rest();
     status(caps_resp, 200);
     const auto caps = nlohmann::json::parse(json_body(caps_resp));
-    require(caps.at("live").at("timing").at("granularity") == "block" &&
-            !caps.at("live").at("timing").contains("sidecar"), "live timing stays block");
+    require(caps.at("live").at("timing").at("granularity") == "sentence" &&
+            caps.at("live").at("timing").at("wireFormat") == "framed-v1" &&
+            !caps.at("live").at("timing").contains("sidecar"), "live HolosTTS advertises sentence + framed-v1");
     require(caps.at("offline").at("timing").at("granularity") == "sentence" &&
             caps.at("offline").at("timing").at("sidecar") == "chapter.wav.timing.v1.json",
             "offline HolosTTS advertises sentence granularity + sidecar");
@@ -1387,7 +1388,7 @@ void run_timing_sidecar_emission_contract() {
         // Verify exact inter-span gap (100 ms within a segment or 0 between adjacent mixed-voice segments)
         if (validated->blocks[0].spans.size() >= 2) {
             const std::uint64_t gap = validated->blocks[0].spans[1].start_frame - validated->blocks[0].spans[0].end_frame;
-            require(gap == static_cast<std::uint64_t>(expected_rate / 10) || gap == 0, "exact inter-span gap");
+            require(gap == static_cast<std::uint64_t>(expected_rate / 10) || gap == static_cast<std::uint64_t>(expected_rate) * 135 / 1000 || gap == 0, "exact inter-span gap");
         }
         // Verify final span ends cleanly at speechFrames (0 frame drift)
         require(validated->blocks[0].spans.back().end_frame == validated->blocks[0].speech_frames,
@@ -1454,6 +1455,148 @@ void run_timing_sidecar_emission_contract() {
         R"({"id":5,"segments":[)"
         R"({"text":"Другий абзац.","voice":"holos-uk","recipe":"holos-fp32-speaker84-r4"}]}]}]})";
     run_and_verify_sidecar("66666666666666666666666666666666", mixed_payload, 24000, 2, 2);
+
+    // 7. Opt-in Live metadata timing (liveTimingVersion: 1) across PCM 24/48 kHz, Opus 24/48 kHz,
+    //    explicit breakMs pause, legacy unframed fallback, and invalid version rejection.
+    auto decode_chunked_body = [](const std::string& resp) -> std::string {
+        const auto pos = resp.find("\r\n\r\n");
+        require(pos != std::string::npos, "missing header terminator");
+        std::string_view rem(resp.data() + pos + 4, resp.size() - (pos + 4));
+        std::string out;
+        while (!rem.empty()) {
+            const auto crlf = rem.find("\r\n");
+            require(crlf != std::string_view::npos, "chunk size crlf");
+            const std::size_t sz = std::stoull(std::string(rem.substr(0, crlf)), nullptr, 16);
+            rem.remove_prefix(crlf + 2);
+            if (sz == 0) break;
+            require(rem.size() >= sz + 2, "chunk payload size");
+            out.append(rem.data(), sz);
+            rem.remove_prefix(sz + 2);
+        }
+        return out;
+    };
+
+    struct ParsedLiveFrames {
+        std::string audio_bytes;
+        std::vector<nlohmann::json> spans;
+        std::optional<nlohmann::json> end;
+    };
+    auto parse_live_frames = [](const std::string& body) -> ParsedLiveFrames {
+        ParsedLiveFrames res;
+        std::size_t off = 0;
+        while (off < body.size()) {
+            require(off + 5 <= body.size(), "truncated live frame header");
+            const auto ftype = static_cast<std::uint8_t>(body[off]);
+            const std::uint32_t flen =
+                (static_cast<std::uint32_t>(static_cast<unsigned char>(body[off + 1])) << 24) |
+                (static_cast<std::uint32_t>(static_cast<unsigned char>(body[off + 2])) << 16) |
+                (static_cast<std::uint32_t>(static_cast<unsigned char>(body[off + 3])) << 8) |
+                static_cast<std::uint32_t>(static_cast<unsigned char>(body[off + 4]));
+            off += 5;
+            require(off + flen <= body.size(), "truncated live frame payload");
+            const std::string_view pl(body.data() + off, flen);
+            off += flen;
+            if (ftype == holos::kLiveFrameAudio) {
+                res.audio_bytes.append(pl.data(), pl.size());
+            } else if (ftype == holos::kLiveFrameTimingSpan) {
+                res.spans.push_back(nlohmann::json::parse(pl));
+            } else if (ftype == holos::kLiveFrameTimingEnd) {
+                require(!res.end.has_value(), "duplicate TIMING_END frame");
+                res.end = nlohmann::json::parse(pl);
+            } else {
+                require(false, "unexpected live frame type");
+            }
+        }
+        return res;
+    };
+
+    const std::string live_text = "Крок за кроком, крок у темряву. Зустріч двадцять другого серпня!";
+
+    // 7a. Invalid liveTimingVersion rejected with 400
+    {
+        const std::string bad_body = R"({"text":")" + live_text + R"(","textMode":"reader-prepared-v1","liveTimingVersion":2})";
+        auto bad_resp = Client(gateway.port(), req("/v1/synthesize", bad_body)).rest();
+        status(bad_resp, 400);
+        require(bad_resp.find("unsupported_live_timing_version") != std::string::npos, "invalid liveTimingVersion error");
+    }
+
+    // 7b. Legacy unframed PCM 24 kHz (no liveTimingVersion) remains raw audio/pcm
+    std::uint64_t legacy_pcm24_frames = 0;
+    {
+        const std::string body = R"({"text":")" + live_text + R"(","textMode":"reader-prepared-v1"})";
+        auto resp = Client(gateway.port(), req("/v1/synthesize", body)).rest();
+        status(resp, 200);
+        require(resp.find("Content-Type: audio/pcm") != std::string::npos, "legacy raw pcm content-type");
+        require(resp.find("X-Holos-Timing-Version:") == std::string::npos, "legacy omits timing headers");
+        const auto pcm = decode_chunked_body(resp);
+        require(!pcm.empty() && pcm.size() % 2 == 0, "legacy pcm valid");
+        legacy_pcm24_frames = pcm.size() / 2;
+    }
+
+    // 7c. Framed live PCM 24 kHz + explicit breakMs pause (300 ms = 7200 frames)
+    {
+        const std::string body =
+            R"({"text":")" + live_text + R"(","textMode":"reader-prepared-v1","liveTimingVersion":1,)"
+            R"("narrationControlsVersion":1,"narrationControl":{"breakMs":300}})";
+        auto resp = Client(gateway.port(), req("/v1/synthesize", body)).rest();
+        status(resp, 200);
+        require(resp.find("Content-Type: application/vnd.holos.timed-audio.v1") != std::string::npos, "timed media type");
+        require(resp.find("X-Holos-Audio-Format: pcm_s16le") != std::string::npos, "timed pcm format");
+        require(resp.find("X-Holos-Timing-Version: 1") != std::string::npos, "timing version header");
+        require(resp.find("X-Holos-Timing-Granularity: sentence") != std::string::npos, "timing granularity header");
+        const auto frames = parse_live_frames(decode_chunked_body(resp));
+        require(frames.spans.size() == 2, "live pcm24 emits 2 sentence spans");
+        require(frames.end.has_value(), "live pcm24 emits TIMING_END");
+        require(frames.end->at("speechFrames").get<std::uint64_t>() == legacy_pcm24_frames, "speechFrames matches legacy pcm");
+        require(frames.end->at("breakFrames").get<std::uint64_t>() == 7200, "explicit 300ms breakFrames == 7200");
+        require(frames.end->at("totalFrames").get<std::uint64_t>() == legacy_pcm24_frames + 7200, "totalFrames == speech + break");
+        require(frames.audio_bytes.size() == (legacy_pcm24_frames + 7200) * 2, "audio payload byte count exact");
+        require(frames.spans.front().at("startFrame").get<std::uint64_t>() == 0, "frame 0 is first playable frame");
+        require(frames.spans.back().at("endFrame").get<std::uint64_t>() == legacy_pcm24_frames, "last span ends at speechFrames");
+    }
+
+    // 7d. Framed live PCM 48 kHz FlashSR (exact 2x frame scaling)
+    {
+        const std::string body =
+            R"({"text":")" + live_text + R"(","voice":"holos-uk","recipe":"holos-fp32-speaker84-flashsr-pcm16-r3",)"
+            R"("textMode":"reader-prepared-v1","audioAddonVersion":1,"audioAddons":["flashsr"],"liveTimingVersion":1})";
+        auto resp = Client(gateway.port(), req("/v1/synthesize", body)).rest();
+        status(resp, 200);
+        require(resp.find("X-Holos-Sample-Rate: 48000") != std::string::npos, "live flashsr 48k rate");
+        const auto frames = parse_live_frames(decode_chunked_body(resp));
+        require(frames.spans.size() == 2 && frames.end.has_value(), "live flashsr 48k spans + end");
+        require(frames.end->at("speechFrames").get<std::uint64_t>() == legacy_pcm24_frames * 2, "live 48k exact 2x frames");
+        require(frames.spans.back().at("endFrame").get<std::uint64_t>() == legacy_pcm24_frames * 2, "live 48k zero drift");
+    }
+
+#ifdef HOLOS_OGG_OPUS
+    // 7e. Framed live Ogg Opus 24 kHz & 48 kHz (includes preSkip48k and exact presentation frames)
+    {
+        const std::string body24 =
+            R"({"text":")" + live_text + R"(","textMode":"reader-prepared-v1","audioFormat":"ogg_opus","liveTimingVersion":1})";
+        auto resp24 = Client(gateway.port(), req("/v1/synthesize", body24)).rest();
+        status(resp24, 200);
+        require(resp24.find("Content-Type: application/vnd.holos.timed-audio.v1") != std::string::npos, "timed opus media type");
+        require(resp24.find("X-Holos-Audio-Format: ogg_opus") != std::string::npos, "timed opus format");
+        const auto f24 = parse_live_frames(decode_chunked_body(resp24));
+        require(f24.spans.size() == 2 && f24.end.has_value(), "live opus24 spans + end");
+        require(f24.audio_bytes.size() > 32 && f24.audio_bytes.substr(0, 4) == "OggS", "live opus24 valid OggS stream");
+        require(f24.end->at("speechFrames").get<std::uint64_t>() == legacy_pcm24_frames, "live opus24 speechFrames matches pcm24");
+        require(f24.end->at("preSkip48k").get<int>() > 0, "live opus24 reports positive preSkip48k");
+        require(f24.end->at("opusOutputSampleRate").get<int>() == 48000, "live opus24 reports 48k output rate");
+
+        const std::string body48 =
+            R"({"text":")" + live_text + R"(","voice":"holos-uk","recipe":"holos-fp32-speaker84-flashsr-pcm16-r3",)"
+            R"("textMode":"reader-prepared-v1","audioAddonVersion":1,"audioAddons":["flashsr"],"audioFormat":"ogg_opus","liveTimingVersion":1})";
+        auto resp48 = Client(gateway.port(), req("/v1/synthesize", body48)).rest();
+        status(resp48, 200);
+        const auto f48 = parse_live_frames(decode_chunked_body(resp48));
+        require(f48.spans.size() == 2 && f48.end.has_value(), "live opus48 spans + end");
+        require(f48.audio_bytes.substr(0, 4) == "OggS", "live opus48 valid OggS stream");
+        require(f48.end->at("speechFrames").get<std::uint64_t>() == legacy_pcm24_frames * 2, "live opus48 speechFrames matches 48k");
+        require(f48.end->at("preSkip48k").get<int>() > 0, "live opus48 reports positive preSkip48k");
+    }
+#endif
 }
 
 int main() {

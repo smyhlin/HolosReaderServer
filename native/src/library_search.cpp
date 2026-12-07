@@ -72,6 +72,15 @@ bool is_word_char(UChar32 cp) noexcept {
 std::string normalize_unicode_impl(const icu::UnicodeString& input, bool accent_insensitive) {
     icu::UnicodeString folded = input;
     folded.foldCase();
+    // S98: Compose canonical Unicode forms first so decomposed Ukrainian і+U+0308 -> ї
+    // and и+U+0306 -> й normalize identically to composed ї/й while plain і/и stay distinct.
+    {
+        UErrorCode nfc_err = U_ZERO_ERROR;
+        if (const icu::Normalizer2* nfc = icu::Normalizer2::getNFCInstance(nfc_err); U_SUCCESS(nfc_err) && nfc) {
+            icu::UnicodeString composed = nfc->normalize(folded, nfc_err);
+            if (U_SUCCESS(nfc_err)) folded = std::move(composed);
+        }
+    }
 
     UErrorCode err = U_ZERO_ERROR;
     const icu::Normalizer2* nfd = accent_insensitive ? icu::Normalizer2::getNFDInstance(err) : nullptr;

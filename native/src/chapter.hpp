@@ -23,6 +23,10 @@ namespace holos {
 // The caller owns a new, private directory for this generation. Only a
 // completed generation may be served. Dropping the caller's directory also
 // disposes of an interrupted render.
+struct ChapterLimitError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 class ChapterWriter {
     std::filesystem::path dir_;
     std::ofstream wav_, index_;
@@ -105,7 +109,7 @@ public:
     }
     void append(std::span<const int16_t> samples) {
         if (!open_ || samples.size() > (byte_limit - bytes_) / 2)
-            throw std::runtime_error("chapter_limit");
+            throw ChapterLimitError("chapter_limit");
         if (ogg_opus_) {
 #ifdef HOLOS_OGG_OPUS
             if (!ogg_encoder_->push_pcm(samples)) throw std::runtime_error("opus_encode_failed");

@@ -1,0 +1,267 @@
+name: Release Docker Images (linux/amd64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional semver override check (must match native/CMakeLists.txt VERSION, e.g. 0.2.0)"
+        required: false
+        type: string
+      publish_dry_run:
+        description: "Build, smoke-test, and validate provenance without pushing to GHCR"
+        required: false
+        default: true
+        type: boolean
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-docker-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-provenance:
+    name: Validate release version and provenance
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      revision: ${{ steps.meta.outputs.revision }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      created: ${{ steps.meta.outputs.created }}
+      ort_version: ${{ steps.meta.outputs.ort_version }}
+      ort_sha256: ${{ steps.meta.outputs.ort_sha256 }}
+      should_push: ${{ steps.meta.outputs.should_push }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Extract version, pinned ORT metadata, and verify provenance
+        id: meta
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          git fetch --force origin main:refs/remotes/origin/main || true
+
+          CMAKE_VER="$(sed -nE 's/^[[:space:]]*project\(HolosReaderServer[[:space:]]+VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' native/CMakeLists.txt | head -n 1)"
+          if [[ -z "$CMAKE_VER" ]]; then
+            echo "Failed to parse HolosReaderServer VERSION from native/CMakeLists.txt" >&2
+            exit 1
+          fi
+
+          REQ_VER="${{ inputs.version }}"
+          if [[ -n "$REQ_VER" ]]; then
+            VERSION="$REQ_VER"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          else
+            VERSION="$CMAKE_VER"
+          fi
+
+          chmod +x scripts/verify_server_release_provenance.sh
+          ./scripts/verify_server_release_provenance.sh "$VERSION" "${{ github.ref }}" "${{ github.sha }}"
+
+          ORT_VERSION="$(sed -nE 's/^onnxruntime==([^[:space:]]+).*/\1/p' native/tools/ort-cpu.lock | head -n 1)"
+          ORT_SHA256="$(sed -nE 's/.*--hash=sha256:([0-9a-f]{64}).*/\1/p' native/tools/ort-cpu.lock | head -n 1)"
+          if [[ -z "$ORT_VERSION" || -z "$ORT_SHA256" ]]; then
+            echo "Failed to parse pinned onnxruntime metadata from native/tools/ort-cpu.lock" >&2
+            exit 1
+          fi
+
+          SHOULD_PUSH="true"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.publish_dry_run }}" == "true" ]]; then
+            SHOULD_PUSH="false"
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "revision=${{ github.sha }}"
+            echo "short_sha=$(git rev-parse --short=12 "${{ github.sha }}")"
+            echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "ort_version=${ORT_VERSION}"
+            echo "ort_sha256=${ORT_SHA256}"
+            echo "should_push=${SHOULD_PUSH}"
+          } >> "$GITHUB_OUTPUT"
+
+  native-tests:
+    name: Native CTest gate (ONNX add-ons ${{ matrix.onnx_addons }})
+    needs: validate-provenance
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        onnx_addons: ['OFF', 'ON']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config libicu-dev libcurl4-openssl-dev libssl-dev libopus-dev libogg-dev
+      - name: Provision pinned ONNX Runtime
+        run: PYTHON=python3 native/tools/fetch_ort.sh .local/ort
+      - name: Configure and build native targets
+        run: |
+          cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DHOLOS_ORT_INCLUDE="$PWD/.local/ort/include" \
+            -DHOLOS_ENABLE_CONTEXTUAL_STRESS=${{ matrix.onnx_addons }} \
+            -DHOLOS_BUILD_OPERATOR_LOCAL_EMOTION=${{ matrix.onnx_addons }}
+          cmake --build build/native -j"$(nproc)"
+      - name: Run native CTest suite
+        run: ctest --test-dir build/native --output-on-failure
+
+  publish-images:
+    name: Build & publish linux/amd64 (${{ matrix.variant }})
+    needs: [validate-provenance, native-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - variant: base
+            onnx_addons: 'OFF'
+          - variant: onnx
+            onnx_addons: 'ON'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compute lower-case GHCR image repository
+        id: repo
+        run: |
+          REPO_LOWER="$(printf '%s' "${{ github.repository_owner }}/holos-reader-server" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${REPO_LOWER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build local linux/amd64 image for pre-push verification
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: |
+            holos-reader-server:release-check-${{ matrix.variant }}
+          build-args: |
+            HOLOS_BUILD_ONNX_ADDONS=${{ matrix.onnx_addons }}
+          labels: |
+            org.opencontainers.image.title=HolosReaderServer (${{ matrix.variant }})
+            org.opencontainers.image.description=HolosReaderServer native C++/ONNX TTS server (linux/amd64, ${{ matrix.variant }} variant; operator-provided models only)
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.url=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.validate-provenance.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.validate-provenance.outputs.revision }}
+            org.opencontainers.image.created=${{ needs.validate-provenance.outputs.created }}
+            org.opencontainers.image.licenses=MIT
+            io.holosreader.variant=${{ matrix.variant }}
+            io.holosreader.onnx_addons=${{ matrix.onnx_addons }}
+            io.holosreader.ort_version=${{ needs.validate-provenance.outputs.ort_version }}
+            io.holosreader.ort_wheel_sha256=${{ needs.validate-provenance.outputs.ort_sha256 }}
+
+      - name: Smoke test and verify zero model weights or private operator data
+        run: |
+          set -euo pipefail
+          IMG="holos-reader-server:release-check-${{ matrix.variant }}"
+          docker run --rm --network none "$IMG" --help
+          if [[ "${{ matrix.onnx_addons }}" == "ON" ]]; then
+            docker run --rm --network none --entrypoint /usr/local/bin/holos-reader-server-local-emotion "$IMG" --help
+          fi
+
+          USER_VAL="$(docker image inspect --format '{{.Config.User}}' "$IMG")"
+          if [[ "$USER_VAL" != "10001:10001" ]]; then
+            echo "Unexpected container user: $USER_VAL" >&2
+            exit 1
+          fi
+          docker run --rm --network none --entrypoint /bin/sh "$IMG" -c '
+            set -eu
+            test -f /usr/share/doc/holos-reader/LICENSE
+            test -f /usr/share/doc/holos-reader/THIRD_PARTY.md
+            test -f /usr/share/doc/holos-reader/onnxruntime/LICENSE
+            test ! -d /models || [ -z "$(ls -A /models 2>/dev/null || true)" ]
+            LEAKS="$(find / -xdev \( \
+              -name "*.onnx" -o -name "*.safetensors" -o -name "*.ckpt" -o -name "*.pt" -o -name "*.pth" \
+              -o -name "*.wav" -o -name "*.opus" -o -name "*holos-token*" -o -name "*.env" \
+            \) 2>/dev/null || true)"
+            if [ -n "$LEAKS" ]; then
+              echo "FORBIDDEN_IMAGE_CONTENT:" >&2
+              echo "$LEAKS" >&2
+              exit 1
+            fi
+          '
+
+      - name: Log in to GHCR
+        if: needs.validate-provenance.outputs.should_push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push versioned linux/amd64 image to GHCR
+        id: push
+        if: needs.validate-provenance.outputs.should_push == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          sbom: true
+          provenance: mode=max
+          tags: |
+            ${{ steps.repo.outputs.image }}:v${{ needs.validate-provenance.outputs.version }}-${{ matrix.variant }}
+            ${{ steps.repo.outputs.image }}:sha-${{ needs.validate-provenance.outputs.short_sha }}-${{ matrix.variant }}
+          build-args: |
+            HOLOS_BUILD_ONNX_ADDONS=${{ matrix.onnx_addons }}
+          labels: |
+            org.opencontainers.image.title=HolosReaderServer (${{ matrix.variant }})
+            org.opencontainers.image.description=HolosReaderServer native C++/ONNX TTS server (linux/amd64, ${{ matrix.variant }} variant; operator-provided models only)
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.url=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.validate-provenance.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.validate-provenance.outputs.revision }}
+            org.opencontainers.image.created=${{ needs.validate-provenance.outputs.created }}
+            org.opencontainers.image.licenses=MIT
+            io.holosreader.variant=${{ matrix.variant }}
+            io.holosreader.onnx_addons=${{ matrix.onnx_addons }}
+            io.holosreader.ort_version=${{ needs.validate-provenance.outputs.ort_version }}
+            io.holosreader.ort_wheel_sha256=${{ needs.validate-provenance.outputs.ort_sha256 }}
+
+      - name: Attest build provenance
+        if: needs.validate-provenance.outputs.should_push == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.repo.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Write immutable digest summary
+        run: |
+          {
+            echo "### HolosReaderServer linux/amd64 (${{ matrix.variant }})"
+            echo "- Version: \`v${{ needs.validate-provenance.outputs.version }}\`"
+            echo "- Revision: \`${{ needs.validate-provenance.outputs.revision }}\`"
+            echo "- ONNX Runtime: \`${{ needs.validate-provenance.outputs.ort_version }}\` (\`sha256:${{ needs.validate-provenance.outputs.ort_sha256 }}\`)"
+            if [[ "${{ needs.validate-provenance.outputs.should_push }}" == "true" ]]; then
+              echo "- Immutable digest ref: \`${{ steps.repo.outputs.image }}@${{ steps.push.outputs.digest }}\`"
+              echo "- Version tag: \`${{ steps.repo.outputs.image }}:v${{ needs.validate-provenance.outputs.version }}-${{ matrix.variant }}\`"
+            else
+              echo "- Dry-run mode: image built, smoke-tested, and scanned locally; **no GHCR push performed**."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

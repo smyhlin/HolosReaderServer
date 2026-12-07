@@ -1,3 +1,4 @@
+#include <openssl/sha.h>
 #include "holos/supertonic.hpp"
 #include "holos/assets.hpp"
 #include "holos/runtime.hpp"
@@ -176,7 +177,28 @@ public:
         if (sink.cancelled()) return EngineResult::cancelled;
         auto emb=run(1,{"text_ids","style_ttl","text_mask"},{ti,ttl,tm});
         F32 noise(144*frames), ones(frames,1.f), step(1), total{5.f};
-        std::mt19937 rng(std::random_device{}());
+        // S84: Deterministic seed from (raw, speed, style, depth) so post-start Opus retries replay identical PCM/Opus frames.
+        SHA256_CTX seed_ctx;
+        SHA256_Init(&seed_ctx);
+        SHA256_Update(&seed_ctx, raw.data(), raw.size());
+        const auto speed_milli = static_cast<std::int32_t>(std::lround(speed * 1000.0f));
+        SHA256_Update(&seed_ctx, &speed_milli, sizeof(speed_milli));
+        SHA256_Update(&seed_ctx, &depth, sizeof(depth));
+        const std::size_t dp_n = std::min<std::size_t>(duration.values.size(), 16);
+        const std::size_t ttl_n = std::min<std::size_t>(voice.values.size(), 16);
+        if (dp_n) SHA256_Update(&seed_ctx, duration.values.data(), dp_n * sizeof(float));
+        if (ttl_n) SHA256_Update(&seed_ctx, voice.values.data(), ttl_n * sizeof(float));
+        unsigned char seed_digest[SHA256_DIGEST_LENGTH];
+        SHA256_Final(seed_digest, &seed_ctx);
+        std::array<std::uint32_t, 8> seed_words{};
+        for (std::size_t wi = 0; wi < seed_words.size(); ++wi) {
+            seed_words[wi] = (static_cast<std::uint32_t>(seed_digest[wi * 4]) << 24) |
+                             (static_cast<std::uint32_t>(seed_digest[wi * 4 + 1]) << 16) |
+                             (static_cast<std::uint32_t>(seed_digest[wi * 4 + 2]) << 8) |
+                             static_cast<std::uint32_t>(seed_digest[wi * 4 + 3]);
+        }
+        std::seed_seq seed_seq(seed_words.begin(), seed_words.end());
+        std::mt19937 rng(seed_seq);
         std::normal_distribution<float> gaussian;
         for (auto& v:noise) v=gaussian(rng);
         auto latent=tensor(noise,{1,144,frames}), lm=tensor(ones,{1,1,frames});

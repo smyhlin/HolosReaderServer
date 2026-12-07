@@ -14,6 +14,7 @@
 namespace holos {
 
 class ContextualStress;
+class DictionaryService;
 class LibrarySearchStore;
 class OpdsCatalog;
 class SyncStore;
@@ -70,6 +71,8 @@ public:
     virtual std::string_view offline_timing_granularity() const noexcept { return "block"; }
     // Return a bounded, non-sensitive effective execution device label (e.g. "cpu", "triton-cuda").
     virtual std::string_view device() const noexcept { return "cpu"; }
+    // Verified live Play timing granularity advertised in /v1/capabilities ("block", "sentence", "word").
+    virtual std::string_view live_timing_granularity() const noexcept { return offline_timing_granularity(); }
     // A successful run without output returns HTTP 422.
     virtual bool supports_prepared_text() const noexcept { return false; }
     virtual bool valid_prepared_text(std::string_view) const { return false; }
@@ -107,6 +110,8 @@ struct AudioAddonEngines {
     std::shared_ptr<SyncStore> sync_store;
     // Optional owner-scoped library search & annotation export store (#25, #29). Off by default.
     std::shared_ptr<LibrarySearchStore> search_store;
+    // Optional opt-in local dictionary & translation service (#28). Off by default.
+    std::shared_ptr<DictionaryService> dictionary_service;
     // Opt-in sanitized monotonic timing diagnostics (/v1/diagnostics/timings). Off by default.
     bool timing_diagnostics = false;
     // Opt-in OpenAI-compatible POST /v1/audio/speech adapter. Off by default.

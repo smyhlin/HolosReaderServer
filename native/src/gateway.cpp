@@ -2,6 +2,7 @@
 #include "holos/library_search.hpp"
 #include "holos/opds_catalog.hpp"
 #include "holos/sync_store.hpp"
+#include "holos/dictionary_service.hpp"
 #include "opus_ogg.hpp"
 #include "holos/voice_enrollment.hpp"
 #ifdef HOLOS_CONTEXTUAL_STRESS
@@ -589,6 +590,7 @@ struct UnsupportedAudioAddon {};
 struct UnsupportedAudioFormat {};
 struct StaleRecipe {};
 struct UnsupportedNarrationControlsVersion {};
+struct UnsupportedLiveTimingVersion {};
 struct UnsupportedNarrationControl {};
 struct InvalidNarrationControl {};
 using VoiceCatalog = std::vector<std::shared_ptr<Engine>>;
@@ -687,6 +689,12 @@ public:
     std::string_view backend() const noexcept override { return source_->backend(); }
     std::string_view device() const noexcept override { return source_->device(); }
     int rate() const noexcept override { return 48000; }
+    std::string_view offline_timing_granularity() const noexcept override {
+        return source_->offline_timing_granularity();
+    }
+    std::string_view live_timing_granularity() const noexcept override {
+        return source_->live_timing_granularity();
+    }
     bool supports_prepared_text() const noexcept override { return source_->supports_prepared_text(); }
     bool valid_prepared_text(std::string_view text) const override { return source_->valid_prepared_text(text); }
     NarrationControlSupport narration_control_support(bool is_live) const noexcept override {
@@ -726,6 +734,13 @@ public:
                 ++seen;
             }
             return flush();
+        }, [&](TimingSpan span) {
+            sink.emit_span(TimingSpan{
+                span.utf16_start,
+                span.utf16_end,
+                scale_presentation_frames(span.start_frame, static_cast<unsigned>(source_rate), static_cast<unsigned>(output_rate)),
+                scale_presentation_frames(span.end_frame, static_cast<unsigned>(source_rate), static_cast<unsigned>(output_rate)),
+            });
         });
         const auto result=source_->synthesize_prepared(text,speed,input);
         if (result!=EngineResult::completed) return result;
@@ -902,6 +917,7 @@ struct Payload {
     bool adaptive;
     bool flashsr;
     bool ogg_opus;
+    bool live_timing;
     NarrationControl narration_control;
     std::shared_ptr<Engine> engine;
 };
@@ -976,7 +992,8 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
         if (item.key()!="text" && item.key()!="voice" && item.key()!="speed" && item.key()!="textMode" &&
             item.key()!="adaptiveVoiceVersion" && item.key()!="recipe" && item.key()!="audioAddonVersion" &&
             item.key()!="audioAddons" && item.key()!="audioFormat" &&
-            item.key()!="narrationControlsVersion" && item.key()!="narrationControl") throw InvalidPayload{};
+            item.key()!="narrationControlsVersion" && item.key()!="narrationControl" &&
+            item.key()!="liveTimingVersion") throw InvalidPayload{};
     }
     double speed = 1.0;
     if (object.contains("speed")) {
@@ -1036,12 +1053,19 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
             throw UnsupportedNarrationControlsVersion{};
         narration_control = parse_narration_control(object.at("narrationControl"), *engine, true);
     }
+    bool live_timing = false;
+    if (object.contains("liveTimingVersion")) {
+        const auto& ltv = object.at("liveTimingVersion");
+        if (!ltv.is_number_integer() || ltv.is_boolean() || ltv.get<int>() != kLiveTimingVersion)
+            throw UnsupportedLiveTimingVersion{};
+        live_timing = true;
+    }
     const auto prepared=parse_text_mode(object,*engine);
     const float effective_speed = narration_control.active
         ? effective_narration_speed(speed, narration_control)
         : static_cast<float>(speed);
     return {checked_text(object["text"].get<std::string>(),*engine,prepared),effective_speed,
-            prepared,adaptive,flashsr,ogg_opus,narration_control,std::move(engine)};
+            prepared,adaptive,flashsr,ogg_opus,live_timing,narration_control,std::move(engine)};
 }
 
 constexpr std::string_view pcm_header =
@@ -1128,6 +1152,110 @@ struct GatewayState {
 
     static nlohmann::json private_voice_descriptor(const PrivateVoice& voice) {
         return {{"id",voice.id},{"model","holos-tts"}};
+    }
+
+    void dictionary_request(const Request& request, const Connection& wire, const OwnerIdentity& caller) {
+        if (!addons.dictionary_service) return wire.error(404, "not_found");
+        using Json = nlohmann::json;
+        const auto qpos = request.path.find('?');
+        const auto path = (qpos == std::string_view::npos) ? request.path : request.path.substr(0, qpos);
+        if (path != "/v1/dictionary/lookup") return wire.error(404, "not_found");
+        if (request.method != "POST") return wire.error(405, "method_not_allowed");
+
+        const auto body = read_body(request, wire, max_dictionary_request_bytes);
+        if (!body) return;
+
+        DictionaryLookupRequest dreq;
+        try {
+            const Json root = Json::parse(*body);
+            if (!root.is_object() || !root.contains("text") || !root["text"].is_string()) {
+                return wire.error(400, "invalid_dictionary_request");
+            }
+            dreq.text = root["text"].get<std::string>();
+            bool valid_utf8 = true;
+            const auto text_cps = DictionaryService::count_utf8_code_points(dreq.text, valid_utf8);
+            if (!valid_utf8) return wire.error(400, "invalid_utf8");
+            if (text_cps == 0) return wire.error(400, "empty_text");
+            if (text_cps > max_dictionary_text_code_points) return wire.error(413, "text_too_long");
+
+            if (root.contains("source_lang")) {
+                if (!root["source_lang"].is_string()) return wire.error(400, "invalid_dictionary_request");
+                dreq.source_lang = root["source_lang"].get<std::string>();
+            }
+            if (root.contains("target_lang")) {
+                if (!root["target_lang"].is_string()) return wire.error(400, "invalid_dictionary_request");
+                dreq.target_lang = root["target_lang"].get<std::string>();
+            }
+            if (root.contains("mode")) {
+                if (!root["mode"].is_string()) return wire.error(400, "invalid_dictionary_request");
+                const std::string mode = root["mode"].get<std::string>();
+                if (mode != "lookup" && mode != "translate") return wire.error(400, "invalid_dictionary_mode");
+                dreq.mode = mode;
+            }
+            if (root.contains("allow_external_transfer")) {
+                if (!root["allow_external_transfer"].is_boolean()) return wire.error(400, "invalid_dictionary_request");
+                dreq.allow_external_transfer = root["allow_external_transfer"].get<bool>();
+            }
+            if (root.contains("approved_context") && !root["approved_context"].is_null()) {
+                if (!root["approved_context"].is_string()) return wire.error(400, "invalid_dictionary_request");
+                std::string ctx = root["approved_context"].get<std::string>();
+                bool ctx_utf8 = true;
+                const auto ctx_cps = DictionaryService::count_utf8_code_points(ctx, ctx_utf8);
+                if (!ctx_utf8) return wire.error(400, "invalid_utf8");
+                if (ctx_cps > max_dictionary_context_code_points) return wire.error(413, "context_too_long");
+                if (ctx_cps > 0) dreq.approved_context = std::move(ctx);
+            }
+        } catch (...) {
+            return wire.error(400, "invalid_dictionary_request");
+        }
+
+        const auto resp = addons.dictionary_service->lookup(dreq);
+        if (resp.status == "unsupported_language_pair") {
+            return wire.json(422, Json{
+                {"error", "unsupported_language_pair"},
+                {"mode", resp.mode},
+                {"source_lang", resp.source_lang},
+                {"target_lang", resp.target_lang},
+                {"source_id", resp.source_id},
+                {"source_version", resp.source_version},
+                {"external_transfer", false},
+                {"privacy_policy", resp.privacy_policy},
+            }.dump());
+        }
+
+        Json entries = Json::array();
+        for (const auto& e : resp.entries) {
+            entries.push_back(Json{
+                {"headword", e.headword},
+                {"stressed", e.stressed},
+                {"lemma", e.lemma},
+                {"pos", e.pos},
+                {"definition", e.definition},
+                {"translation", e.translation},
+                {"example", e.example},
+                {"source_lang", e.source_lang},
+                {"target_lang", e.target_lang},
+                {"source_id", e.source_id},
+                {"source_name", e.source_name},
+                {"license", e.license},
+            });
+        }
+        return wire.json(200, Json{
+            {"mode", resp.mode},
+            {"status", resp.status},
+            {"query", resp.query},
+            {"normalized_query", resp.normalized_query},
+            {"source_lang", resp.source_lang},
+            {"target_lang", resp.target_lang},
+            {"source_id", resp.source_id},
+            {"source_version", resp.source_version},
+            {"external_transfer", resp.external_transfer},
+            {"privacy_policy", resp.privacy_policy},
+            {"context_used", resp.context_used},
+            {"owner_scope", caller.id},
+            {"translation", resp.translation},
+            {"entries", std::move(entries)},
+        }.dump());
     }
 
     void search_request(const Request& request, const Connection& wire, const std::string& owner_id) {
@@ -1513,6 +1641,7 @@ struct GatewayState {
         if (path == "/v1/opds" || path == "/v1/opds/" || path == "/v1/opds/catalog.xml") {
             std::size_t page = 1;
             std::size_t page_size = OpdsCatalog::kDefaultPageSize;
+            std::string_view rev;
             std::size_t pos = 0;
             while (pos < query.size()) {
                 const auto amp = query.find('&', pos);
@@ -1532,12 +1661,21 @@ struct GatewayState {
                             if (parsed > OpdsCatalog::kMaxPageSize) return wire.error(400, "invalid_opds_query");
                             page_size = parsed;
                         }
+                    } else if (k == "rev") {
+                        if (v.size() != 16) return wire.error(400, "invalid_opds_query");
+                        for (char c : v) {
+                            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                                return wire.error(400, "invalid_opds_query");
+                        }
+                        rev = v;
                     }
                 }
                 if (amp == std::string_view::npos) break;
                 pos = amp + 1;
             }
-            const std::string xml = addons.opds_catalog->render_feed(page, page_size);
+            const auto maybe_xml = addons.opds_catalog->render_feed_revision(page, page_size, rev);
+            if (!maybe_xml) return wire.error(410, "opds_revision_expired");
+            const std::string& xml = *maybe_xml;
             std::string header = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
                                  "Content-Type: application/atom+xml;profile=opds-catalog;kind=acquisition;charset=utf-8\r\n"
                                  "Content-Length: " + std::to_string(xml.size()) + "\r\n\r\n";
@@ -1566,9 +1704,8 @@ struct GatewayState {
             }
             if (action == "download") {
                 const auto info = addons.opds_catalog->resolve_download(book_id);
-                if (!info) return wire.error(404, "not_found");
-                std::ifstream in(info->full_path, std::ios::binary);
-                if (!in) return wire.error(404, "not_found");
+                if (!info || !info->open_fd || *info->open_fd < 0) return wire.error(404, "not_found");
+                const int fd = *info->open_fd;
                 std::string header = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
                                      "Content-Type: application/epub+zip\r\n"
                                      "Content-Length: " + std::to_string(info->file_size) + "\r\n"
@@ -1578,12 +1715,12 @@ struct GatewayState {
                 std::array<char, 65536> buf{};
                 std::uint64_t remaining = info->file_size;
                 while (remaining > 0 && !stopped.load(std::memory_order_acquire)) {
-                    const auto want = static_cast<std::streamsize>(std::min<std::uint64_t>(buf.size(), remaining));
-                    in.read(buf.data(), want);
-                    const auto got = static_cast<std::size_t>(in.gcount());
-                    if (got == 0) break;
-                    if (!wire.write({buf.data(), got}, false)) break;
-                    remaining -= got;
+                    const auto want = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), remaining));
+                    const ssize_t got = ::read(fd, buf.data(), want);
+                    if (got < 0 && errno == EINTR) continue;
+                    if (got <= 0) break;
+                    if (!wire.write({buf.data(), static_cast<std::size_t>(got)}, false)) break;
+                    remaining -= static_cast<std::uint64_t>(got);
                 }
                 return;
             }
@@ -2634,6 +2771,9 @@ struct GatewayState {
             if (!authed) return wire.error(401, "unauthorized", "WWW-Authenticate: Bearer\r\n");
             caller = std::move(*authed);
         }
+        if (request.path == "/v1/dictionary" || request.path.starts_with("/v1/dictionary/")) {
+            return dictionary_request(request, wire, caller);
+        }
         if (request.path == "/v1/search" || request.path.starts_with("/v1/search/")) {
             return search_request(request, wire, caller.id);
         }
@@ -2672,9 +2812,11 @@ struct GatewayState {
                             {"backend",selected.backend()},{"device",bounded_device_label(selected.device())},
                             {"channels",1},{"format","pcm_s16le"}};
                 if (selected.supports_prepared_text()) descriptor["textModes"]={prepared_text_mode};
-                const auto offline_gran = parse_timing_granularity(selected.offline_timing_granularity())
+                const auto timing_gran = parse_timing_granularity(
+                    is_live ? selected.live_timing_granularity() : selected.offline_timing_granularity())
                     .value_or(TimingGranularity::block);
-                descriptor["timing"] = to_json(default_timing_capability(is_live, offline_gran));
+                descriptor["timing"] = to_json(default_timing_capability(
+                    is_live, timing_gran, is_live ? kLiveTimingWireFormat : std::string_view{}));
                 descriptor["narrationControls"] = narration_controls_descriptor(selected, is_live);
 #ifdef HOLOS_OGG_OPUS
                 if (selected.rate() == 24000 || selected.rate() == 48000) {
@@ -2707,6 +2849,45 @@ struct GatewayState {
                     {"catalog", "/v1/opds/catalog.xml"},
                     {"mediaType", "application/atom+xml;profile=opds-catalog;kind=acquisition"},
                     {"readOnly", true}
+                };
+            }
+            if (addons.dictionary_service) {
+                Json sources = Json::array();
+                for (const auto& s : addons.dictionary_service->sources()) {
+                    sources.push_back(Json{
+                        {"id", s.id},
+                        {"name", s.name},
+                        {"sourceLang", s.source_lang},
+                        {"targetLang", s.target_lang},
+                        {"modes", s.modes},
+                        {"license", s.license},
+                        {"attribution", s.attribution},
+                        {"version", s.version},
+                        {"entryCount", s.entry_count},
+                        {"localOnly", s.local_only},
+                    });
+                }
+                Json pairs = Json::array();
+                for (const auto& lp : addons.dictionary_service->language_pairs()) {
+                    pairs.push_back(Json{
+                        {"source", lp.source},
+                        {"target", lp.target},
+                        {"modes", lp.modes},
+                    });
+                }
+                result["dictionary"] = Json{
+                    {"version", 1},
+                    {"endpoint", "/v1/dictionary/lookup"},
+                    {"modes", {"lookup", "translate"}},
+                    {"ownerScope", caller.id},
+                    {"sourceId", addons.dictionary_service->source_id()},
+                    {"sourceVersion", addons.dictionary_service->source_version()},
+                    {"sources", std::move(sources)},
+                    {"languagePairs", std::move(pairs)},
+                    {"externalTransfer", false},
+                    {"maxTextCodePoints", max_dictionary_text_code_points},
+                    {"maxContextCodePoints", max_dictionary_context_code_points},
+                    {"privacyPolicy", dictionary_privacy_policy},
                 };
             }
             if (addons.search_store) {
@@ -2749,26 +2930,43 @@ struct GatewayState {
                     if (std::find(models.begin(), models.end(), mid) == models.end())
                         models.push_back(mid);
                 }
+                auto supports_opus_rate = [](int rate) -> bool {
+#ifdef HOLOS_OGG_OPUS
+                    return rate == 24000 || rate == 48000;
+#else
+                    (void)rate;
+                    return false;
+#endif
+                };
+                auto formats_for_rate = [&](int rate) -> Json {
+                    Json fmts = Json::array({"wav", "pcm"});
+                    if (supports_opus_rate(rate)) fmts.push_back("opus");
+                    return fmts;
+                };
                 Json voices = Json::array({std::string(active_live->voice())});
                 Json aliases = Json::object({{"alloy", std::string(active_live->voice())}});
+                Json voice_formats = Json::object({{std::string(active_live->voice()), formats_for_rate(active_live->rate())}});
+                bool all_voices_support_opus = supports_opus_rate(active_live->rate());
                 for (const auto& alt : adaptive_live) {
                     const std::string vid(alt->voice());
                     if (std::find(voices.begin(), voices.end(), vid) == voices.end())
                         voices.push_back(vid);
+                    if (!voice_formats.contains(vid)) {
+                        voice_formats[vid] = formats_for_rate(alt->rate());
+                        if (!supports_opus_rate(alt->rate())) all_voices_support_opus = false;
+                    }
                     if (vid == "holos-uk-f2")
                         aliases["nova"] = vid;
                 }
                 Json formats = Json::array({"wav", "pcm"});
-#ifdef HOLOS_OGG_OPUS
-                if (active_live->rate() == 24000 || active_live->rate() == 48000)
-                    formats.push_back("opus");
-#endif
+                if (all_voices_support_opus) formats.push_back("opus");
                 result["openaiSpeechAdapter"] = {
                     {"version", 1},
                     {"endpoint", "/v1/audio/speech"},
                     {"models", std::move(models)},
                     {"voices", std::move(voices)},
                     {"voiceAliases", std::move(aliases)},
+                    {"voiceFormats", std::move(voice_formats)},
                     {"responseFormats", std::move(formats)},
                     {"defaultFormat", "wav"},
                     {"speedRange", {0.5, 2.5}},
@@ -2955,6 +3153,7 @@ struct GatewayState {
         catch (const UnsupportedNarrationControlsVersion&) { return wire.error(400,"unsupported_narration_controls_version"); }
         catch (const UnsupportedNarrationControl&) { return wire.error(400,"unsupported_narration_control"); }
         catch (const InvalidNarrationControl&) { return wire.error(400,"invalid_narration_control"); }
+        catch (const UnsupportedLiveTimingVersion&) { return wire.error(400,"unsupported_live_timing_version"); }
         catch (...) { return wire.error(400,"invalid_synthesis_request"); }
         const auto accepted_at = timings ? clock_type::now() : clock_type::time_point{};
         if (running.test_and_set(std::memory_order_acquire)) {
@@ -2988,6 +3187,15 @@ struct GatewayState {
         const auto synth_started_at = timings ? clock_type::now() : clock_type::time_point{};
         std::optional<clock_type::time_point> first_pcm_at;
         std::uint64_t pcm_frames = 0;
+        std::uint64_t speech_frames = 0;
+        std::uint64_t break_frames = 0;
+        bool in_break = false;
+        const auto live_gran = parse_timing_granularity(parsed->engine->live_timing_granularity())
+            .value_or(TimingGranularity::block);
+        const std::string_view live_text_units = parsed->prepared ? "utf16_prepared" : "utf16_original";
+        std::size_t emitted_span_count = 0;
+        std::uint64_t last_span_end_frame = 0;
+        std::vector<TimingSpan> pending_spans;
         bool started = false, failed = false, write_failed = false;
         const auto write_chunk = [&](const char* data, std::size_t len) -> bool {
             if (len == 0) return true;
@@ -3001,6 +3209,44 @@ struct GatewayState {
             chunk.insert(chunk.end(), {'\r','\n'});
             return wire.write({chunk.data(), chunk.size()});
         };
+        const auto write_framed = [&](std::uint8_t frame_type, const char* data, std::size_t len) -> bool {
+            if (len > 0xFFFFFFFFu) return false;
+            std::vector<char> frame;
+            frame.reserve(5 + len);
+            frame.push_back(static_cast<char>(frame_type));
+            frame.push_back(static_cast<char>((len >> 24) & 0xFFu));
+            frame.push_back(static_cast<char>((len >> 16) & 0xFFu));
+            frame.push_back(static_cast<char>((len >> 8) & 0xFFu));
+            frame.push_back(static_cast<char>(len & 0xFFu));
+            if (len > 0) frame.insert(frame.end(), data, data + len);
+            return write_chunk(frame.data(), frame.size());
+        };
+        const auto emit_timing_span_frame = [&](const TimingSpan& sp) -> bool {
+            if (sp.utf16_end <= sp.utf16_start || sp.end_frame <= sp.start_frame || sp.start_frame < last_span_end_frame) {
+                return true;
+            }
+            const auto payload = live_timing_span_json(
+                live_gran, live_text_units, static_cast<unsigned>(parsed->engine->rate()),
+                sp.utf16_start, sp.utf16_end, sp.start_frame, sp.end_frame).dump();
+            if (!write_framed(kLiveFrameTimingSpan, payload.data(), payload.size())) {
+                write_failed = true;
+                failed = true;
+                return false;
+            }
+            last_span_end_frame = sp.end_frame;
+            ++emitted_span_count;
+            return true;
+        };
+        const auto flush_pending_spans = [&]() -> bool {
+            for (const auto& sp : pending_spans) {
+                if (!emit_timing_span_frame(sp)) {
+                    pending_spans.clear();
+                    return false;
+                }
+            }
+            pending_spans.clear();
+            return true;
+        };
 #ifdef HOLOS_OGG_OPUS
         std::unique_ptr<OggOpusStreamEncoder> opus_encoder;
         if (parsed->ogg_opus) {
@@ -3008,7 +3254,10 @@ struct GatewayState {
                 parsed->engine->rate(),
                 [&](std::span<const std::uint8_t> page) {
                     if (failed) return false;
-                    if (!write_chunk(reinterpret_cast<const char*>(page.data()), page.size())) {
+                    const bool ok = parsed->live_timing
+                        ? write_framed(kLiveFrameAudio, reinterpret_cast<const char*>(page.data()), page.size())
+                        : write_chunk(reinterpret_cast<const char*>(page.data()), page.size());
+                    if (!ok) {
                         write_failed = true;
                         failed = true;
                         return false;
@@ -3023,6 +3272,8 @@ struct GatewayState {
                     failed = true;
                     return false;
                 }
+                if (in_break) break_frames += samples.size();
+                else speech_frames += samples.size();
                 if (timings) {
                     if (!first_pcm_at) first_pcm_at = clock_type::now();
                     pcm_frames += samples.size();
@@ -3030,7 +3281,15 @@ struct GatewayState {
                 if (!started) {
                     started = true;
                     std::string header(pcm_header);
-                    if (parsed->ogg_opus) {
+                    if (parsed->live_timing) {
+                        header.replace(header.find("audio/pcm"), 9, std::string(kLiveTimedMediaType));
+                        if (parsed->ogg_opus) {
+                            header.replace(header.find("pcm_s16le"), 9, "ogg_opus");
+                        }
+                        header.insert(header.size()-2,"X-Holos-Timing-Version: "+std::to_string(kLiveTimingVersion)+"\r\n");
+                        header.insert(header.size()-2,"X-Holos-Timing-Granularity: "+std::string(to_string(live_gran))+"\r\n");
+                        header.insert(header.size()-2,"X-Holos-Timing-Text-Units: "+std::string(live_text_units)+"\r\n");
+                    } else if (parsed->ogg_opus) {
                         header.replace(header.find("audio/pcm"), 9, "audio/ogg; codecs=opus");
                         header.replace(header.find("pcm_s16le"), 9, "ogg_opus");
                     }
@@ -3045,6 +3304,7 @@ struct GatewayState {
                     if (parsed->narration_control.active)
                         header.insert(header.size()-2,"X-Holos-Narration-Controls-Recipe: "+live_narration_control_recipe(parsed->narration_control)+"\r\n");
                     if (!wire.write(header)) { write_failed = true; failed = true; return false; }
+                    if (parsed->live_timing && !flush_pending_spans()) return false;
                 }
 #ifdef HOLOS_OGG_OPUS
                 if (opus_encoder) {
@@ -3059,11 +3319,22 @@ struct GatewayState {
                     pcm_bytes.push_back(static_cast<char>(word & 255));
                     pcm_bytes.push_back(static_cast<char>(word >> 8));
                 }
-                if (!write_chunk(pcm_bytes.data(), pcm_bytes.size())) {
+                const bool ok = parsed->live_timing
+                    ? write_framed(kLiveFrameAudio, pcm_bytes.data(), pcm_bytes.size())
+                    : write_chunk(pcm_bytes.data(), pcm_bytes.size());
+                if (!ok) {
                     write_failed = true;
                     failed = true;
                 }
                 return !failed;
+            },
+            [&](TimingSpan sp) {
+                if (!parsed->live_timing || failed || live_gran == TimingGranularity::block) return;
+                if (!started) {
+                    pending_spans.push_back(sp);
+                } else {
+                    emit_timing_span_frame(sp);
+                }
             });
         EngineResult result = EngineResult::failed;
         try {
@@ -3073,6 +3344,7 @@ struct GatewayState {
                 if (result == EngineResult::completed && started && !failed &&
                     parsed->narration_control.active && parsed->narration_control.has_break_ms &&
                     parsed->narration_control.break_ms > 0) {
+                    in_break = true;
                     if (!emit_narration_break(parsed->narration_control.break_ms, parsed->engine->rate(),
                                               [&](auto pcm) { return sink.send(pcm); },
                                               [&] { return sink.cancelled(); })) {
@@ -3143,6 +3415,27 @@ struct GatewayState {
                 return;
             }
 #endif
+            if (parsed->live_timing) {
+                if (!flush_pending_spans()) {
+                    record_play(TimingOutcome::delivery_failed,
+                                TimingSynthesisStatus::succeeded,
+                                TimingDeliveryStatus::failed);
+                    return;
+                }
+                std::optional<std::uint16_t> opus_pre_skip;
+#ifdef HOLOS_OGG_OPUS
+                if (opus_encoder) opus_pre_skip = opus_encoder->pre_skip_48k();
+#endif
+                const auto end_payload = live_timing_end_json(
+                    live_gran, live_text_units, static_cast<unsigned>(parsed->engine->rate()),
+                    speech_frames, break_frames, emitted_span_count, opus_pre_skip).dump();
+                if (!write_framed(kLiveFrameTimingEnd, end_payload.data(), end_payload.size())) {
+                    record_play(TimingOutcome::delivery_failed,
+                                TimingSynthesisStatus::succeeded,
+                                TimingDeliveryStatus::failed);
+                    return;
+                }
+            }
             if (wire.cancelled() || !wire.write("0\r\n\r\n")) {
                 record_play(TimingOutcome::delivery_failed,
                             TimingSynthesisStatus::succeeded,
@@ -3279,6 +3572,8 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
         throw std::invalid_argument("optional jobs require auth");
     if (!state_->owners && state_->addons.search_store)
         throw std::invalid_argument("search store requires auth");
+    if (!state_->owners && state_->addons.dictionary_service)
+        throw std::invalid_argument("dictionary service requires auth");
     if (state_->addons.timing_diagnostics) state_->timings = std::make_shared<TimingDiagnostics>();
     ProfileGeneration initial_profile;
     initial_profile.profile_id = state_->addons.profile_id.empty()

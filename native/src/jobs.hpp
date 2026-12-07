@@ -343,59 +343,61 @@ private:
                                             [&](auto pcm){return sink.send(pcm);});
                     } else
 #endif
-                    std::string prev_voice_key;
-                    unsigned prev_break_ms = 0;
-                    bool prev_emitted = false;
-                    constexpr unsigned kVoiceTransitionPauseMs = 135;
-                    for (std::size_t si = 0; si < block.segments.size(); ++si) {
-                        const auto& segment = block.segments[si];
-                        if (job->cancel) { complete = false; break; }
-                        if (!segment.engine || segment.engine->rate()!=job->rate)
-                            throw std::logic_error("incompatible segment engine");
-                        if (segment.engine->offline_timing_granularity() != "sentence") {
-                            all_segments_sentence = false;
-                        }
-                        std::string cur_voice_key(segment.engine->voice());
-                        cur_voice_key.push_back('|');
-                        cur_voice_key.append(segment.engine->recipe());
-                        if (prev_emitted && cur_voice_key != prev_voice_key && prev_break_ms < kVoiceTransitionPauseMs) {
-                            const unsigned transition_ms = kVoiceTransitionPauseMs - prev_break_ms;
-                            if (!emit_narration_break(transition_ms, job->rate,
-                                                      [&](auto pcm) { return sink.send(pcm); },
-                                                      [&] { return sink.cancelled(); })) {
+                    {
+                        std::string prev_voice_key;
+                        unsigned prev_break_ms = 0;
+                        bool prev_emitted = false;
+                        constexpr unsigned kVoiceTransitionPauseMs = 135;
+                        for (std::size_t si = 0; si < block.segments.size(); ++si) {
+                            const auto& segment = block.segments[si];
+                            if (job->cancel) { complete = false; break; }
+                            if (!segment.engine || segment.engine->rate()!=job->rate)
+                                throw std::logic_error("incompatible segment engine");
+                            if (segment.engine->offline_timing_granularity() != "sentence") {
+                                all_segments_sentence = false;
+                            }
+                            std::string cur_voice_key(segment.engine->voice());
+                            cur_voice_key.push_back('|');
+                            cur_voice_key.append(segment.engine->recipe());
+                            if (prev_emitted && cur_voice_key != prev_voice_key && prev_break_ms < kVoiceTransitionPauseMs) {
+                                const unsigned transition_ms = kVoiceTransitionPauseMs - prev_break_ms;
+                                if (!emit_narration_break(transition_ms, job->rate,
+                                                          [&](auto pcm) { return sink.send(pcm); },
+                                                          [&] { return sink.cancelled(); })) {
+                                    complete = false;
+                                    break;
+                                }
+                            }
+                            seg_start_frame = (job->pcm_bytes - block_start) / 2;
+                            const auto before=job->pcm_bytes;
+                            const float seg_speed = segment.control.has_rate
+                                ? effective_narration_speed(job->speed, segment.control)
+                                : speed;
+                            const auto result = job->prepared ? segment.engine->synthesize_prepared(segment.text,seg_speed,sink)
+                                                              : segment.engine->synthesize(segment.text,seg_speed,sink);
+                            if (result != EngineResult::completed) {
                                 complete = false;
                                 break;
                             }
-                        }
-                        seg_start_frame = (job->pcm_bytes - block_start) / 2;
-                        const auto before=job->pcm_bytes;
-                        const float seg_speed = segment.control.has_rate
-                            ? effective_narration_speed(job->speed, segment.control)
-                            : speed;
-                        const auto result = job->prepared ? segment.engine->synthesize_prepared(segment.text,seg_speed,sink)
-                                                          : segment.engine->synthesize(segment.text,seg_speed,sink);
-                        if (result != EngineResult::completed) {
-                            complete = false;
-                            break;
-                        }
-                        if ((!job->voice_plan.empty() || job->flashsr) && job->pcm_bytes==before) {
-                            failure = "no_speech";
-                            complete = false;
-                            break;
-                        }
-                        prev_emitted = (job->pcm_bytes > before);
-                        prev_voice_key = std::move(cur_voice_key);
-                        prev_break_ms = 0;
-                        if (segment.control.has_break_ms && segment.control.break_ms > 0 && prev_emitted) {
-                            prev_break_ms = segment.control.break_ms;
-                            if (!emit_narration_break(segment.control.break_ms, job->rate,
-                                                      [&](auto pcm) { return sink.send(pcm); },
-                                                      [&] { return sink.cancelled(); })) {
+                            if ((!job->voice_plan.empty() || job->flashsr) && job->pcm_bytes==before) {
+                                failure = "no_speech";
                                 complete = false;
                                 break;
                             }
+                            prev_emitted = (job->pcm_bytes > before);
+                            prev_voice_key = std::move(cur_voice_key);
+                            prev_break_ms = 0;
+                            if (segment.control.has_break_ms && segment.control.break_ms > 0 && prev_emitted) {
+                                prev_break_ms = segment.control.break_ms;
+                                if (!emit_narration_break(segment.control.break_ms, job->rate,
+                                                          [&](auto pcm) { return sink.send(pcm); },
+                                                          [&] { return sink.cancelled(); })) {
+                                    complete = false;
+                                    break;
+                                }
+                            }
+                            block_utf16_offset += utf16_len_of_utf8(segment.text) + 1;
                         }
-                        block_utf16_offset += utf16_len_of_utf8(segment.text) + 1;
                     }
                     if (!complete || job->cancel) break;
                     if (job->pcm_bytes == block_start) {

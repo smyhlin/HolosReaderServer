@@ -99,6 +99,7 @@ private:
     std::optional<OpdsBookMeta> find_book(std::string_view book_id) const;
 
     std::filesystem::path root_;
+    std::string instance_nonce_;
     mutable std::mutex cache_mutex_;
     mutable std::unordered_map<std::string, CachedEntry> meta_cache_;
     mutable std::deque<FeedSnapshot> snapshots_;

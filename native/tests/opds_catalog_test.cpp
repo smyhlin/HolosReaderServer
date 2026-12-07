@@ -520,6 +520,24 @@ int main() {
         require(fp2->find("rel=\"next\"") != std::string::npos, "S87 page 3 still linked");
         require(!cat87.render_feed_revision(2, 20, "0000000000000000").has_value(), "S87 unknown rev rejected");
 
+        // S107: Recreating OpdsCatalog (restart) with the same book count must NEVER reuse a pre-restart rev token
+        {
+            holos::OpdsCatalog cat107_before(tmp87);
+            const std::string before_p1 = cat107_before.render_feed(1, 20);
+            const std::string before_rev = extract_between(before_p1, "&amp;rev=", "\"", before_p1.find("rel=\"next\""));
+            require(before_rev.size() == 16, "S107 pre-restart rev present");
+
+            holos::OpdsCatalog cat107_after(tmp87);
+            const std::string after_p1 = cat107_after.render_feed(1, 20);
+            const std::string after_rev = extract_between(after_p1, "&amp;rev=", "\"", after_p1.find("rel=\"next\""));
+            require(after_rev.size() == 16, "S107 post-restart rev present");
+            require(before_rev != after_rev, "S107 restarted catalog must generate distinct rev token");
+            require(!cat107_after.render_feed_revision(2, 20, before_rev).has_value(),
+                    "S107 pre-restart rev stays expired (410) even after fresh page 1 visit");
+            require(cat107_after.render_feed_revision(2, 20, after_rev).has_value(),
+                    "S107 post-restart rev remains usable");
+        }
+
         // S81: 501-book library exposes all 501 books across pages
         const auto tmp81 = std::filesystem::temp_directory_path() / ("holos-opds-s81-" + std::to_string(::getpid()));
         std::filesystem::remove_all(tmp81);

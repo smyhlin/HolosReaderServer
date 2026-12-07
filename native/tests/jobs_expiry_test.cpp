@@ -276,9 +276,11 @@ void run_s79_named_owner_timing_generation() {
     {
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (std::chrono::steady_clock::now() < deadline) {
-            std::lock_guard lock(jobs.mutex);
-            auto job = jobs.lookup("owner-alice", job_id);
-            if (job && job->state == "ready") break;
+            {
+                std::lock_guard lock(jobs.mutex);
+                auto job = jobs.lookup("owner-alice", job_id);
+                if (job && job->state == "ready") break;
+            }
             std::this_thread::sleep_for(2ms);
         }
     }

@@ -17,6 +17,10 @@ inline constexpr std::size_t sync_max_events_per_batch = 64;
 inline constexpr std::size_t sync_max_request_bytes = 262144;
 inline constexpr std::size_t sync_max_payload_bytes = 32768;
 inline constexpr std::size_t sync_max_pull_limit = 256;
+// Bounded pull response budget (384 KiB) kept comfortably below Reader's 512 KiB HTTP ceiling (#74).
+inline constexpr std::size_t sync_max_pull_response_bytes = 393216;
+// Generous safety cap for persisted sync history snapshots (64 MiB, #93).
+inline constexpr std::size_t sync_max_snapshot_bytes = 64u * 1024u * 1024u;
 
 bool valid_sync_owner_id(std::string_view id) noexcept;
 
@@ -41,7 +45,11 @@ public:
 
     SyncResponse status(std::string_view owner_id = default_sync_owner_id);
     SyncResponse push_events(std::string_view owner_id, std::string_view request_body);
-    SyncResponse pull_events(std::string_view owner_id, std::uint64_t since_seq, std::size_t limit = 100);
+    SyncResponse pull_events(
+        std::string_view owner_id,
+        std::uint64_t since_seq,
+        std::size_t limit = 100,
+        std::size_t max_response_bytes = sync_max_pull_response_bytes);
 
 private:
     struct OwnerLog;

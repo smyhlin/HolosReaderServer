@@ -86,10 +86,26 @@ bool has_combining_acute(std::string_view s) {
 }
 
 std::string lowercase_preserving_stress(std::string_view raw) {
+    // S99: Strip surrounding quotes/punctuation while preserving explicit combining acute stress (U+0301).
     std::string norm_apos = DictionaryService::normalize_apostrophes(trim_ascii(raw));
     icu::UnicodeString us = utf8_to_unicode(norm_apos);
     us.toLower(icu::Locale::getRoot());
-    return unicode_to_utf8(us);
+    int32_t start = 0;
+    while (start < us.length()) {
+        const UChar32 cp = us.char32At(start);
+        if (u_isalpha(cp) || cp == static_cast<UChar32>(kCombiningAcute)) break;
+        start += U16_LENGTH(cp);
+    }
+    int32_t end = us.length();
+    while (end > start) {
+        const UChar32 cp = us.char32At(end - 1);
+        const int32_t cp_len = U16_LENGTH(cp);
+        if (u_isalpha(cp) || cp == static_cast<UChar32>(kCombiningAcute)) break;
+        end -= cp_len;
+    }
+    icu::UnicodeString trimmed;
+    us.extractBetween(start, end, trimmed);
+    return unicode_to_utf8(trimmed);
 }
 
 bool ends_with_u32(const std::u32string& word, const std::u32string& suffix) {
@@ -655,7 +671,8 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
     resp.source_version = source_version_;
     resp.external_transfer = false;
     resp.privacy_policy = std::string(dictionary_privacy_policy);
-    resp.context_used = request.approved_context.has_value() && !trim_ascii(*request.approved_context).empty();
+    // S78: Built-in pack lookup does not consume approved_context; report context_used=false truthfully.
+    resp.context_used = false;
 
     // Select matching packs for (src, tgt, mode)
     std::vector<const Pack*> matching_packs;
@@ -687,17 +704,38 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
     std::vector<DictionaryEntry> matched;
     std::unordered_set<std::string> seen;
 
-    for (const auto& cand : candidates) {
-        for (const Pack* pack : matching_packs) {
-            auto it = pack->index.find(cand);
-            if (it == pack->index.end()) continue;
-            for (const auto& entry : it->second) {
-                const std::string key = entry.source_id + "|" + entry.lemma + "|" +
-                                        entry.stressed + "|" + entry.pos + "|" + entry.definition;
-                if (seen.insert(key).second) {
-                    matched.push_back(entry);
+    auto collect_from_packs = [&](const std::vector<const Pack*>& packs_to_search) {
+        for (const auto& cand : candidates) {
+            for (const Pack* pack : packs_to_search) {
+                auto it = pack->index.find(cand);
+                if (it == pack->index.end()) continue;
+                for (const auto& entry : it->second) {
+                    // S96: Translate mode requires an actual non-empty translation, not definition-only rows.
+                    if (mode == "translate" && trim_ascii(entry.translation).empty()) continue;
+                    // S77: Preserve distinct translations when rows share a definition.
+                    const std::string key = entry.source_id + "|" + entry.lemma + "|" +
+                                            entry.stressed + "|" + entry.pos + "|" +
+                                            entry.definition + "|" + entry.translation;
+                    if (seen.insert(key).second) {
+                        matched.push_back(entry);
+                    }
                 }
             }
+        }
+    };
+
+    collect_from_packs(matching_packs);
+
+    // S88: When a monolingual pack misses in lookup mode, fall back to bilingual packs with the same source_lang.
+    if (matched.empty() && mode == "lookup" && src == tgt) {
+        std::vector<const Pack*> bilingual_fallback;
+        for (const auto& pack : packs_) {
+            if (pack.info.source_lang == src && pack.info.target_lang != tgt) {
+                bilingual_fallback.push_back(&pack);
+            }
+        }
+        if (!bilingual_fallback.empty()) {
+            collect_from_packs(bilingual_fallback);
         }
     }
 

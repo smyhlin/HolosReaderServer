@@ -219,6 +219,53 @@ int main() {
         gw.stop(); srv.join();
     }
 
+
+    // S89: Mixed-rate catalog (24 kHz primary + 44.1 kHz alternate) advertises per-voice voiceFormats and conservative responseFormats
+    {
+        class RateEngine final : public holos::Engine {
+            int rate_;
+            std::string voice_;
+        public:
+            RateEngine(int r, std::string v) : rate_(r), voice_(std::move(v)) {}
+            std::string_view backend() const noexcept override { return "test"; }
+            std::string_view model_id() const noexcept override { return "test-model"; }
+            bool supports_prepared_text() const noexcept override { return true; }
+            std::string_view voice() const noexcept override { return voice_; }
+            std::string_view recipe() const noexcept override { return voice_; }
+            int rate() const noexcept override { return rate_; }
+            holos::EngineResult synthesize(std::string_view, float, holos::PcmSink& sink) override {
+                std::array<std::int16_t, 480> pcm{};
+                return sink.send(pcm) ? holos::EngineResult::completed : holos::EngineResult::cancelled;
+            }
+        };
+        auto primary24 = std::make_shared<RateEngine>(24000, "holos-uk-f1");
+        auto alt441 = std::make_shared<RateEngine>(44100, "supertonic-3-f1");
+        holos::AudioAddonEngines mixed_addons;
+        mixed_addons.openai_speech_adapter = true;
+        holos::AdaptiveEngines mixed_adapt; mixed_adapt.live = {alt441}; holos::Gateway mixed_gw("127.0.0.1", 0, token, primary24, {}, std::move(mixed_adapt), std::move(mixed_addons));
+        std::thread mixed_worker([&] { mixed_gw.serve(); });
+        auto rc = send_request(mixed_gw.port(), "GET", "/v1/capabilities", "", auth);
+        CHECK(rc.status == 200);
+        const auto cap = nlohmann::json::parse(rc.body).at("openaiSpeechAdapter");
+        const auto& flat = cap.at("responseFormats");
+        CHECK(std::find(flat.begin(), flat.end(), "opus") == flat.end());
+        const auto& vf = cap.at("voiceFormats");
+        const auto& vf_alt = vf.at("supertonic-3-f1");
+        CHECK(std::find(vf_alt.begin(), vf_alt.end(), "opus") == vf_alt.end());
+#ifdef HOLOS_OGG_OPUS
+        const auto& vf_prim = vf.at("holos-uk-f1");
+        CHECK(std::find(vf_prim.begin(), vf_prim.end(), "opus") != vf_prim.end());
+        auto ro_ok = send_request(mixed_gw.port(), "POST", "/v1/audio/speech",
+            R"({"model":"tts-1","voice":"holos-uk-f1","input":"Привіт","response_format":"opus"})", auth);
+        CHECK(ro_ok.status == 200);
+        auto ro_bad = send_request(mixed_gw.port(), "POST", "/v1/audio/speech",
+            R"({"model":"tts-1","voice":"supertonic-3-f1","input":"Привіт","response_format":"opus"})", auth);
+        CHECK(ro_bad.status == 400);
+#endif
+        mixed_gw.stop();
+        mixed_worker.join();
+    }
+
     std::cout << "openai_speech_adapter_contract: ALL_PASSED\n";
     return 0;
 }

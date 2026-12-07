@@ -343,6 +343,10 @@ private:
                                             [&](auto pcm){return sink.send(pcm);});
                     } else
 #endif
+                    std::string prev_voice_key;
+                    unsigned prev_break_ms = 0;
+                    bool prev_emitted = false;
+                    constexpr unsigned kVoiceTransitionPauseMs = 135;
                     for (std::size_t si = 0; si < block.segments.size(); ++si) {
                         const auto& segment = block.segments[si];
                         if (job->cancel) { complete = false; break; }
@@ -350,6 +354,18 @@ private:
                             throw std::logic_error("incompatible segment engine");
                         if (segment.engine->offline_timing_granularity() != "sentence") {
                             all_segments_sentence = false;
+                        }
+                        std::string cur_voice_key(segment.engine->voice());
+                        cur_voice_key.push_back('|');
+                        cur_voice_key.append(segment.engine->recipe());
+                        if (prev_emitted && cur_voice_key != prev_voice_key && prev_break_ms < kVoiceTransitionPauseMs) {
+                            const unsigned transition_ms = kVoiceTransitionPauseMs - prev_break_ms;
+                            if (!emit_narration_break(transition_ms, job->rate,
+                                                      [&](auto pcm) { return sink.send(pcm); },
+                                                      [&] { return sink.cancelled(); })) {
+                                complete = false;
+                                break;
+                            }
                         }
                         seg_start_frame = (job->pcm_bytes - block_start) / 2;
                         const auto before=job->pcm_bytes;
@@ -367,7 +383,11 @@ private:
                             complete = false;
                             break;
                         }
-                        if (segment.control.has_break_ms && segment.control.break_ms > 0 && job->pcm_bytes > before) {
+                        prev_emitted = (job->pcm_bytes > before);
+                        prev_voice_key = std::move(cur_voice_key);
+                        prev_break_ms = 0;
+                        if (segment.control.has_break_ms && segment.control.break_ms > 0 && prev_emitted) {
+                            prev_break_ms = segment.control.break_ms;
                             if (!emit_narration_break(segment.control.break_ms, job->rate,
                                                       [&](auto pcm) { return sink.send(pcm); },
                                                       [&] { return sink.cancelled(); })) {

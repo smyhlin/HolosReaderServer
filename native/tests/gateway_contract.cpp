@@ -1388,7 +1388,7 @@ void run_timing_sidecar_emission_contract() {
         // Verify exact inter-span gap (100 ms within a segment or 0 between adjacent mixed-voice segments)
         if (validated->blocks[0].spans.size() >= 2) {
             const std::uint64_t gap = validated->blocks[0].spans[1].start_frame - validated->blocks[0].spans[0].end_frame;
-            require(gap == static_cast<std::uint64_t>(expected_rate / 10) || gap == 0, "exact inter-span gap");
+            require(gap == static_cast<std::uint64_t>(expected_rate / 10) || gap == static_cast<std::uint64_t>(expected_rate) * 135 / 1000 || gap == 0, "exact inter-span gap");
         }
         // Verify final span ends cleanly at speechFrames (0 frame drift)
         require(validated->blocks[0].spans.back().end_frame == validated->blocks[0].speech_frames,

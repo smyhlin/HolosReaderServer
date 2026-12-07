@@ -64,7 +64,7 @@ The server returns 202 with `id`, `requestSha256` and `recipe`. Retransmitting t
 
 `GET /v1/jobs/{id}` returns the state, `completedBlocks`, `totalBlocks`, `requestSha256`, `recipe` and the validated requested `speed`. Earlier gateways can serialize the speed after float32 inference rounding; do not confuse a backward-compatible speed check with the exact request digest check. For a batch it also returns `chapters`, an ordered array of `{id,ready}` entries. Check request identity and recipe before acting on status. Chapters become downloadable one at a time, even while the next chapter is rendering. A worker rotates jobs at chapter boundaries. Terminal states are `ready`, `failed` and `cancelled`.
 
-Download `chapter.wav`, `chapter.wav.idx` and `chapter.wav.ready` from `/v1/jobs/{id}/chapters/{chapterId}/`. The older one-chapter form serves these files directly under the job ID. Each reply carries `Content-Length` and lowercase hex `X-Holos-Content-SHA256` for its exact bytes. Read these from the same authenticated origin. Stage the triplet privately and verify each length and digest before parsing it. Reject recipe, request identity, sample rate, or block-coverage mismatches. Retry interrupted downloads from byte zero and defer publication until all files pass. Earlier valid local generations remain usable during retry.
+Download the audio artifact (`chapter.wav` by default, or `chapter.ogg` when negotiated with `config.audioFormat: "ogg_opus"`), `chapter.wav.idx`, `chapter.wav.ready`, and optional `chapter.wav.timing.v1.json` from `/v1/jobs/{id}/chapters/{chapterId}/`. The older one-chapter form serves these files directly under the job ID. Each reply carries `Content-Length` and lowercase hex `X-Holos-Content-SHA256` for its exact bytes. Read these from the same authenticated origin. Stage the triplet privately and verify each length and digest before parsing it. Reject recipe, request identity, sample rate, or block-coverage mismatches. Retry interrupted downloads from byte zero and defer publication until all files pass. Earlier valid local generations remain usable during retry.
 
 The WAV is canonical mono PCM16. The tab-separated index records original block ID, start sample and speech sample count. The 260 ms zero pause follows each block and is excluded from speech sample counts. Validate the staged triplet with `OfflineAudioCache.validate(file, expectedIds)`, hold the reader cache lease during publication, and publish the v2 ready marker last. Resolve the local chapter cache before any network request or local TTS bootstrap during playback. Seek and highlighting use the original IDs and offsets.
 
@@ -114,13 +114,26 @@ Run the same trusted gateway test with `HOLOS_TEST_HTTPS=ip` to exercise a liter
 See [Save Audio diagnostics](save-audio-diagnostics.md) for optional terminal failure codes and Reader-side troubleshooting.
 
 
-## Opt-in Ogg Opus live streaming (`audioFormat: "ogg_opus"`)
+## Opt-in Ogg Opus streaming & Save Audio (`audioFormat: "ogg_opus"`)
 
-When built with `libopus` and `libogg` (`HOLOS_ENABLE_OGG_OPUS=ON`), `GET /v1/capabilities` advertises `live.audioFormats: ["pcm_s16le", "ogg_opus"]` and `live.opusProfile` (live synthesis only; offline chapter Save remains canonical PCM16 WAV).
+When built with `libopus` and `libogg` (`HOLOS_ENABLE_OGG_OPUS=ON`) and an eligible engine rate (`24000` or `48000` Hz), `GET /v1/capabilities` advertises `audioFormats: ["pcm_s16le", "ogg_opus"]` and `opusProfile` separately on eligible `live` and `offline` descriptors. Builds without Opus or unsupported rates (such as 44.1 kHz native Supertonic) omit `"ogg_opus"` and return `422 {"error":"unsupported_audio_format"}`.
 
-- **Request**: `POST /v1/synthesize` accepts optional `"audioFormat": "pcm_s16le" | "ogg_opus"` (default `"pcm_s16le"`). Unsupported formats return `422 {"error":"unsupported_audio_format"}`.
+### Live playback (`POST /v1/synthesize`)
+- **Request**: Accepts optional `"audioFormat": "pcm_s16le" | "ogg_opus"` (default `"pcm_s16le"`).
 - **Response headers**: `Content-Type: audio/ogg; codecs=opus`, `X-Holos-Audio-Format: ogg_opus`, `X-Holos-Sample-Rate` (encoder input rate: `24000` or `48000` Hz), `X-Holos-Channels: 1`.
-- **Sample rates & presentation timeline (RFC 7845)**: `inputSampleRate` (`24000` or `48000` Hz) is the synthesizer PCM rate fed into the Opus encoder; decoded Opus presentation output is always `outputSampleRate: 48000` Hz mono. Presentation frame 0 starts after `OpusHead.pre_skip` (at 48 kHz), and the final EOS packet `granulepos` trims trailing encoder padding so `presented_frames_48k = final_granulepos - pre_skip` matches the exact source duration.
+
+### Offline Save Audio (`PUT /v1/jobs/{key}` / `POST /v1/jobs`)
+- **Default**: Omitting `config.audioFormat` (or sending `"pcm_s16le"`) produces canonical PCM16 `chapter.wav`.
+- **Compressed opt-in**: Send `"audioFormat": "ogg_opus"` inside `config`:
+  ```json
+  {
+    "config": {"recipe": "holos-fp32-speaker84-r4", "speed": 1.0, "audioFormat": "ogg_opus"},
+    "chapters": [{"id": 1, "blocks": [{"id": 1, "text": "Привіт!"}]}]
+  }
+  ```
+- **Idempotency & receipts**: The `202` submit receipt and `GET /v1/jobs/{id}` status echo `"audioFormat": "ogg_opus"`. Retransmitting identical bytes to the same key returns the existing generation; changing `audioFormat` for the same key returns `409`.
+- **Artifacts & manifest verification**: Compressed jobs serve `chapter.ogg`, `chapter.wav.idx`, `chapter.wav.ready`, and optional `chapter.wav.timing.v1.json`. `chapter.wav.ready` (v2) records `sampleRate`, `dataBytes`, `blockCount`, `audioFormat=ogg_opus`, `audioFile=chapter.ogg`, `audioBytes`, `audioSha256`, `indexBytes`, `indexSha256`, and `preSkip48k`. Clients verify `Content-Length` and `X-Holos-Content-SHA256` for each file against `chapter.wav.ready` before decoding.
+- **Sample rates & timeline (RFC 7845)**: Encoded Opus presentation runs at mono `48000` Hz with `preSkip48k` stripped and trailing padding trimmed at the EOS `granulepos` (`presented_frames_48k = final_granulepos - preSkip48k`). Both `chapter.wav.idx` and `chapter.wav.timing.v1.json` (plus `ready.sampleRate` and `ready.dataBytes`) remain in the job's canonical source PCM frame domain (`24000` or `48000` Hz), so clients decode `chapter.ogg` back to `ready.sampleRate` before cache publication.
 
 ## Versioned narration timing contract (`timing` v1)
 

@@ -400,6 +400,147 @@ int main() {
         "\r\n\r\n" + synth_body));
     require(hsyn.find("200 OK") != std::string::npos && hsyn.find("audio/pcm") != std::string::npos, "legacy synthesize unaffected");
 
+
+    // 9. S81, S82, S85, S87, S95, S100 regression coverage
+    {
+        const auto tmp = std::filesystem::temp_directory_path() / ("holos-opds-reg-" + std::to_string(::getpid()));
+        std::filesystem::remove_all(tmp);
+        std::filesystem::create_directories(tmp);
+        auto write_bytes = [](const std::filesystem::path& f, const std::string& b) {
+            std::ofstream out(f, std::ios::binary);
+            out.write(b.data(), static_cast<std::streamsize>(b.size()));
+        };
+        auto build_epub = [&](const std::string& title, const std::string& extra_ids,
+                              const std::string& cover_href = "", const std::string& cover_zip = "",
+                              const std::string& cover_data = "") {
+            const std::string container =
+                "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+                "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+            std::string manifest_cover;
+            if (!cover_href.empty()) {
+                manifest_cover = "<item id=\"cov\" href=\"" + cover_href + "\" media-type=\"image/png\" properties=\"cover-image\"/>";
+            }
+            const std::string opf =
+                "<?xml version=\"1.0\"?><package version=\"3.0\" unique-identifier=\"pub\" xmlns=\"http://www.idpf.org/2007/opf\">"
+                "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+                "<dc:title>" + title + "</dc:title>" + extra_ids + "</metadata>"
+                "<manifest>" + manifest_cover + "</manifest><spine/></package>";
+            std::vector<ZipInput> files{
+                {"META-INF/container.xml", container, false},
+                {"OEBPS/content.opf", opf, false},
+            };
+            if (!cover_zip.empty()) files.push_back({cover_zip, cover_data, false});
+            return make_zip(files);
+        };
+
+        // S85: unique-identifier selects primary dc:identifier even when secondary comes first
+        write_bytes(tmp / "ed_a.epub", build_epub("Shared Book",
+            "<dc:identifier id=\"series\">urn:example:shared</dc:identifier><dc:identifier id=\"pub\">urn:example:ed-a</dc:identifier>"));
+        write_bytes(tmp / "ed_b.epub", build_epub("Shared Book",
+            "<dc:identifier id=\"series\">urn:example:shared</dc:identifier><dc:identifier id=\"pub\">urn:example:ed-b</dc:identifier>"));
+
+        // S100: literal '#' and '%20' in cover ZIP member names
+        const std::string png_bytes = "\x89PNG\r\n\x1a\nLITERALCOVER";
+        write_bytes(tmp / "cov_hash.epub", build_epub("Cover Hash",
+            "<dc:identifier id=\"pub\">urn:cov:hash</dc:identifier>",
+            "art/cover%20%231.png", "OEBPS/art/cover #1.png", png_bytes));
+        write_bytes(tmp / "cov_pct.epub", build_epub("Cover Pct",
+            "<dc:identifier id=\"pub\">urn:cov:pct</dc:identifier>",
+            "art/cover%2520art.png", "OEBPS/art/cover%20art.png", png_bytes));
+
+        holos::OpdsCatalog cat(tmp);
+        const std::string feed1 = cat.render_feed(1, 20);
+        require(feed1.find("Edition: urn:example:ed-a") != std::string::npos, "S85 primary id ed-a");
+        require(feed1.find("Edition: urn:example:ed-b") != std::string::npos, "S85 primary id ed-b");
+        require(feed1.find("Edition: urn:example:shared") == std::string::npos, "S85 must not use secondary id");
+
+        const auto hash_pos = feed1.find("Cover Hash");
+        const auto hash_id = extract_between(feed1, "href=\"/v1/opds/books/", "/cover\"", hash_pos);
+        require(!hash_id.empty(), "S100 hash cover link advertised");
+        const auto hash_cov = cat.read_cover(hash_id);
+        require(hash_cov && hash_cov->bytes == png_bytes, "S100 hash cover bytes match");
+
+        const auto pct_pos = feed1.find("Cover Pct");
+        const auto pct_id = extract_between(feed1, "href=\"/v1/opds/books/", "/cover\"", pct_pos);
+        require(!pct_id.empty(), "S100 percent cover link advertised");
+        const auto pct_cov = cat.read_cover(pct_id);
+        require(pct_cov && pct_cov->bytes == png_bytes, "S100 percent cover bytes match");
+
+        // S82 & S95: same-second, same-size atomic replacement invalidates metadata cache AND keeps open-fd download consistent
+        const auto rep_path = tmp / "replace_me.epub";
+        const std::string epub_v1 = build_epub("Edition AAA", "<dc:identifier id=\"pub\">urn:rep:1</dc:identifier>");
+        const std::string epub_v2 = build_epub("Edition BBB", "<dc:identifier id=\"pub\">urn:rep:2</dc:identifier>");
+        require(epub_v1.size() == epub_v2.size(), "S82/S95 equal-size fixture");
+        write_bytes(rep_path, epub_v1);
+        const std::string f_before = cat.render_feed(1, 20);
+        require(f_before.find("Edition AAA") != std::string::npos, "S82 initial Edition AAA");
+        const auto rep_pos = f_before.find("Edition AAA");
+        const auto rep_id = extract_between(f_before, "href=\"/v1/opds/books/", "/download\"", rep_pos);
+        const auto dl_v1 = cat.resolve_download(rep_id);
+        require(dl_v1 && dl_v1->open_fd && *dl_v1->open_fd >= 0, "S95 open_fd snapshot");
+
+        // Atomically replace file on disk AFTER resolve_download!
+        write_bytes(tmp / ".replace_me.tmp", epub_v2);
+        std::filesystem::rename(tmp / ".replace_me.tmp", rep_path);
+
+        // S95: reading from dl_v1->open_fd MUST still yield epub_v1 bytes matching dl_v1->sha256_hex!
+        std::string streamed(dl_v1->file_size, '\0');
+        std::size_t off = 0;
+        while (off < streamed.size()) {
+            const ssize_t n = ::read(*dl_v1->open_fd, streamed.data() + off, streamed.size() - off);
+            require(n > 0, "S95 read snapshot fd");
+            off += static_cast<std::size_t>(n);
+        }
+        require(streamed == epub_v1, "S95 open_fd streamed bytes match resolved snapshot");
+
+        // S82: next feed scan on same OpdsCatalog immediately sees Edition BBB despite equal size & same second!
+        const std::string f_after = cat.render_feed(1, 20);
+        require(f_after.find("Edition BBB") != std::string::npos, "S82 cache invalidated on atomic replacement");
+        require(f_after.find("Edition AAA") == std::string::npos, "S82 stale title evicted");
+
+        // S87: snapshot-pinned pagination stays consistent across mid-browse removal
+        const auto tmp87 = std::filesystem::temp_directory_path() / ("holos-opds-s87-" + std::to_string(::getpid()));
+        std::filesystem::remove_all(tmp87);
+        std::filesystem::create_directories(tmp87);
+        for (int i = 1; i <= 41; ++i) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "Book %02d", i);
+            write_bytes(tmp87 / (std::string("b") + std::to_string(i) + ".epub"),
+                        build_epub(buf, "<dc:identifier id=\"pub\">urn:b:" + std::to_string(i) + "</dc:identifier>"));
+        }
+        holos::OpdsCatalog cat87(tmp87);
+        const std::string fp1 = cat87.render_feed(1, 20);
+        const std::string rev = extract_between(fp1, "&amp;rev=", "\"", fp1.find("rel=\"next\""));
+        require(rev.size() == 16, "S87 next link carries 16-hex rev");
+        // Remove Book 01 between page 1 and page 2
+        std::filesystem::remove(tmp87 / "b1.epub");
+        const auto fp2 = cat87.render_feed_revision(2, 20, rev);
+        require(fp2.has_value(), "S87 page 2 with rev succeeds");
+        require(fp2->find("Book 21") != std::string::npos, "S87 Book 21 is NOT skipped after removing Book 01");
+        require(fp2->find("rel=\"next\"") != std::string::npos, "S87 page 3 still linked");
+        require(!cat87.render_feed_revision(2, 20, "0000000000000000").has_value(), "S87 unknown rev rejected");
+
+        // S81: 501-book library exposes all 501 books across pages
+        const auto tmp81 = std::filesystem::temp_directory_path() / ("holos-opds-s81-" + std::to_string(::getpid()));
+        std::filesystem::remove_all(tmp81);
+        std::filesystem::create_directories(tmp81);
+        const std::string tiny_epub = build_epub("T", "<dc:identifier id=\"pub\">urn:t</dc:identifier>");
+        for (int i = 1; i <= 501; ++i) {
+            char fname[32];
+            std::snprintf(fname, sizeof(fname), "book_%03d.epub", i);
+            write_bytes(tmp81 / fname, tiny_epub);
+        }
+        holos::OpdsCatalog cat81(tmp81);
+        const std::string p5 = cat81.render_feed(5, 100);
+        require(p5.find("rel=\"next\"") != std::string::npos, "S81 page 5 of 501 has next link");
+        const std::string p6 = cat81.render_feed(6, 100);
+        require(p6.find("<entry>") != std::string::npos, "S81 page 6 has 501st entry");
+
+        std::filesystem::remove_all(tmp);
+        std::filesystem::remove_all(tmp87);
+        std::filesystem::remove_all(tmp81);
+    }
+
     std::cout << "opds_catalog_contract: PASS\n";
     return 0;
 }

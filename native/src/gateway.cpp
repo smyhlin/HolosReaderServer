@@ -1630,6 +1630,7 @@ struct GatewayState {
         if (path == "/v1/opds" || path == "/v1/opds/" || path == "/v1/opds/catalog.xml") {
             std::size_t page = 1;
             std::size_t page_size = OpdsCatalog::kDefaultPageSize;
+            std::string_view rev;
             std::size_t pos = 0;
             while (pos < query.size()) {
                 const auto amp = query.find('&', pos);
@@ -1649,12 +1650,21 @@ struct GatewayState {
                             if (parsed > OpdsCatalog::kMaxPageSize) return wire.error(400, "invalid_opds_query");
                             page_size = parsed;
                         }
+                    } else if (k == "rev") {
+                        if (v.size() != 16) return wire.error(400, "invalid_opds_query");
+                        for (char c : v) {
+                            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                                return wire.error(400, "invalid_opds_query");
+                        }
+                        rev = v;
                     }
                 }
                 if (amp == std::string_view::npos) break;
                 pos = amp + 1;
             }
-            const std::string xml = addons.opds_catalog->render_feed(page, page_size);
+            const auto maybe_xml = addons.opds_catalog->render_feed_revision(page, page_size, rev);
+            if (!maybe_xml) return wire.error(410, "opds_revision_expired");
+            const std::string& xml = *maybe_xml;
             std::string header = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
                                  "Content-Type: application/atom+xml;profile=opds-catalog;kind=acquisition;charset=utf-8\r\n"
                                  "Content-Length: " + std::to_string(xml.size()) + "\r\n\r\n";
@@ -1683,9 +1693,8 @@ struct GatewayState {
             }
             if (action == "download") {
                 const auto info = addons.opds_catalog->resolve_download(book_id);
-                if (!info) return wire.error(404, "not_found");
-                std::ifstream in(info->full_path, std::ios::binary);
-                if (!in) return wire.error(404, "not_found");
+                if (!info || !info->open_fd || *info->open_fd < 0) return wire.error(404, "not_found");
+                const int fd = *info->open_fd;
                 std::string header = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
                                      "Content-Type: application/epub+zip\r\n"
                                      "Content-Length: " + std::to_string(info->file_size) + "\r\n"
@@ -1695,12 +1704,12 @@ struct GatewayState {
                 std::array<char, 65536> buf{};
                 std::uint64_t remaining = info->file_size;
                 while (remaining > 0 && !stopped.load(std::memory_order_acquire)) {
-                    const auto want = static_cast<std::streamsize>(std::min<std::uint64_t>(buf.size(), remaining));
-                    in.read(buf.data(), want);
-                    const auto got = static_cast<std::size_t>(in.gcount());
-                    if (got == 0) break;
-                    if (!wire.write({buf.data(), got}, false)) break;
-                    remaining -= got;
+                    const auto want = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), remaining));
+                    const ssize_t got = ::read(fd, buf.data(), want);
+                    if (got < 0 && errno == EINTR) continue;
+                    if (got <= 0) break;
+                    if (!wire.write({buf.data(), static_cast<std::size_t>(got)}, false)) break;
+                    remaining -= static_cast<std::uint64_t>(got);
                 }
                 return;
             }

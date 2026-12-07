@@ -525,8 +525,14 @@ void parse_epub_metadata(const std::filesystem::path& epub_path, OpdsBookMeta& m
             if (meta.authors.size() < 16) meta.authors.push_back(el.text);
         } else if (el.name == "language" && meta.language.empty() && !el.text.empty()) meta.language = el.text;
         else if (el.name == "identifier" && meta.identifier.empty() && !el.text.empty()) meta.identifier = el.text;
-        else if (el.name == "description" && meta.summary.empty() && !el.text.empty())
-            meta.summary = el.text.size() > 1024 ? el.text.substr(0, 1024) : el.text;
+        else if (el.name == "description" && meta.summary.empty() && !el.text.empty()) {
+            // S86: Truncate on a valid UTF-8 scalar boundary (never split multi-byte sequences).
+            std::size_t cut = std::min<std::size_t>(el.text.size(), 1024);
+            while (cut > 0 && cut < el.text.size() && (static_cast<unsigned char>(el.text[cut]) & 0xC0u) == 0x80u) {
+                --cut;
+            }
+            meta.summary = el.text.substr(0, cut);
+        }
         else if (el.name == "meta") {
             const auto name = to_lower_ascii(el.attrs.get("name"));
             const auto prop = to_lower_ascii(el.attrs.get("property"));
@@ -630,7 +636,12 @@ std::vector<OpdsBookMeta> OpdsCatalog::scan_books() const {
         const auto rel = std::filesystem::relative(canon, root_, ec);
         if (ec || rel.empty()) continue;
         const std::string rel_posix = rel.generic_string();
-        if (rel_posix.empty() || rel_posix.front() == '/' || rel_posix.find("..") != std::string::npos) continue;
+        bool has_parent_segment = false;
+        for (const auto& part : rel) {
+            if (part == "..") { has_parent_segment = true; break; }
+        }
+        // S94: Reject parent traversal segments (".."), not literal consecutive dots in a filename.
+        if (rel_posix.empty() || rel_posix.front() == '/' || has_parent_segment) continue;
 
         const std::int64_t mtime = file_mtime_seconds(canon);
         auto cached = meta_cache_.find(rel_posix);

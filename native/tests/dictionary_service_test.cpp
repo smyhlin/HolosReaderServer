@@ -280,7 +280,8 @@ void test_dictionary_and_translation_contract(const std::filesystem::path& fixtu
     const auto ctx_res = http_request(gw.port(), "POST", "/v1/dictionary/lookup", "dict-secret-token-0123456789abcdef01", ctx_req.dump());
     assert(ctx_res.status == 200);
     const auto ctx_j = Json::parse(ctx_res.body);
-    assert(ctx_j["context_used"] == true);
+    // S78: Built-in pack lookup ignores approved_context and must truthfully report context_used=false.
+    assert(ctx_j["context_used"] == false);
     assert(ctx_j["entries"][0]["translation"] == "dawn; daybreak");
 
     // 9. Bounds checks: overlong text -> 413, invalid mode -> 400, GET -> 405.
@@ -298,6 +299,88 @@ void test_dictionary_and_translation_contract(const std::filesystem::path& fixtu
     assert(logs.find(sentinel) == std::string::npos);
     assert(logs.find("світанок") == std::string::npos);
     assert(logs.find("м’ячем") == std::string::npos);
+}
+
+void test_s77_s88_s96_s99_dictionary_regressions() {
+    TempDir dir("holos_dict_reg");
+    // Monolingual uk->uk pack (definition-only for замок)
+    {
+        std::ofstream out(dir.path / "uk_mono.hdict");
+        out << "# id: uk-mono\n# name: UK Mono\n# source_lang: uk\n# target_lang: uk\n"
+            << "замок\tза́мок\tіменник\tУкріплена споруда.\t\t\n"
+            << "замок\tзамо́к\tіменник\tПристрій для замикання.\t\t\n";
+    }
+    // Bilingual uk->en pack (two distinct translations sharing a definition + definition-only row + word missing from mono)
+    {
+        std::ofstream out(dir.path / "uk_en.hdict");
+        out << "# id: uk-en\n# name: UK-EN\n# source_lang: uk\n# target_lang: en\n"
+            << "ліхтар\tліхта́р\tіменник\tОсвітлювальний прилад.\tlantern\t\n"
+            << "ліхтар\tліхта́р\tіменник\tОсвітлювальний прилад.\tflashlight\t\n"
+            << "ліхтар\tліхта́р\tіменник\tОсвітлювальний прилад.\tlantern\t\n"
+            << "тінь\tтінь\tіменник\tТемний силует.\t\t\n"
+            << "вежа\tве́жа\tіменник\tВисока споруда.\ttower\t\n";
+    }
+    holos::DictionaryService svc(dir.path);
+
+    // S77: Distinct translations sharing the same definition survive deduplication (exact duplicate removed)
+    {
+        holos::DictionaryLookupRequest req;
+        req.text = "ліхтар";
+        req.source_lang = "uk";
+        req.target_lang = "en";
+        req.mode = "lookup";
+        const auto res = svc.lookup(req);
+        assert(res.entries.size() == 2);
+        assert(res.entries[0].translation != res.entries[1].translation);
+    }
+
+    // S88: Monolingual miss ("вежа") falls back to bilingual pack in lookup mode
+    {
+        holos::DictionaryLookupRequest req;
+        req.text = "вежа";
+        req.source_lang = "uk";
+        req.target_lang = "uk";
+        req.mode = "lookup";
+        const auto res = svc.lookup(req);
+        assert(res.status == "found");
+        assert(res.entries.size() == 1 && res.entries[0].translation == "tower");
+    }
+
+    // S96: Definition-only row ("тінь") returns not_found in translate mode, found in lookup mode
+    {
+        holos::DictionaryLookupRequest tr_req;
+        tr_req.text = "тінь";
+        tr_req.source_lang = "uk";
+        tr_req.target_lang = "en";
+        tr_req.mode = "translate";
+        const auto tr_res = svc.lookup(tr_req);
+        assert(tr_res.status == "not_found");
+
+        tr_req.mode = "lookup";
+        const auto lk_res = svc.lookup(tr_req);
+        assert(lk_res.status == "found");
+    }
+
+    // S99: Quoted/punctuated stressed queries preserve stress ranking
+    {
+        holos::DictionaryLookupRequest q1;
+        q1.text = "«за́мок»,";
+        q1.source_lang = "uk";
+        q1.target_lang = "uk";
+        q1.mode = "lookup";
+        const auto r1 = svc.lookup(q1);
+        assert(r1.status == "found");
+        assert(r1.entries.front().definition == "Укріплена споруда.");
+
+        holos::DictionaryLookupRequest q2;
+        q2.text = "\"замо́к\"!";
+        q2.source_lang = "uk";
+        q2.target_lang = "uk";
+        q2.mode = "lookup";
+        const auto r2 = svc.lookup(q2);
+        assert(r2.status == "found");
+        assert(r2.entries.front().definition == "Пристрій для замикання.");
+    }
 }
 
 void test_changed_source_updates_version() {
@@ -332,6 +415,7 @@ int main(int argc, char** argv) {
     test_disabled_by_default();
     test_requires_auth(fixtures_dir);
     test_dictionary_and_translation_contract(fixtures_dir);
+    test_s77_s88_s96_s99_dictionary_regressions();
     test_changed_source_updates_version();
     std::cout << "dictionary_service_contract: PASS\n";
     return 0;

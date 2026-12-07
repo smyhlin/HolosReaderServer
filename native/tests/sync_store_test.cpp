@@ -366,11 +366,351 @@ void test_gateway_multi_owner_sync_isolation() {
     std::filesystem::remove_all(tmp);
 }
 
+#include <fstream>
+#include <sys/stat.h>
+
+static std::filesystem::path make_temp_dir(const char* tag) {
+    auto p = std::filesystem::temp_directory_path() / ("holos_sync_lane_a_" + std::string(tag) + "_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(p);
+    std::filesystem::create_directories(p);
+    return p;
+}
+
+using holos::SyncStore;
+using holos::sync_max_pull_response_bytes;
+
+void test_s90_no_volatile_replay_ack_on_persist_failure() {
+    const auto tmp = make_temp_dir("s90");
+    {
+        SyncStore store(tmp);
+        Json init_batch{
+            {"deviceId", "dev-1"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-init"},
+                    {"entityType", "position"},
+                    {"syncId", "pos:book1"},
+                    {"editionGroupId", "book1"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"payload", {{"spineIndex", 0}, {"blockIndex", 1}}},
+                }
+            })}
+        };
+        auto r0 = store.push_events("owner-a", init_batch.dump());
+        require(r0.status == 200, "s90 initial push");
+
+        const auto sync_dir = tmp / "owners" / "owner-a" / "sync";
+        require(::chmod(sync_dir.c_str(), 0500) == 0, "s90 chmod 0500");
+
+        Json fail_batch{
+            {"deviceId", "dev-1"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-volatile"},
+                    {"entityType", "position"},
+                    {"syncId", "pos:book1"},
+                    {"editionGroupId", "book1"},
+                    {"baseRevision", 1},
+                    {"op", "upsert"},
+                    {"payload", {{"spineIndex", 0}, {"blockIndex", 2}}},
+                }
+            })}
+        };
+        auto r1 = store.push_events("owner-a", fail_batch.dump());
+        require(r1.status == 503, "s90 persist failure must return 503");
+
+        // Retry while still unwritable: must NOT return 200 duplicate from volatile memory!
+        auto r2 = store.push_events("owner-a", fail_batch.dump());
+        require(r2.status == 503, "s90 retry during persist failure must not acknowledge volatile event");
+
+        // Restore write permission: retry must apply cleanly once
+        require(::chmod(sync_dir.c_str(), 0700) == 0, "s90 restore chmod 0700");
+        auto r3 = store.push_events("owner-a", fail_batch.dump());
+        require(r3.status == 200, "s90 retry after recovery must succeed");
+        auto j3 = Json::parse(r3.body_json);
+        require(j3["results"][0]["status"] == "applied" && j3["results"][0]["serverSeq"] == 2,
+                "s90 recovered retry must apply once at seq 2");
+    }
+    // Reopen and verify exactly 2 durable events
+    {
+        SyncStore reopened(tmp);
+        auto st = reopened.status("owner-a");
+        require(st.status == 200 && Json::parse(st.body_json)["latestSeq"] == 2, "s90 reopened latestSeq == 2");
+    }
+    std::filesystem::remove_all(tmp);
+}
+
+void test_s91_reject_corrupt_snapshot_without_overwriting_and_preserve_other_owners() {
+    const auto tmp = make_temp_dir("s91");
+    const std::string corrupt_bytes = "{corrupt-truncated-json";
+    {
+        SyncStore store(tmp);
+        Json ok_batch{
+            {"deviceId", "dev-1"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-bob-1"},
+                    {"entityType", "position"},
+                    {"syncId", "pos:b1"},
+                    {"editionGroupId", "b1"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"payload", {{"spineIndex", 0}, {"blockIndex", 0}}},
+                }
+            })}
+        };
+        require(store.push_events("bob", ok_batch.dump()).status == 200, "s91 bob initial push");
+        require(store.push_events("alice", ok_batch.dump()).status == 200, "s91 alice initial push");
+    }
+    // Corrupt alice's snapshot on disk
+    const auto alice_state = tmp / "owners" / "alice" / "sync" / "state.json";
+    {
+        std::ofstream ofs(alice_state, std::ios::binary | std::ios::trunc);
+        ofs << corrupt_bytes;
+    }
+    {
+        SyncStore reopened(tmp);
+        auto st_a = reopened.status("alice");
+        require(st_a.status == 503 && st_a.error_code == "sync_store_corrupt_snapshot", "s91 corrupt status rejected");
+        auto pull_a = reopened.pull_events("alice", 0, 10);
+        require(pull_a.status == 503 && pull_a.error_code == "sync_store_corrupt_snapshot", "s91 corrupt pull rejected");
+
+        Json push_batch{
+            {"deviceId", "dev-1"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-alice-2"},
+                    {"entityType", "position"},
+                    {"syncId", "pos:b1"},
+                    {"editionGroupId", "b1"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"payload", {{"spineIndex", 1}, {"blockIndex", 0}}},
+                }
+            })}
+        };
+        auto push_a = reopened.push_events("alice", push_batch.dump());
+        require(push_a.status == 503 && push_a.error_code == "sync_store_corrupt_snapshot", "s91 corrupt push rejected");
+
+        // Verify corrupt bytes were NOT overwritten on disk
+        std::ifstream ifs(alice_state, std::ios::binary);
+        std::string on_disk((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        require(on_disk == corrupt_bytes, "s91 corrupt snapshot file must remain intact");
+
+        // Unrelated owner bob continues unaffected
+        auto st_b = reopened.status("bob");
+        require(st_b.status == 200 && Json::parse(st_b.body_json)["latestSeq"] == 1, "s91 bob unaffected");
+    }
+    std::filesystem::remove_all(tmp);
+}
+
+void test_s93_reopen_acknowledged_history_over_4mib() {
+    const auto tmp = make_temp_dir("s93");
+    const std::string big_note(6144, 'x');
+    {
+        SyncStore store(tmp);
+        // Push 420 notes in batches of 30 (> 5.2 MiB persisted snapshot, well over 4 MiB)
+        for (int batch = 0; batch < 14; ++batch) {
+            Json events = Json::array();
+            for (int j = 0; j < 30; ++j) {
+                const int idx = batch * 30 + j + 1;
+                events.push_back({
+                    {"eventId", "ev-note-" + std::to_string(idx)},
+                    {"entityType", "annotation"},
+                    {"syncId", "note:" + std::to_string(idx)},
+                    {"editionGroupId", "book-large"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"payload", {{"note", big_note}, {"idx", idx}}},
+                });
+            }
+            Json req{{"deviceId", "dev-1"}, {"events", std::move(events)}};
+            auto res = store.push_events("heavy", req.dump());
+            require(res.status == 200, "s93 batch push " + std::to_string(batch));
+        }
+        const auto sz = std::filesystem::file_size(tmp / "owners" / "heavy" / "sync" / "state.json");
+        require(sz > 4u * 1024u * 1024u, "s93 snapshot must exceed 4 MiB boundary");
+    }
+    // Reopen and verify all 300 events remain readable and writable
+    {
+        SyncStore reopened(tmp);
+        auto st = reopened.status("heavy");
+        require(st.status == 200 && Json::parse(st.body_json)["latestSeq"] == 420, "s93 reopened at seq 420");
+        Json next_req{
+            {"deviceId", "dev-1"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-note-421"},
+                    {"entityType", "annotation"},
+                    {"syncId", "note:421"},
+                    {"editionGroupId", "book-large"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"payload", {{"note", "after-restart"}}},
+                }
+            })}
+        };
+        auto r421 = reopened.push_events("heavy", next_req.dump());
+        require(r421.status == 200 && Json::parse(r421.body_json)["latestSeq"] == 421, "s93 push after reopen");
+    }
+    std::filesystem::remove_all(tmp);
+}
+
+void test_s75_preserve_conflict_receipt_on_idempotent_retry() {
+    const auto tmp = make_temp_dir("s75");
+    Json first_conflict_result;
+    {
+        SyncStore store(tmp);
+        Json ev1{
+            {"deviceId", "dev-a"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-1"},
+                    {"entityType", "annotation"},
+                    {"syncId", "note:1"},
+                    {"editionGroupId", "book-c"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"payload", {{"note", "from A"}}},
+                }
+            })}
+        };
+        require(store.push_events("owner-c", ev1.dump()).status == 200, "s75 ev-1 applied");
+
+        Json stale{
+            {"deviceId", "dev-b"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-conflict-1"},
+                    {"entityType", "annotation"},
+                    {"syncId", "note:1"},
+                    {"editionGroupId", "book-c"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"payload", {{"note", "stale from B"}}},
+                }
+            })}
+        };
+        auto r1 = store.push_events("owner-c", stale.dump());
+        require(r1.status == 200, "s75 first conflict HTTP 200");
+        first_conflict_result = Json::parse(r1.body_json)["results"][0];
+        require(first_conflict_result["status"] == "conflict", "s75 first result is conflict");
+
+        // Retry same eventId immediately (simulating lost HTTP response): MUST stay conflict!
+        auto r2 = store.push_events("owner-c", stale.dump());
+        require(r2.status == 200, "s75 immediate replay HTTP 200");
+        auto replay2 = Json::parse(r2.body_json)["results"][0];
+        require(replay2 == first_conflict_result, "s75 immediate replay must preserve exact conflict receipt");
+
+        // Control: retrying an applied eventId returns duplicate
+        auto dup_ok = store.push_events("owner-c", ev1.dump());
+        require(Json::parse(dup_ok.body_json)["results"][0]["status"] == "duplicate", "s75 applied replay is duplicate");
+    }
+    // Reopen and verify conflict receipt is STILL preserved after restart!
+    {
+        SyncStore reopened(tmp);
+        Json stale{
+            {"deviceId", "dev-b"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-conflict-1"},
+                    {"entityType", "annotation"},
+                    {"syncId", "note:1"},
+                    {"editionGroupId", "book-c"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"payload", {{"note", "stale from B"}}},
+                }
+            })}
+        };
+        auto r3 = reopened.push_events("owner-c", stale.dump());
+        require(r3.status == 200, "s75 post-restart replay HTTP 200");
+        require(Json::parse(r3.body_json)["results"][0] == first_conflict_result,
+                "s75 post-restart replay must preserve conflict receipt");
+    }
+    std::filesystem::remove_all(tmp);
+}
+
+void test_s74_byte_bounded_pull_pages_and_max_single_event() {
+    const auto tmp = make_temp_dir("s74");
+    const std::string note_6k(6144, 'a');
+    const std::string note_30k(30000, 'b');
+    {
+        SyncStore store(tmp);
+        for (int batch = 0; batch < 5; ++batch) {
+            Json events = Json::array();
+            for (int j = 0; j < 20; ++j) {
+                const int idx = batch * 20 + j + 1;
+                events.push_back({
+                    {"eventId", "ev-p-" + std::to_string(idx)},
+                    {"entityType", "annotation"},
+                    {"syncId", "n:" + std::to_string(idx)},
+                    {"editionGroupId", "book-p"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"payload", {{"note", note_6k}}},
+                });
+            }
+            require(store.push_events("paged", Json{{"deviceId", "d1"}, {"events", std::move(events)}}.dump()).status == 200,
+                    "s74 seed 100 notes");
+        }
+        // Also seed 1 near-maximum-size single event (30 KiB payload)
+        Json max_ev{
+            {"deviceId", "d1"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-p-101"},
+                    {"entityType", "annotation"},
+                    {"syncId", "n:101"},
+                    {"editionGroupId", "book-p"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"payload", {{"note", note_30k}}},
+                }
+            })}
+        };
+        require(store.push_events("paged", max_ev.dump()).status == 200, "s74 seed max single event");
+
+        std::uint64_t cursor = 0;
+        std::size_t total_received = 0;
+        std::size_t page_count = 0;
+        bool has_more = true;
+        while (has_more) {
+            auto pull = store.pull_events("paged", cursor, 100);
+            require(pull.status == 200, "s74 pull status 200");
+            require(pull.body_json.size() <= sync_max_pull_response_bytes,
+                    "s74 pull page must stay within byte budget (got " + std::to_string(pull.body_json.size()) + ")");
+            require(pull.body_json.size() <= 524288u, "s74 pull page must fit Reader 512 KiB ceiling");
+            auto jp = Json::parse(pull.body_json);
+            const auto& evs = jp["events"];
+            require(!evs.empty(), "s74 each page must make forward progress");
+            for (const auto& e : evs) {
+                const auto seq = e.value("serverSeq", std::uint64_t{0});
+                require(seq == cursor + 1, "s74 strictly sequential delivery without skips or duplicates");
+                cursor = seq;
+                ++total_received;
+            }
+            has_more = jp.value("hasMore", false);
+            ++page_count;
+            require(page_count <= 20, "s74 bounded pagination loop");
+        }
+        require(total_received == 101 && cursor == 101, "s74 all 101 events received");
+        require(page_count >= 2, "s74 650+ KiB history split across multiple byte-bounded pages");
+    }
+    std::filesystem::remove_all(tmp);
+}
+
 int main() {
     ::signal(SIGPIPE, SIG_IGN);
     test_store_owner_isolation_conflicts_and_restart();
     test_gateway_http_contract();
     test_gateway_multi_owner_sync_isolation();
+    test_s90_no_volatile_replay_ack_on_persist_failure();
+    test_s91_reject_corrupt_snapshot_without_overwriting_and_preserve_other_owners();
+    test_s93_reopen_acknowledged_history_over_4mib();
+    test_s75_preserve_conflict_receipt_on_idempotent_retry();
+    test_s74_byte_bounded_pull_pages_and_max_single_event();
     std::cout << "sync_store_test: PASS\n";
     return 0;
 }

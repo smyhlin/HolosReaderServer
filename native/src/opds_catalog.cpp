@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <random>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -639,6 +641,16 @@ OpdsCatalog::OpdsCatalog(std::filesystem::path library_dir) {
     if (ec || !std::filesystem::is_directory(root_, ec)) {
         throw RuntimeError("opds_library_dir_invalid");
     }
+    // S#107: Bind snapshot tokens to an instance-unique nonce so a recreated catalog or
+    // restarted server never reuses a pre-restart revision token even with the same book count.
+    static std::atomic<std::uint64_t> instance_counter{0};
+    std::random_device rd;
+    const std::uint64_t r1 = (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
+    const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto seq = ++instance_counter;
+    instance_nonce_ = hex_prefix_sha256(
+        std::to_string(r1) + ":" + std::to_string(now_ns) + ":" + std::to_string(seq) + ":" + root_.string(),
+        16);
 }
 
 bool OpdsCatalog::valid_book_id(std::string_view id) noexcept {
@@ -790,7 +802,9 @@ std::optional<std::string> OpdsCatalog::render_feed_revision(std::size_t page, s
             snapshots_.pop_front();
         }
         ++snapshot_seq_;
-        new_rev = hex_prefix_sha256(std::to_string(snapshot_seq_) + ":" + std::to_string(books.size()), 16);
+        new_rev = hex_prefix_sha256(
+            instance_nonce_ + ":" + std::to_string(snapshot_seq_) + ":" + std::to_string(books.size()),
+            16);
         if (snapshots_.size() >= kMaxSnapshots) snapshots_.pop_front();
         snapshots_.push_back(FeedSnapshot{new_rev, books, now});
     }

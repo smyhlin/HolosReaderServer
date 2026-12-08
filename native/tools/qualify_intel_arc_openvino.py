@@ -27,6 +27,7 @@ from gpu_qualification_common import (
     clean_holos_env,
     collect_host_metadata,
     compare_pcm16,
+    evaluate_stage_placement_gate,
     probe_ort_graph_placement,
     run_cmd,
 )
@@ -141,11 +142,8 @@ def main() -> int:
     ):
         speedup = round(cpu_res["warm_median_total_ms"] / gpu_res["warm_median_total_ms"], 2)
 
-    stages = graph_placement.get("stages") or {}
-    all_stages_placed = bool(stages) and all(
-        st.get("session_created") and st.get("profile_trace", {}).get("placement_proven", False)
-        for st in stages.values()
-    )
+    placement_gate = evaluate_stage_placement_gate(graph_placement)
+    all_stages_placed = placement_gate["all_stages_placed"]
     gpu_ok = gpu_res.get("status") == "PASS"
     parity_ok = bool(parity and parity.get("parity_gate_pass"))
     neg_ok = all(c["pass"] for c in neg_controls)
@@ -167,6 +165,7 @@ def main() -> int:
         "host": host_meta,
         "driver_and_runtime": driver_info,
         "graph_placement": graph_placement,
+        "placement_gate": placement_gate,
         "negative_controls": neg_controls,
         "same_host_cpu_baseline": cpu_res,
         "intel_arc_openvino_gpu": gpu_res,

@@ -164,9 +164,11 @@ def parse_ort_profile_trace(profile_path: Path, expected_ep: str) -> dict[str, A
     provider_counts: dict[str, int] = {}
     cpu_fallback_nodes: list[str] = []
     vendor_nodes = 0
+    total_node_events = 0
     for ev in events:
         if ev.get("cat") != "Node":
             continue
+        total_node_events += 1
         args = ev.get("args") or {}
         provider = args.get("provider", "unknown")
         provider_counts[provider] = provider_counts.get(provider, 0) + 1
@@ -174,13 +176,105 @@ def parse_ort_profile_trace(profile_path: Path, expected_ep: str) -> dict[str, A
             vendor_nodes += 1
         elif provider == "CPUExecutionProvider":
             cpu_fallback_nodes.append(str(ev.get("name", "unnamed")))
+    inference_trace_present = total_node_events > 0
+    placement_proven = inference_trace_present and vendor_nodes > 0 and len(cpu_fallback_nodes) == 0
     return {
         "expected_ep": expected_ep,
+        "total_node_events": total_node_events,
+        "inference_trace_present": inference_trace_present,
         "vendor_ep_node_count": vendor_nodes,
         "cpu_fallback_node_count": len(cpu_fallback_nodes),
         "cpu_fallback_nodes_sample": cpu_fallback_nodes[:20],
         "provider_distribution": provider_counts,
-        "placement_proven": vendor_nodes > 0,
+        "placement_proven": placement_proven,
+    }
+
+
+def _resolve_dynamic_dim(dim: Any, name: str, axis: int) -> int:
+    if isinstance(dim, int) and dim > 0:
+        return dim
+    lower = name.lower()
+    if axis == 0:
+        return 1
+    if "speaker" in lower or "style" in lower or "embed" in lower:
+        return 256 if axis == 1 else 1
+    if "length" in lower or "len" in lower:
+        return 1
+    if "mel" in lower or "f0" in lower or "pitch" in lower:
+        return 80 if axis == 1 else 16
+    return 16
+
+
+def _build_stage_feed_inputs(sess: Any) -> dict[str, Any]:
+    """Build representative typed tensors for a single stage inference pass before end_profiling()."""
+    try:
+        import numpy as np  # type: ignore
+    except Exception:
+        np = None
+
+    feed: dict[str, Any] = {}
+    for inp in sess.get_inputs():
+        name = str(getattr(inp, "name", "input"))
+        raw_shape = getattr(inp, "shape", None) or [1]
+        shape = [_resolve_dynamic_dim(d, name, idx) for idx, d in enumerate(raw_shape)]
+        ort_type = str(getattr(inp, "type", "tensor(float)")).lower()
+        is_length = "len" in name.lower()
+        if np is not None:
+            if "int64" in ort_type:
+                val = np.full(shape, 16 if is_length else 1, dtype=np.int64)
+            elif "int32" in ort_type:
+                val = np.full(shape, 16 if is_length else 1, dtype=np.int32)
+            elif "bool" in ort_type:
+                val = np.ones(shape, dtype=np.bool_)
+            elif "float16" in ort_type:
+                val = np.full(shape, 0.1, dtype=np.float16)
+            else:
+                val = np.full(shape, 0.1, dtype=np.float32)
+            feed[name] = val
+        else:
+            scalar: Any = (16 if is_length else 1) if "int" in ort_type else (True if "bool" in ort_type else 0.1)
+            arr: Any = scalar
+            for dim in reversed(shape):
+                arr = [arr for _ in range(dim)]
+            feed[name] = arr
+    return feed
+
+
+def evaluate_stage_placement_gate(graph_placement: dict[str, Any]) -> dict[str, Any]:
+    """Verify all 4 required Holos stages executed inference on the target EP with zero CPU fallbacks."""
+    stages = graph_placement.get("stages") or {}
+    missing_stages: list[str] = []
+    unexecuted_stages: list[str] = []
+    cpu_fallback_stages: list[str] = []
+    unproven_stages: list[str] = []
+
+    for model_name in HOLOS_STAGE_MODELS:
+        st = stages.get(model_name)
+        if not isinstance(st, dict):
+            missing_stages.append(model_name)
+            continue
+        trace = st.get("profile_trace") or {}
+        if not st.get("session_created") or not st.get("inference_executed") or not trace.get("inference_trace_present"):
+            unexecuted_stages.append(model_name)
+            continue
+        if int(trace.get("cpu_fallback_node_count", 0)) > 0:
+            cpu_fallback_stages.append(model_name)
+        if not trace.get("placement_proven", False):
+            unproven_stages.append(model_name)
+
+    all_stages_placed = (
+        not missing_stages
+        and not unexecuted_stages
+        and not cpu_fallback_stages
+        and not unproven_stages
+    )
+    return {
+        "all_stages_placed": all_stages_placed,
+        "required_stages": list(HOLOS_STAGE_MODELS),
+        "missing_stages": missing_stages,
+        "unexecuted_stages": unexecuted_stages,
+        "cpu_fallback_stages": cpu_fallback_stages,
+        "unproven_stages": unproven_stages,
     }
 
 
@@ -189,7 +283,7 @@ def probe_ort_graph_placement(
     provider_name: str,
     provider_options: dict[str, Any],
 ) -> dict[str, Any]:
-    """Optionally run Python onnxruntime with profiling enabled on all 4 Holos stages."""
+    """Run Python onnxruntime with profiling + stage inference on all 4 Holos stages before closing profiles."""
     try:
         import onnxruntime as ort  # type: ignore
     except Exception as exc:
@@ -214,7 +308,7 @@ def probe_ort_graph_placement(
         for model_name in HOLOS_STAGE_MODELS:
             model_path = assets_dir / model_name
             if not model_path.is_file():
-                stages[model_name] = {"error": "missing_model"}
+                stages[model_name] = {"session_created": False, "inference_executed": False, "error": "missing_model"}
                 continue
             try:
                 so = ort.SessionOptions()
@@ -227,24 +321,33 @@ def probe_ort_graph_placement(
                     providers=[(provider_name, provider_options)],
                 )
                 active_eps = list(sess.get_providers())
+                feed_inputs = _build_stage_feed_inputs(sess)
+                t0 = time.perf_counter()
+                sess.run(None, feed_inputs)
+                inference_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 prof_file = Path(sess.end_profiling())
                 trace = parse_ort_profile_trace(prof_file, provider_name) if prof_file.is_file() else {}
                 stages[model_name] = {
                     "active_providers": active_eps,
                     "session_created": True,
+                    "inference_executed": True,
+                    "inference_duration_ms": inference_ms,
                     "profile_trace": trace,
                 }
             except Exception as exc:
                 stages[model_name] = {
                     "session_created": False,
+                    "inference_executed": False,
                     "error": str(exc),
                 }
     return {
         "available": True,
         "ort_python_version": getattr(ort, "__version__", "unknown"),
         "available_providers": avail_eps,
+        "provider_options": dict(provider_options),
         "stages": stages,
     }
+
 
 
 def benchmark_server_backend(

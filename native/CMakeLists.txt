@@ -180,6 +180,8 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/provider_cli_contract_test.py" "$<TARGET_FILE:holos-reader-server>"
       --openvino-enabled "$<BOOL:${HOLOS_ENABLE_OPENVINO_GPU}>"
       --migraphx-enabled "$<BOOL:${HOLOS_ENABLE_MIGRAPHX}>")
+    add_test(NAME gpu_qualification_placement_contract COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_qualification_placement_test.py")
   endif()
 endif()
 # Optional, intentionally excluded from the gateway production build. Point at

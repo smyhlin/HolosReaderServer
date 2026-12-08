@@ -710,8 +710,6 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
                 auto it = pack->index.find(cand);
                 if (it == pack->index.end()) continue;
                 for (const auto& entry : it->second) {
-                    // S96: Translate mode requires an actual non-empty translation, not definition-only rows.
-                    if (mode == "translate" && trim_ascii(entry.translation).empty()) continue;
                     // S77: Preserve distinct translations when rows share a definition.
                     const std::string key = entry.source_id + "|" + entry.lemma + "|" +
                                             entry.stressed + "|" + entry.pos + "|" +
@@ -739,7 +737,34 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
         }
     }
 
-    if (has_combining_acute(raw_query)) {
+    const bool explicit_stress = has_combining_acute(raw_query);
+    if (explicit_stress) {
+        const std::string stressed_input = lowercase_preserving_stress(raw_query);
+        // S111: Resolve exact stress matches before filtering for translations so an explicitly
+        // stressed sense without a translation never silently falls back to a different homograph.
+        if (mode == "translate") {
+            std::vector<DictionaryEntry> exact_stressed;
+            for (const auto& entry : matched) {
+                if (lowercase_preserving_stress(entry.stressed) == stressed_input) {
+                    exact_stressed.push_back(entry);
+                }
+            }
+            if (!exact_stressed.empty()) {
+                matched = std::move(exact_stressed);
+            }
+        }
+    }
+
+    // S96: Translate mode requires an actual non-empty translation, not definition-only rows.
+    if (mode == "translate") {
+        matched.erase(
+            std::remove_if(matched.begin(), matched.end(), [](const DictionaryEntry& entry) {
+                return trim_ascii(entry.translation).empty();
+            }),
+            matched.end());
+    }
+
+    if (explicit_stress) {
         const std::string stressed_input = lowercase_preserving_stress(raw_query);
         std::stable_sort(matched.begin(), matched.end(), [&](const DictionaryEntry& a, const DictionaryEntry& b) {
             const bool a_match = lowercase_preserving_stress(a.stressed) == stressed_input;

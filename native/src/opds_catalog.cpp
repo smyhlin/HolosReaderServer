@@ -661,6 +661,14 @@ bool OpdsCatalog::valid_book_id(std::string_view id) noexcept {
     return true;
 }
 
+bool OpdsCatalog::valid_sha256_hex(std::string_view hex) noexcept {
+    if (hex.size() != 64) return false;
+    for (char c : hex) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
 std::vector<OpdsBookMeta> OpdsCatalog::scan_books() const {
     std::vector<OpdsBookMeta> books;
     std::error_code ec;
@@ -732,6 +740,10 @@ std::vector<OpdsBookMeta> OpdsCatalog::scan_books() const {
             meta.filename = sanitize_filename(canon.filename().string());
             meta.file_size = st_size;
             meta.mtime_sec = mtime_sec;
+            if (const int hfd = ::open(canon.c_str(), O_RDONLY | O_CLOEXEC); hfd >= 0) {
+                meta.content_sha256 = sha256_fd_hex(hfd, st_size);
+                ::close(hfd);
+            }
             parse_epub_metadata(canon, meta);
             if (meta.title.empty()) {
                 meta.title = trim_ws(canon.stem().string());
@@ -881,7 +893,9 @@ std::string OpdsCatalog::format_feed_xml(const std::vector<OpdsBookMeta>& books,
                 << book.id << "/cover\" type=\"" << xml_escape(book.cover_mime) << "\"/>\n";
         }
         xml << "    <link rel=\"http://opds-spec.org/acquisition\" href=\"/v1/opds/books/"
-            << book.id << "/download\" type=\"application/epub+zip\" length=\""
+            << book.id << "/download"
+            << (book.content_sha256.empty() ? "" : ("?sha256=" + book.content_sha256))
+            << "\" type=\"application/epub+zip\" length=\""
             << book.file_size << "\"/>\n"
             << "  </entry>\n";
     }

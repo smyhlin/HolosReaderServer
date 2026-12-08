@@ -383,6 +383,86 @@ void test_s77_s88_s96_s99_dictionary_regressions() {
     }
 }
 
+void test_s111_stressed_homograph_translation_over_http() {
+    TempDir dir("holos_dict_s111");
+    {
+        std::ofstream out(dir.path / "uk_en_homographs.hdict");
+        out << "# id: s111-uk-en\n# name: S111 UK-EN\n# source_lang: uk\n# target_lang: en\n"
+            << "замок\tза́мок\tіменник\tУкріплена споруда.\t\t\n"
+            << "замок\tзамо́к\tіменник\tПристрій для замикання.\tlock\t\n"
+            << "мука\tму́ка\tіменник\tСильне страждання.\ttorment\t\n"
+            << "мука\tмука́\tіменник\tПродукт помелу зерна.\tflour\t\n";
+    }
+    auto engine = std::make_shared<DummyEngine>();
+    holos::AudioAddonEngines addons;
+    addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+    const std::string tok111 = "s111-dict-stress-token-0123456789abcdef";
+    holos::Gateway gw("127.0.0.1", 0, tok111, engine, {}, {}, addons);
+    std::thread server([&] { gw.serve(); });
+
+    auto post_lookup = [&](const Json& payload) {
+        const auto res = http_request(
+            gw.port(), "POST", "/v1/dictionary/lookup", tok111, payload.dump());
+        assert(res.status == 200);
+        return Json::parse(res.body);
+    };
+
+    // 1. Explicitly stressed "за́мок" (castle, no translation) must NOT return "lock" in translate mode
+    {
+        const auto j = post_lookup({
+            {"text", "за́мок"}, {"source_lang", "uk"}, {"target_lang", "en"},
+            {"mode", "translate"}, {"allow_external_transfer", false}
+        });
+        assert(j["status"] == "not_found");
+        assert(j["entries"].empty());
+    }
+
+    // 2. Explicitly stressed "за́мок" in lookup mode still ranks castle definition first
+    {
+        const auto j = post_lookup({
+            {"text", "за́мок"}, {"source_lang", "uk"}, {"target_lang", "en"},
+            {"mode", "lookup"}, {"allow_external_transfer", false}
+        });
+        assert(j["status"] == "found");
+        assert(!j["entries"].empty());
+        assert(j["entries"][0]["definition"] == "Укріплена споруда.");
+    }
+
+    // 3. Positive control: explicitly stressed "замо́к" returns "lock"
+    {
+        const auto j = post_lookup({
+            {"text", "замо́к"}, {"source_lang", "uk"}, {"target_lang", "en"},
+            {"mode", "translate"}, {"allow_external_transfer", false}
+        });
+        assert(j["status"] == "found");
+        assert(j["translation"] == "lock");
+        assert(j["entries"].size() == 1);
+    }
+
+    // 4. Unaccented "замок" in translate mode still surfaces the available translated sense
+    {
+        const auto j = post_lookup({
+            {"text", "замок"}, {"source_lang", "uk"}, {"target_lang", "en"},
+            {"mode", "translate"}, {"allow_external_transfer", false}
+        });
+        assert(j["status"] == "found");
+        assert(j["translation"] == "lock");
+    }
+
+    // 5. Unaccented "мука" with multiple translated senses preserves ambiguity
+    {
+        const auto j = post_lookup({
+            {"text", "мука"}, {"source_lang", "uk"}, {"target_lang", "en"},
+            {"mode", "translate"}, {"allow_external_transfer", false}
+        });
+        assert(j["status"] == "ambiguous");
+        assert(j["entries"].size() == 2);
+    }
+
+    gw.stop();
+    server.join();
+}
+
 void test_changed_source_updates_version() {
     TempDir dir("holos_dict_ver");
     const auto pack_path = dir.path / "custom.hdict";
@@ -416,6 +496,7 @@ int main(int argc, char** argv) {
     test_requires_auth(fixtures_dir);
     test_dictionary_and_translation_contract(fixtures_dir);
     test_s77_s88_s96_s99_dictionary_regressions();
+    test_s111_stressed_homograph_translation_over_http();
     test_changed_source_updates_version();
     std::cout << "dictionary_service_contract: PASS\n";
     return 0;

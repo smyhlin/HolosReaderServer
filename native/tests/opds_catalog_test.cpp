@@ -373,7 +373,7 @@ int main() {
     require(bcov2 == jpg_bytes, "ed1 JPEG bytes exact");
 
     const auto fb_pos = p1.find("fallback_book");
-    const auto fb_id = extract_between(p1, "href=\"/v1/opds/books/", "/download\"", fb_pos);
+    const auto fb_id = extract_between(p1, "href=\"/v1/opds/books/", "/download", fb_pos);
     require(!fb_id.empty(), "fallback book id");
     const auto [hcov_miss, _4] = split_http(http_exchange(port,
         "GET /v1/opds/books/" + fb_id + "/cover HTTP/1.1\r\nHost: 127.0.0.1\r\n" + bearer_hdr + "\r\n"));
@@ -475,7 +475,7 @@ int main() {
         const std::string f_before = cat.render_feed(1, 20);
         require(f_before.find("Edition AAA") != std::string::npos, "S82 initial Edition AAA");
         const auto rep_pos = f_before.find("Edition AAA");
-        const auto rep_id = extract_between(f_before, "href=\"/v1/opds/books/", "/download\"", rep_pos);
+        const auto rep_id = extract_between(f_before, "href=\"/v1/opds/books/", "/download", rep_pos);
         const auto dl_v1 = cat.resolve_download(rep_id);
         require(dl_v1 && dl_v1->open_fd && *dl_v1->open_fd >= 0, "S95 open_fd snapshot");
 
@@ -538,6 +538,93 @@ int main() {
                     "S107 post-restart rev remains usable");
         }
 
+        // S109: Pinned OPDS snapshot acquisitions bind to the advertised EPUB edition over HTTP
+        {
+            const auto tmp109 = std::filesystem::temp_directory_path() / ("holos-opds-s109-" + std::to_string(::getpid()));
+            std::filesystem::remove_all(tmp109);
+            std::filesystem::create_directories(tmp109);
+            const std::string book_a = build_epub("Alpha First", "<dc:identifier id=\"pub\">urn:s109:a</dc:identifier>");
+            const std::string epub_ed_a = build_epub("Zeta Edition A", "<dc:identifier id=\"pub\">urn:s109:ed:a</dc:identifier>");
+            const std::string epub_ed_b = build_epub("Zeta Edition B Longer Title", "<dc:identifier id=\"pub\">urn:s109:ed:b-longer</dc:identifier>");
+            const std::string epub_ed_c = build_epub("Zeta Edition C Longer Title", "<dc:identifier id=\"pub\">urn:s109:ed:c-longer</dc:identifier>");
+            require(epub_ed_a.size() != epub_ed_b.size(), "S109 different-length fixture");
+            require(epub_ed_b.size() == epub_ed_c.size(), "S109 identical-length fixture");
+
+            write_bytes(tmp109 / "alpha.epub", book_a);
+            const auto zeta_path = tmp109 / "zeta.epub";
+            write_bytes(zeta_path, epub_ed_a);
+
+            holos::AudioAddonEngines addons109;
+            addons109.opds_catalog = std::make_shared<holos::OpdsCatalog>(tmp109);
+            const std::string tok109 = "s109-opds-edition-token-0123456789abcdef";
+            TestServer srv109(tok109, std::move(addons109));
+            const std::uint16_t port109 = srv109.gateway.port();
+            const std::string auth109 = "Authorization: Bearer " + tok109 + "\r\n";
+
+            // 1. Open page 1 (page_size=1) and grab pinned next link
+            const auto [hp1, bp1] = split_http(http_exchange(port109,
+                "GET /v1/opds/catalog.xml?page=1&page_size=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth109 + "\r\n"));
+            require(hp1.find("200 OK") != std::string::npos, "S109 page 1 200");
+            std::string next_href = extract_between(bp1, "rel=\"next\" href=\"", "\"");
+            for (std::size_t pos = 0; (pos = next_href.find("&amp;", pos)) != std::string::npos;) {
+                next_href.replace(pos, 5, "&");
+            }
+            require(!next_href.empty(), "S109 pinned next link present");
+
+            // 2. Replace zeta.epub with different-length Edition B before following pinned next link
+            write_bytes(tmp109 / ".zeta.tmp", epub_ed_b);
+            std::filesystem::rename(tmp109 / ".zeta.tmp", zeta_path);
+
+            const auto [hp2, bp2] = split_http(http_exchange(port109,
+                "GET " + next_href + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth109 + "\r\n"));
+            require(hp2.find("200 OK") != std::string::npos, "S109 pinned page 2 200");
+            require(bp2.find("Zeta Edition A") != std::string::npos, "S109 pinned page 2 advertises Edition A");
+            const std::string acq_a = extract_between(bp2, "rel=\"http://opds-spec.org/acquisition\" href=\"", "\"");
+            require(acq_a.find("?sha256=") != std::string::npos, "S109 acquisition link carries sha256 validator");
+
+            // 3. Downloading stale Edition A URL MUST return 410 opds_edition_changed
+            const auto [hd_stale_a, bd_stale_a] = split_http(http_exchange(port109,
+                "GET " + acq_a + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth109 + "\r\n"));
+            require(hd_stale_a.find("410 Gone") != std::string::npos, "S109 stale different-length acquisition returns 410");
+            require(bd_stale_a.find("opds_edition_changed") != std::string::npos, "S109 stale error code opds_edition_changed");
+
+            // 4. Refresh feed to get Edition B's acquisition URL, then replace with identical-length Edition C
+            const auto [hf_b, bf_b] = split_http(http_exchange(port109,
+                "GET /v1/opds/catalog.xml?page=1&page_size=20 HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth109 + "\r\n"));
+            require(hf_b.find("200 OK") != std::string::npos && bf_b.find("Zeta Edition B") != std::string::npos, "S109 refreshed feed shows Edition B");
+            const std::string acq_b = extract_between(bf_b, "rel=\"http://opds-spec.org/acquisition\" href=\"", "\"", bf_b.find("Zeta Edition B"));
+            require(acq_b != acq_a, "S109 Edition B has distinct validator");
+
+            write_bytes(tmp109 / ".zeta.tmp", epub_ed_c);
+            std::filesystem::rename(tmp109 / ".zeta.tmp", zeta_path);
+
+            const auto [hd_stale_b, bd_stale_b] = split_http(http_exchange(port109,
+                "GET " + acq_b + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth109 + "\r\n"));
+            require(hd_stale_b.find("410 Gone") != std::string::npos, "S109 stale identical-length acquisition returns 410");
+            require(bd_stale_b.find("opds_edition_changed") != std::string::npos, "S109 identical-length stale error code");
+
+            // 5. Refresh feed and acquire Edition C normally
+            const auto [hf_c, bf_c] = split_http(http_exchange(port109,
+                "GET /v1/opds/catalog.xml?page=1&page_size=20 HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth109 + "\r\n"));
+            require(hf_c.find("200 OK") != std::string::npos && bf_c.find("Zeta Edition C") != std::string::npos, "S109 refreshed feed shows Edition C");
+            const std::string acq_c = extract_between(bf_c, "rel=\"http://opds-spec.org/acquisition\" href=\"", "\"", bf_c.find("Zeta Edition C"));
+            const auto [hd_c, bd_c] = split_http(http_exchange(port109,
+                "GET " + acq_c + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth109 + "\r\n"));
+            require(hd_c.find("200 OK") != std::string::npos && bd_c == epub_ed_c, "S109 refreshed Edition C downloads cleanly");
+
+            // 6. Backward-compatible unpinned /download (no sha256 query) still streams current Edition C
+            const std::string unpinned = acq_c.substr(0, acq_c.find('?'));
+            const auto [hd_unp, bd_unp] = split_http(http_exchange(port109,
+                "GET " + unpinned + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth109 + "\r\n"));
+            require(hd_unp.find("200 OK") != std::string::npos && bd_unp == epub_ed_c, "S109 unpinned download serves current edition");
+
+            // 7. Malformed sha256 query returns 400
+            const auto [hd_bad, _bad] = split_http(http_exchange(port109,
+                "GET " + unpinned + "?sha256=not-a-hex-digest HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth109 + "\r\n"));
+            require(hd_bad.find("400 Bad Request") != std::string::npos, "S109 malformed sha256 returns 400");
+
+            std::filesystem::remove_all(tmp109);
+        }
         // S81: 501-book library exposes all 501 books across pages
         const auto tmp81 = std::filesystem::temp_directory_path() / ("holos-opds-s81-" + std::to_string(::getpid()));
         std::filesystem::remove_all(tmp81);

@@ -22,6 +22,7 @@ struct OpdsBookMeta {
     std::string filename;        // sanitized basename for Content-Disposition
     std::uint64_t file_size = 0;
     std::int64_t mtime_sec = 0;
+    std::string content_sha256;  // 64-char lowercase hex SHA-256 of the advertised EPUB edition
     std::string title;
     std::vector<std::string> authors;
     std::string language;
@@ -73,6 +74,7 @@ public:
     std::optional<OpdsCoverData> read_cover(std::string_view book_id) const;
 
     static bool valid_book_id(std::string_view id) noexcept;
+    static bool valid_sha256_hex(std::string_view hex) noexcept;
 
 private:
     struct CachedEntry {

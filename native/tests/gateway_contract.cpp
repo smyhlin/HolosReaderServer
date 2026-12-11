@@ -1436,10 +1436,17 @@ void run_timing_sidecar_emission_contract() {
                 const std::size_t base_frames = std::max<std::size_t>(
                     static_cast<std::size_t>(sample_rate_ / 20),
                     static_cast<std::size_t>((sp.utf16_end - sp.utf16_start) * (sample_rate_ / 100) / speed));
-                std::vector<std::int16_t> pcm(base_frames, 700);
-                if (!sink.send(pcm)) return holos::EngineResult::cancelled;
-                emitted += base_frames;
-                sink.emit_span(holos::TimingSpan{sp.utf16_start, sp.utf16_end, start_f, emitted});
+                // Emit exact span timing BEFORE the first chunk (matching SpeechModel multi-window order, #136).
+                sink.emit_span(holos::TimingSpan{sp.utf16_start, sp.utf16_end, start_f, start_f + base_frames});
+                const std::size_t chunk_frames = std::max<std::size_t>(1, base_frames / 3);
+                std::size_t remaining = base_frames;
+                while (remaining > 0) {
+                    const std::size_t n = std::min(remaining, chunk_frames);
+                    std::vector<std::int16_t> pcm(n, 700);
+                    if (!sink.send(pcm)) return holos::EngineResult::cancelled;
+                    emitted += n;
+                    remaining -= n;
+                }
                 any = true;
             }
             return any ? holos::EngineResult::completed : holos::EngineResult::failed;
@@ -1654,6 +1661,7 @@ void run_timing_sidecar_emission_contract() {
     struct ParsedLiveFrames {
         std::string audio_bytes;
         std::vector<nlohmann::json> spans;
+        std::vector<std::size_t> span_audio_byte_offsets;
         std::optional<nlohmann::json> end;
     };
     auto parse_live_frames = [](const std::string& body) -> ParsedLiveFrames {
@@ -1674,6 +1682,7 @@ void run_timing_sidecar_emission_contract() {
             if (ftype == holos::kLiveFrameAudio) {
                 res.audio_bytes.append(pl.data(), pl.size());
             } else if (ftype == holos::kLiveFrameTimingSpan) {
+                res.span_audio_byte_offsets.push_back(res.audio_bytes.size());
                 res.spans.push_back(nlohmann::json::parse(pl));
             } else if (ftype == holos::kLiveFrameTimingEnd) {
                 require(!res.end.has_value(), "duplicate TIMING_END frame");
@@ -1728,6 +1737,10 @@ void run_timing_sidecar_emission_contract() {
         require(frames.audio_bytes.size() == (legacy_pcm24_frames + 7200) * 2, "audio payload byte count exact");
         require(frames.spans.front().at("startFrame").get<std::uint64_t>() == 0, "frame 0 is first playable frame");
         require(frames.spans.back().at("endFrame").get<std::uint64_t>() == legacy_pcm24_frames, "last span ends at speechFrames");
+        for (std::size_t si = 0; si < frames.spans.size(); ++si) {
+            require(frames.span_audio_byte_offsets[si] <= frames.spans[si].at("startFrame").get<std::uint64_t>() * 2,
+                    "s136 live pcm24 TIMING_SPAN emitted before corresponding audio");
+        }
     }
 
     // 7d. Framed live PCM 48 kHz FlashSR (exact 2x frame scaling)
@@ -1742,6 +1755,10 @@ void run_timing_sidecar_emission_contract() {
         require(frames.spans.size() == 2 && frames.end.has_value(), "live flashsr 48k spans + end");
         require(frames.end->at("speechFrames").get<std::uint64_t>() == legacy_pcm24_frames * 2, "live 48k exact 2x frames");
         require(frames.spans.back().at("endFrame").get<std::uint64_t>() == legacy_pcm24_frames * 2, "live 48k zero drift");
+        for (std::size_t si = 0; si < frames.spans.size(); ++si) {
+            require(frames.span_audio_byte_offsets[si] <= frames.spans[si].at("startFrame").get<std::uint64_t>() * 2,
+                    "s136 live flashsr 48k TIMING_SPAN emitted before corresponding audio");
+        }
     }
 
 #ifdef HOLOS_OGG_OPUS
@@ -1755,6 +1772,7 @@ void run_timing_sidecar_emission_contract() {
         require(resp24.find("X-Holos-Audio-Format: ogg_opus") != std::string::npos, "timed opus format");
         const auto f24 = parse_live_frames(decode_chunked_body(resp24));
         require(f24.spans.size() == 2 && f24.end.has_value(), "live opus24 spans + end");
+        require(f24.span_audio_byte_offsets[0] == 0, "s136 live opus24 span 0 precedes first audio frame");
         require(f24.audio_bytes.size() > 32 && f24.audio_bytes.substr(0, 4) == "OggS", "live opus24 valid OggS stream");
         require(f24.end->at("speechFrames").get<std::uint64_t>() == legacy_pcm24_frames, "live opus24 speechFrames matches pcm24");
         require(f24.end->at("preSkip48k").get<int>() > 0, "live opus24 reports positive preSkip48k");
@@ -1767,6 +1785,7 @@ void run_timing_sidecar_emission_contract() {
         status(resp48, 200);
         const auto f48 = parse_live_frames(decode_chunked_body(resp48));
         require(f48.spans.size() == 2 && f48.end.has_value(), "live opus48 spans + end");
+        require(f48.span_audio_byte_offsets[0] == 0, "s136 live opus48 span 0 precedes first audio frame");
         require(f48.audio_bytes.substr(0, 4) == "OggS", "live opus48 valid OggS stream");
         require(f48.end->at("speechFrames").get<std::uint64_t>() == legacy_pcm24_frames * 2, "live opus48 speechFrames matches 48k");
         require(f48.end->at("preSkip48k").get<int>() > 0, "live opus48 reports positive preSkip48k");
@@ -2076,6 +2095,140 @@ void run_adaptive_transition_recipe_contract() {
     status(Client(gw_two.port(), delete_req("/v1/jobs/" + job_id)).rest(), 202);
 }
 
+void run_s137_http_retry_after_expiry_contract() {
+    struct LargeArtifactFake final : holos::Engine {
+        std::string_view voice() const noexcept override { return "holos-uk"; }
+        std::string_view recipe() const noexcept override { return "holos-fp32-speaker84-r4"; }
+        std::string_view backend() const noexcept override { return "fake-large"; }
+        holos::EngineResult synthesize(std::string_view, float, holos::PcmSink& sink) override {
+            // Emit 2 MiB PCM so a socket with small SO_RCVBUF pauses mid-stream during interruption.
+            std::vector<std::int16_t> chunk(65536, 123);
+            for (int i = 0; i < 16; ++i) {
+                if (!sink.send(chunk)) return holos::EngineResult::cancelled;
+            }
+            return holos::EngineResult::completed;
+        }
+    };
+
+    const auto base = std::chrono::steady_clock::now();
+    std::atomic<std::int64_t> offset_sec{0};
+    auto engine = std::make_shared<LargeArtifactFake>();
+    holos::AudioAddonEngines addons;
+    addons.jobs_clock = [&]() { return base + std::chrono::seconds(offset_sec.load(std::memory_order_acquire)); };
+    holos::Gateway gw("127.0.0.1", 0, key, engine, engine, {}, std::move(addons));
+    std::thread srv([&] { gw.serve(); });
+    struct StopGuard {
+        holos::Gateway& g;
+        std::thread& t;
+        ~StopGuard() { g.stop(); t.join(); }
+    } stop_guard{gw, srv};
+
+    auto submit_and_wait = [&](const std::string& job_key) {
+        const std::string body = R"({"config":{"recipe":"holos-fp32-speaker84-r4","speed":1.0},)"
+                                 R"("chapters":[{"id":1,"blocks":[{"id":1,"text":"Привіт"}]}]})";
+        const std::string put =
+            "PUT /v1/jobs/" + job_key + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " +
+            std::string(key) + "\r\nContent-Type: application/json\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        status(Client(gw.port(), put).rest(), 202);
+        for (int i = 0; i < 200; ++i) {
+            auto st = Client(gw.port(), req("/v1/jobs/" + job_key)).rest();
+            status(st, 200);
+            if (nlohmann::json::parse(json_body(st)).at("state") == "ready") return;
+            std::this_thread::sleep_for(5ms);
+        }
+        require(false, "s137 job did not become ready");
+    };
+
+    const std::string unconsumed_id = "13713713713713713713713713713701";
+    const std::string retried_id = "13713713713713713713713713713702";
+    const std::string released_id = "13713713713713713713713713713703";
+    submit_and_wait(unconsumed_id);
+    submit_and_wait(retried_id);
+    submit_and_wait(released_id);
+
+    auto open_partial_and_read_headers = [&](const std::string& path, std::string& out_headers) -> int {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        require(fd >= 0, "s137 socket");
+        const int rcvbuf = 4096;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(gw.port());
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        require(::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0, "s137 connect");
+        const std::string raw_req =
+            "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " +
+            std::string(key) + "\r\nConnection: close\r\n\r\n";
+        require(::send(fd, raw_req.data(), raw_req.size(), 0) == static_cast<ssize_t>(raw_req.size()), "s137 send");
+        std::string buf_str;
+        char buf[1024];
+        while (buf_str.find("\r\n\r\n") == std::string::npos) {
+            const auto n = ::recv(fd, buf, sizeof(buf), 0);
+            require(n > 0, "s137 recv headers");
+            buf_str.append(buf, static_cast<std::size_t>(n));
+        }
+        out_headers = buf_str.substr(0, buf_str.find("\r\n\r\n"));
+        status(out_headers, 200);
+        return fd;
+    };
+
+    auto extract_header = [](const std::string& headers, std::string_view name) {
+        const std::string needle = std::string(name) + ": ";
+        const auto pos = headers.find(needle);
+        require(pos != std::string::npos, "missing header");
+        const auto val_start = pos + needle.size();
+        const auto end = headers.find("\r\n", val_start);
+        return end == std::string::npos ? headers.substr(val_start) : headers.substr(val_start, end - val_start);
+    };
+
+    // Start partial download at +13m on retried_id and released_id.
+    offset_sec.store(13 * 60, std::memory_order_release);
+    std::string h_retried, h_released;
+    const int fd_retried = open_partial_and_read_headers("/v1/jobs/" + retried_id + "/chapters/1/chapter.wav", h_retried);
+    const int fd_released = open_partial_and_read_headers("/v1/jobs/" + released_id + "/chapters/1/chapter.wav", h_released);
+    const std::string expected_wav_sha = extract_header(h_retried, "X-Holos-Content-SHA256");
+    const std::string expected_wav_len = extract_header(h_retried, "Content-Length");
+
+    // Advance past 15m deadline (+16m), then disconnect both partial transfers.
+    offset_sec.store(16 * 60, std::memory_order_release);
+    ::close(fd_retried);
+    ::close(fd_released);
+    std::this_thread::sleep_for(50ms);
+
+    // At +17m: explicit DELETE on released_id purges it immediately.
+    offset_sec.store(17 * 60, std::memory_order_release);
+    status(Client(gw.port(), delete_req("/v1/jobs/" + released_id)).rest(), 202);
+    status(Client(gw.port(), req("/v1/jobs/" + released_id + "/chapters/1/chapter.wav")).rest(), 404);
+
+    // At +18m: unconsumed_id expired at 15m (404), while retried_id succeeds with identical SHA-256 & bytes!
+    offset_sec.store(18 * 60, std::memory_order_release);
+    status(Client(gw.port(), req("/v1/jobs/" + unconsumed_id)).rest(), 404);
+
+    auto retry_wav = Client(gw.port(), req("/v1/jobs/" + retried_id + "/chapters/1/chapter.wav")).rest();
+    status(retry_wav, 200);
+    const auto sep = retry_wav.find("\r\n\r\n");
+    require(sep != std::string::npos, "retry wav separator");
+    const std::string retry_hdr = retry_wav.substr(0, sep);
+    const std::string retry_body = retry_wav.substr(sep + 4);
+    require(extract_header(retry_hdr, "Content-Length") == expected_wav_len, "s137 retry Content-Length matches");
+    require(extract_header(retry_hdr, "X-Holos-Content-SHA256") == expected_wav_sha, "s137 retry SHA header matches");
+    require(std::to_string(retry_body.size()) == expected_wav_len, "s137 retry body size exact");
+    require(sha256_hex(retry_body) == expected_wav_sha, "s137 retry body SHA-256 exact");
+
+    for (const std::string_view fname : {"chapter.wav.idx", "chapter.wav.ready", "chapter.wav.timing.v1.json"}) {
+        auto resp = Client(gw.port(), req("/v1/jobs/" + retried_id + "/chapters/1/" + std::string(fname))).rest();
+        status(resp, 200);
+        const auto s2 = resp.find("\r\n\r\n");
+        require(sha256_hex(resp.substr(s2 + 4)) == extract_header(resp.substr(0, s2), "X-Holos-Content-SHA256"),
+                "s137 companion artifact SHA-256 matches on retry");
+    }
+
+    // After 5m retry grace elapses (+24m from t=0), retried_id expires cleanly (404).
+    offset_sec.store(24 * 60, std::memory_order_release);
+    status(Client(gw.port(), req("/v1/jobs/" + retried_id + "/chapters/1/chapter.wav")).rest(), 404);
+}
+
 int main() {
     try {
         run_contract();
@@ -2091,6 +2244,7 @@ int main() {
         run_timing_sidecar_emission_contract();
         run_bounded_timing_sidecar_contract();
         run_adaptive_transition_recipe_contract();
+        run_s137_http_retry_after_expiry_contract();
         std::cout << "Gateway socket contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -1,7 +1,9 @@
 #include "frontend.hpp"
+#include "speech_span.hpp"
 #include "timing_contract.hpp"
 #include <cassert>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -241,6 +243,112 @@ int main() {
         assert(validated->blocks.front().spans.size() == 36);
         assert(validated->blocks.back().granularity == TimingGranularity::block);
         assert(validated->blocks.back().spans.empty());
+    }
+
+    // 9. SpeechModel multi-window decoder emits TIMING_SPAN before first PCM chunk (#136)
+    {
+        auto req = [](bool cond, const char* msg) {
+            if (!cond) throw std::runtime_error(msg);
+        };
+        class FakeMultiWindowRuntime final : public holos::Runtime {
+        public:
+            std::size_t decode_calls = 0;
+            std::vector<Tensor> infer(Stage, const Inputs&, std::span<const std::string_view>) override {
+                return {};
+            }
+            std::vector<Tensor> decode_windows(std::span<const DecoderWindow> windows) override {
+                ++decode_calls;
+                std::vector<Tensor> out;
+                out.reserve(windows.size());
+                for (const auto& w : windows) {
+                    const auto width = static_cast<std::int64_t>(w.frame_to_token.size());
+                    out.push_back(Tensor{{1, width * 600}, F32(static_cast<std::size_t>(width * 600), 0.1f)});
+                }
+                return out;
+            }
+        };
+        struct Event {
+            bool is_span = false;
+            std::size_t u0 = 0, u1 = 0, pcm_len = 0, decode_calls = 0;
+            std::uint64_t start_f = 0, end_f = 0;
+        };
+        auto run_span = [&](const I64& durations, frontend::SpanBreak brk, bool& emitted,
+                            std::uint64_t& emitted_frames, std::size_t u0, std::size_t u1,
+                            std::vector<Event>& events, FakeMultiWindowRuntime& rt) {
+            int total_frames = 0;
+            I64 align;
+            for (std::size_t i = 0; i < durations.size(); ++i) {
+                total_frames += static_cast<int>(durations[i]);
+                align.resize(align.size() + static_cast<std::size_t>(durations[i]), static_cast<std::int64_t>(i));
+            }
+            Tensor enc0{{1, 512, static_cast<std::int64_t>(durations.size())}, F32{}};
+            Tensor voice{{1, 256}, F32(256, 0.0f)};
+            F32 f0(static_cast<std::size_t>(total_frames * 2), 0.0f);
+            F32 energy(static_cast<std::size_t>(total_frames * 2), 0.0f);
+            F32 source(static_cast<std::size_t>(total_frames * 600), 0.0f);
+            const bool ok = holos::detail::decode_and_emit_speech_span(
+                rt, enc0, durations, align, f0, energy, source, voice, false,
+                brk, true, emitted, emitted_frames, u0, u1, true,
+                [] { return false; },
+                [&](std::span<const float> pcm) {
+                    events.push_back({false, 0, 0, pcm.size(), rt.decode_calls, 0, 0});
+                    return true;
+                },
+                [&](std::size_t a, std::size_t b, std::uint64_t sf, std::uint64_t ef) {
+                    events.push_back({true, a, b, 0, rt.decode_calls, sf, ef});
+                });
+            req(ok, "s136 decode_and_emit_speech_span completed");
+        };
+
+        FakeMultiWindowRuntime rt;
+        std::vector<Event> events;
+        bool emitted = false;
+        std::uint64_t emitted_frames = 0;
+        // Sentence 1: 120 frames = 3 decoder windows -> 72,000 samples (no skip).
+        run_span({1, 119}, frontend::SpanBreak::None, emitted, emitted_frames, 0, 25, events, rt);
+        // Sentence 2: 80 frames = 2 decoder windows -> 48,000 samples preceded by 2,400-sample sentence pause.
+        run_span({1, 79}, frontend::SpanBreak::Sentence, emitted, emitted_frames, 26, 45, events, rt);
+
+        // Expected event order:
+        // [0] Span1 emit after decode_calls==1 (BEFORE win0 PCM!) [0, 72000)
+        // [1] Win0 PCM (24000)
+        // [2] Win1 PCM (24000)
+        // [3] Win2 PCM (24000)
+        // [4] Sentence pause (2400)
+        // [5] Span2 emit after decode_calls==4 (BEFORE span2 win0 PCM!) [74400, 122400)
+        // [6] Span2 Win0 PCM (24000)
+        // [7] Span2 Win1 PCM (24000)
+        req(events.size() == 8, "s136 exact 8 events for 3+2 window spans");
+        req(events[0].is_span && events[0].decode_calls == 1 &&
+            events[0].start_f == 0 && events[0].end_f == 72000 &&
+            events[0].u0 == 0 && events[0].u1 == 25,
+            "s136 span 1 timing emitted after window 0 before any audio");
+        req(!events[1].is_span && events[1].pcm_len == 24000, "s136 span 1 win 0 pcm");
+        req(!events[2].is_span && events[2].pcm_len == 24000, "s136 span 1 win 1 pcm");
+        req(!events[3].is_span && events[3].pcm_len == 24000, "s136 span 1 win 2 pcm");
+        req(!events[4].is_span && events[4].pcm_len == 2400, "s136 inter-span sentence pause");
+        req(events[5].is_span && events[5].decode_calls == 4 &&
+            events[5].start_f == 74400 && events[5].end_f == 122400 &&
+            events[5].u0 == 26 && events[5].u1 == 45,
+            "s136 span 2 timing emitted after pause and before span 2 first PCM");
+        req(!events[6].is_span && events[6].pcm_len == 24000, "s136 span 2 win 0 pcm");
+        req(!events[7].is_span && events[7].pcm_len == 24000, "s136 span 2 win 1 pcm");
+        req(emitted_frames == 122400, "s136 total emitted frames exact");
+
+        // Non-zero skip trimming entire window 0 (durations[0]=50 => skip=29280 > 24000):
+        // Span timing must wait until window 1 produces first audible PCM, then emit [0, 42720).
+        FakeMultiWindowRuntime rt_skip;
+        std::vector<Event> skip_events;
+        bool skip_emitted = false;
+        std::uint64_t skip_frames = 0;
+        run_span({50, 70}, frontend::SpanBreak::None, skip_emitted, skip_frames, 0, 18, skip_events, rt_skip);
+        req(skip_events.size() == 3, "s136 skip test skips empty win 0 cleanly");
+        req(skip_events[0].is_span && skip_events[0].decode_calls == 2 &&
+            skip_events[0].start_f == 0 && skip_events[0].end_f == 42720,
+            "s136 skip test emits exact trimmed duration before first audible chunk");
+        req(!skip_events[1].is_span && skip_events[1].pcm_len == 18720, "s136 skip win 1 remainder");
+        req(!skip_events[2].is_span && skip_events[2].pcm_len == 24000, "s136 skip win 2");
+        req(skip_frames == 42720, "s136 skip total emitted frames exact");
     }
 
     std::cout << "timing_contract_test passed\n";

@@ -18,6 +18,11 @@ struct PrivateVoice {
     std::string recipe;
 };
 
+struct PrivateVoiceCatalogSnapshot {
+    std::uint64_t catalog_generation = 0;
+    std::vector<PrivateVoice> voices;
+};
+
 class VoiceEnrollmentError : public RuntimeError {
 public:
     VoiceEnrollmentError(int status, const char* code) : RuntimeError(code), status(status) {}
@@ -40,6 +45,7 @@ public:
 
     std::vector<PrivateVoice> list(std::string_view owner_id = default_single_owner_id) const;
     std::uint64_t catalog_generation(std::string_view owner_id = default_single_owner_id) const;
+    PrivateVoiceCatalogSnapshot snapshot(std::string_view owner_id = default_single_owner_id) const;
     PrivateVoice enroll(std::string_view key, std::string_view fingerprint, std::string_view wav,
                         const Cancel& cancelled,
                         std::string_view owner_id = default_single_owner_id,

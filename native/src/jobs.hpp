@@ -70,6 +70,8 @@ public:
     using Clock = std::chrono::steady_clock;
     using ClockFn = std::function<Clock::time_point()>;
     static constexpr auto retention = std::chrono::minutes(15);
+    static constexpr auto retry_grace = std::chrono::minutes(5);
+    static constexpr auto max_retry_retention = std::chrono::minutes(45);
     struct Job {
         std::filesystem::path dir;
         std::vector<Chapter> chapters;
@@ -104,7 +106,11 @@ public:
         uint64_t timing_pcm_frames = 0;
         bool timing_recorded = false;
         std::shared_ptr<const void> generation_pin;
+        ClockFn clock;
+        std::mutex lease_mutex;
         std::atomic<size_t> active_downloads{0};
+        size_t active_lease_count = 0;
+        Clock::time_point last_download_ended{};
         Clock::time_point ended{};
         ~Job() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
     };
@@ -113,7 +119,11 @@ public:
     public:
         DownloadLease() = default;
         explicit DownloadLease(Handle job) noexcept : job_(std::move(job)) {
-            if (job_) job_->active_downloads.fetch_add(1, std::memory_order_acq_rel);
+            if (job_) {
+                std::lock_guard lock(job_->lease_mutex);
+                ++job_->active_lease_count;
+                job_->active_downloads.store(job_->active_lease_count, std::memory_order_release);
+            }
         }
         DownloadLease(const DownloadLease&) = delete;
         DownloadLease& operator=(const DownloadLease&) = delete;
@@ -130,7 +140,16 @@ public:
         const Handle& job() const noexcept { return job_; }
         void release() noexcept {
             if (job_) {
-                job_->active_downloads.fetch_sub(1, std::memory_order_acq_rel);
+                {
+                    std::lock_guard lock(job_->lease_mutex);
+                    if (job_->active_lease_count > 0) --job_->active_lease_count;
+                    job_->active_downloads.store(job_->active_lease_count, std::memory_order_release);
+                    if (job_->active_lease_count == 0 && job_->clock) {
+                        try {
+                            job_->last_download_ended = job_->clock();
+                        } catch (...) {}
+                    }
+                }
                 job_.reset();
             }
         }
@@ -151,10 +170,22 @@ private:
     bool stopping_ = false;
     uint64_t sequence_ = 0;
     std::thread worker_;
+    static bool is_job_expired(Job& job, Clock::time_point now) {
+        if (job.ended == Clock::time_point{}) return false;
+        std::lock_guard lock(job.lease_mutex);
+        const auto hard_deadline = job.ended + max_retry_retention;
+        if (now >= hard_deadline) return true;
+        if (job.active_lease_count > 0) return false;
+        auto effective_deadline = job.ended + retention;
+        if (job.last_download_ended != Clock::time_point{}) {
+            const auto grace_deadline = std::min(job.last_download_ended + retry_grace, hard_deadline);
+            effective_deadline = std::max(effective_deadline, grace_deadline);
+        }
+        return now >= effective_deadline;
+    }
     void purge_expired_locked(Clock::time_point now) {
         std::erase_if(jobs_, [now](const auto& item) {
-            const auto ended = item.second->ended;
-            return ended != Clock::time_point{} && now - ended >= retention;
+            return is_job_expired(*item.second, now);
         });
     }
     void record_job_timing(Job& job, TimingOutcome outcome, Clock::time_point ended,
@@ -512,6 +543,7 @@ public:
         auto generation = std::to_string(++sequence_);
         if (id.empty()) id = root_.filename().string() + "-" + generation;
         auto job = std::make_shared<Job>();
+        job->clock = now_;
         job->dir = root_ / generation;
         job->owner_id = owner_id;
         job->id = id;

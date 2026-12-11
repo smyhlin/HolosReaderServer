@@ -121,11 +121,96 @@ void run_emotion_receipt_failure_diagnostics() {
     require(ev.at("deliveryStatus") == "failed", "receipt/delivery failed");
 }
 
+void run_s137_paced_save_retry_after_expiry() {
+    const auto base = holos::Jobs::Clock::now();
+    std::atomic<std::int64_t> offset_sec{0};
+    auto fake_clock = [&]() { return base + std::chrono::seconds(offset_sec.load(std::memory_order_acquire)); };
+
+    auto engine = std::make_shared<StubEngine>();
+    holos::Jobs jobs(engine, {}, fake_clock);
+
+    struct ValidPacingJob final : holos::research::PacingJob {
+        void render(int, int, const holos::research::Stop&,
+                    const holos::SpeechModel::Emit& emit) override {
+            std::array<std::int16_t, 64> pcm{};
+            for (std::size_t i = 0; i < pcm.size(); ++i) pcm[i] = static_cast<std::int16_t>(i + 1);
+            emit(pcm);
+        }
+    };
+    auto pacing = std::make_shared<ValidPacingJob>();
+    holos::research::Block b1;
+    b1.chapter = 1;
+    b1.id = 1;
+    b1.speed_milli = 1000;
+    b1.emotion_recipe = "emotion-test-recipe";
+    b1.preparation_revision = "rev-1";
+    b1.pieces = {{"Привіт.", "holos-uk", "r1", true}};
+    pacing->blocks = {b1};
+    pacing->decisions = {holos::research::choose(b1, holos::research::exact_join(b1), holos::research::Logits{})};
+
+    holos::Segment seg{"Привіт.", engine};
+    holos::Block block{1, {std::move(seg)}};
+    holos::Chapter chapter{1, {std::move(block)}, {}};
+    std::string id;
+    {
+        std::lock_guard lock(jobs.mutex);
+        id = jobs.create({std::move(chapter)}, false, 1.0, true,
+                         "paced-s137-id", "fp-paced-s137", "r1", "",
+                         engine->rate(), false, false, pacing, {});
+        require(!id.empty(), "create paced s137 job");
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard lock(jobs.mutex);
+            auto job = jobs.lookup(id);
+            if (job && job->state == "ready") break;
+        }
+        std::this_thread::sleep_for(2ms);
+    }
+
+    holos::Artifact wav_meta, ready_meta;
+    std::filesystem::path job_dir;
+    {
+        offset_sec.store(13 * 60, std::memory_order_release);
+        std::lock_guard lock(jobs.mutex);
+        auto job = jobs.lookup(id);
+        require(job != nullptr && job->state == "ready", "paced job ready at +13m");
+        wav_meta = job->chapters[0].artifacts[0];
+        ready_meta = job->chapters[0].artifacts[2];
+        job_dir = job->dir;
+        auto lease = jobs.admit_download(job);
+        offset_sec.store(16 * 60, std::memory_order_release);
+        lease.release();
+    }
+
+    offset_sec.store(18 * 60, std::memory_order_release);
+    {
+        std::lock_guard lock(jobs.mutex);
+        auto job = jobs.lookup(id);
+        require(job != nullptr && job->state == "ready", "paced job retryable after nominal 15m expiry");
+        require(job->chapters[0].artifacts[0].sha256 == wav_meta.sha256 &&
+                job->chapters[0].artifacts[2].sha256 == ready_meta.sha256,
+                "paced job artifacts unchanged on retry");
+        require(job->pacing && job->pacing->terminal.contains("finalReceiptSha256"),
+                "paced terminal receipts preserved on retry");
+    }
+
+    offset_sec.store(21 * 60, std::memory_order_release);
+    {
+        std::lock_guard lock(jobs.mutex);
+        require(jobs.lookup(id) == nullptr, "paced job purged after 5m retry grace elapses");
+    }
+    require(!std::filesystem::exists(job_dir), "paced job spool dir deleted after grace exhaustion");
+}
+
 } // namespace
 
 int main() {
     try {
         run_emotion_receipt_failure_diagnostics();
+        run_s137_paced_save_retry_after_expiry();
         std::cout << "Emotion receipt diagnostics contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

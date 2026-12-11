@@ -1614,14 +1614,21 @@ void run_timing_sidecar_emission_contract() {
 
     // Mixed adaptive voices (2 segments in block 2 with different voices)
     const std::string mixed_recipe = caps.at("adaptiveVoices").at("offlineRecipe").get<std::string>();
+    std::string off_84_recipe, off_43_recipe;
+    for (const auto& entry : caps.at("adaptiveVoices").at("offline")) {
+        if (entry.at("voice") == "holos-uk") off_84_recipe = entry.at("recipe").get<std::string>();
+        if (entry.at("voice") == "holos-uk-speaker43") off_43_recipe = entry.at("recipe").get<std::string>();
+    }
+    require(off_84_recipe == "holos-fp32-speaker84-r4-vt135", "adaptive offline primary recipe includes transition policy");
+    require(off_43_recipe == "holos-fp32-speaker43-r4-vt135", "adaptive offline alternate recipe includes transition policy");
     const std::string mixed_payload =
         R"({"config":{"recipe":")" + mixed_recipe + R"(","speed":1.0,"textMode":"reader-prepared-v1","adaptiveVoiceVersion":1},)"
         R"("chapters":[{"id":7,"blocks":[)"
         R"({"id":2,"segments":[)"
-        R"({"text":"Він сказав:","voice":"holos-uk","recipe":"holos-fp32-speaker84-r4"},)"
-        R"({"text":"Привіт, друже!","voice":"holos-uk-speaker43","recipe":"holos-fp32-speaker43-r4"}]},)"
+        R"({"text":"Він сказав:","voice":"holos-uk","recipe":")" + off_84_recipe + R"("},)"
+        R"({"text":"Привіт, друже!","voice":"holos-uk-speaker43","recipe":")" + off_43_recipe + R"("}]},)"
         R"({"id":5,"segments":[)"
-        R"({"text":"Другий абзац.","voice":"holos-uk","recipe":"holos-fp32-speaker84-r4"}]}]}]})";
+        R"({"text":"Другий абзац.","voice":"holos-uk","recipe":")" + off_84_recipe + R"("}]}]}]})";
     run_and_verify_sidecar("66666666666666666666666666666666", mixed_payload, 24000, 2, 2);
 
     // 7. Opt-in Live metadata timing (liveTimingVersion: 1) across PCM 24/48 kHz, Opus 24/48 kHz,
@@ -1767,6 +1774,308 @@ void run_timing_sidecar_emission_contract() {
 #endif
 }
 
+void run_bounded_timing_sidecar_contract() {
+    struct DenseSentenceFake final : holos::Engine {
+        std::string_view voice() const noexcept override { return "holos-uk"; }
+        std::string_view recipe() const noexcept override { return "holos-fp32-speaker84-r4"; }
+        std::string_view model_id() const noexcept override { return "holos-tts"; }
+        std::string_view backend() const noexcept override { return "ort-cpu"; }
+        std::string_view offline_timing_granularity() const noexcept override { return "sentence"; }
+        bool supports_prepared_text() const noexcept override { return true; }
+        bool valid_prepared_text(std::string_view) const override { return true; }
+        holos::EngineResult synthesize(std::string_view, float, holos::PcmSink& sink) override {
+            std::array<std::int16_t, 12> pcm{100, -100, 80, -80, 60, -60, 40, -40, 20, -20, 10, -10};
+            return sink.send(pcm) ? holos::EngineResult::completed : holos::EngineResult::cancelled;
+        }
+        holos::EngineResult synthesize_prepared(std::string_view text, float, holos::PcmSink& sink) override {
+            const auto spans = holos::frontend::plan_speech_spans(text, 180, true);
+            if (spans.empty()) return holos::EngineResult::failed;
+            std::uint64_t emitted = 0;
+            for (const auto& sp : spans) {
+                std::array<std::int16_t, 4> pcm{120, -120, 80, -80};
+                if (!sink.send(pcm)) return holos::EngineResult::cancelled;
+                sink.emit_span(holos::TimingSpan{sp.utf16_start, sp.utf16_end, emitted, emitted + 4});
+                emitted += 4;
+            }
+            return holos::EngineResult::completed;
+        }
+    };
+
+    auto engine = std::make_shared<DenseSentenceFake>();
+    holos::Gateway gateway("127.0.0.1", 0, key, engine, engine);
+    std::thread worker([&] { gateway.serve(); });
+    struct StopGuard {
+        holos::Gateway& g;
+        std::thread& t;
+        ~StopGuard() { g.stop(); t.join(); }
+    } stop{gateway, worker};
+
+    auto caps_resp = Client(gateway.port(), req("/v1/capabilities")).rest();
+    status(caps_resp, 200);
+    const auto caps = nlohmann::json::parse(json_body(caps_resp));
+    require(caps.at("offline").at("timing").at("maxSidecarBytes") == holos::kOfflineTimingMaxSidecarBytes,
+            "s124 capabilities advertise 2 MiB sidecar byte limit");
+    require(caps.at("offline").at("timing").at("maxSidecarJsonValues") == holos::kOfflineTimingMaxJsonValues,
+            "s124 capabilities advertise bounded sidecar JSON value limit");
+
+    auto run_dense_case = [&](const std::string& job_key, int block_count, const std::string& text) {
+        nlohmann::json blocks = nlohmann::json::array();
+        for (int i = 1; i <= block_count; ++i) {
+            blocks.push_back({{"id", i}, {"text", text}});
+        }
+        const std::string payload = nlohmann::json{
+            {"config", {{"recipe", "holos-fp32-speaker84-r4"}, {"speed", 1.0}, {"textMode", "reader-prepared-v1"}}},
+            {"chapters", nlohmann::json::array({{{"id", 1}, {"blocks", std::move(blocks)}}})},
+        }.dump();
+        const std::string put_req =
+            "PUT /v1/jobs/" + job_key + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " +
+            std::string(key) + "\r\nContent-Type: application/json\r\nContent-Length: " +
+            std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
+        auto sub = Client(gateway.port(), put_req).rest();
+        status(sub, 202);
+        const auto sub_json = nlohmann::json::parse(json_body(sub));
+
+        nlohmann::json st_json;
+        const auto deadline = std::chrono::steady_clock::now() + 15s;
+        do {
+            auto st = Client(gateway.port(), req("/v1/jobs/" + job_key)).rest();
+            status(st, 200);
+            st_json = nlohmann::json::parse(json_body(st));
+            if (st_json.at("state") == "ready" || st_json.at("state") == "failed") break;
+            std::this_thread::sleep_for(5ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        require(st_json.at("state") == "ready", "s124 dense job reached ready");
+
+        auto ready_resp = Client(gateway.port(), req("/v1/jobs/" + job_key + "/chapters/1/chapter.wav.ready")).rest();
+        status(ready_resp, 200);
+        auto idx_resp = Client(gateway.port(), req("/v1/jobs/" + job_key + "/chapters/1/chapter.wav.idx")).rest();
+        status(idx_resp, 200);
+        auto sidecar_resp = Client(gateway.port(), req("/v1/jobs/" + job_key + "/chapters/1/chapter.wav.timing.v1.json")).rest();
+        status(sidecar_resp, 200);
+
+        const auto body = json_body(sidecar_resp);
+        require(body.size() <= holos::kOfflineTimingMaxSidecarBytes, "s124 sidecar strictly <= 2 MiB");
+        require(sidecar_resp.find("Content-Length: " + std::to_string(body.size()) + "\r\n") != std::string::npos,
+                "s124 sidecar Content-Length matches body");
+
+        const auto parsed = holos::parse_chapter_timing_json(body);
+        require(parsed.has_value(), "s124 sidecar parses");
+        require(holos::count_chapter_timing_json_values(*parsed) <= holos::kOfflineTimingMaxJsonValues,
+                "s124 sidecar JSON values within Reader budget");
+        const auto seed = sub_json.at("recipe").get<std::string>() + ":" +
+                          sub_json.at("requestSha256").get<std::string>() + ":" + job_key;
+        const auto expected_gen = sha256_hex(seed).substr(0, 40);
+
+        std::uint64_t ready_bytes = 0;
+        std::istringstream riss(json_body(ready_resp));
+        std::string line;
+        while (std::getline(riss, line)) {
+            if (line.rfind("dataBytes=", 0) == 0) ready_bytes = std::stoull(line.substr(10));
+        }
+        std::vector<holos::ExpectedBlockTiming> exp;
+        std::istringstream iiss(json_body(idx_resp));
+        int bid = 0;
+        std::uint64_t sf = 0, sp = 0;
+        while (iiss >> bid >> sf >> sp) exp.push_back({bid, sf, sp, text.size()});
+
+        const auto validated = holos::validate_chapter_timing(*parsed, expected_gen, 24000, ready_bytes, exp);
+        require(validated.has_value(), "s124 sidecar passes generation, dataBytes, and index validation");
+        status(Client(gateway.port(), delete_req("/v1/jobs/" + job_key)).rest(), 202);
+        return *validated;
+    };
+
+    // Control: below-limit chapter keeps all sentence spans intact.
+    std::string four_sentences = "Перше. Друге. Третє. Четверте.";
+    const auto ctrl = run_dense_case("12412412412412412412412412412401", 4, four_sentences);
+    require(ctrl.blocks.size() == 4, "s124 control 4 blocks");
+    for (const auto& blk : ctrl.blocks) {
+        require(blk.granularity == holos::TimingGranularity::sentence && blk.spans.size() == 4,
+                "s124 control preserves all sentence spans");
+    }
+
+    // Overflow: 1,024 blocks x 36 short sentences (> 2 MiB uncompacted!) stays <= 2 MiB with leading
+    // sentence spans preserved and trailing blocks explicitly downgraded to granularity="block".
+    std::string thirty_six_sentences;
+    for (int s = 0; s < 36; ++s) thirty_six_sentences += "Крок. ";
+    const auto dense = run_dense_case("12412412412412412412412412412402", 1024, thirty_six_sentences);
+    require(dense.blocks.size() == 1024, "s124 dense all 1024 blocks covered");
+    require(dense.blocks.front().granularity == holos::TimingGranularity::sentence &&
+            dense.blocks.front().spans.size() == 36,
+            "s124 dense preserves sentence spans on leading blocks");
+    require(dense.blocks.back().granularity == holos::TimingGranularity::block &&
+            dense.blocks.back().spans.empty(),
+            "s124 dense downgrades overflow blocks to explicit block fallback");
+}
+
+void run_adaptive_transition_recipe_contract() {
+    struct TransitionFake final : holos::Engine {
+        std::string voice_, recipe_;
+        TransitionFake(std::string voice, std::string recipe)
+            : voice_(std::move(voice)), recipe_(std::move(recipe)) {}
+        std::string_view voice() const noexcept override { return voice_; }
+        std::string_view recipe() const noexcept override { return recipe_; }
+        std::string_view model_id() const noexcept override { return "holos-tts"; }
+        std::string_view backend() const noexcept override { return "ort-cpu"; }
+        std::string_view offline_timing_granularity() const noexcept override { return "sentence"; }
+        bool supports_prepared_text() const noexcept override { return true; }
+        bool valid_prepared_text(std::string_view) const override { return true; }
+        holos::NarrationControlSupport narration_control_support(bool) const noexcept override { return {true, true}; }
+        holos::EngineResult synthesize(std::string_view, float, holos::PcmSink& sink) override {
+            std::array<std::int16_t, 4> pcm{120, -120, 80, -80};
+            return sink.send(pcm) ? holos::EngineResult::completed : holos::EngineResult::cancelled;
+        }
+        holos::EngineResult synthesize_prepared(std::string_view text, float, holos::PcmSink& sink) override {
+            // Emit 3,600 frames (150 ms at 24 kHz) per segment with a single sentence span.
+            std::vector<std::int16_t> pcm(3600, 120);
+            if (!sink.send(pcm)) return holos::EngineResult::cancelled;
+            sink.emit_span(holos::TimingSpan{0, text.size(), 0, 3600});
+            return holos::EngineResult::completed;
+        }
+    };
+
+    auto v84_live = std::make_shared<TransitionFake>("holos-uk", "holos-fp32-speaker84-r4");
+    auto v84_off = std::make_shared<TransitionFake>("holos-uk", "holos-fp32-speaker84-r4");
+    auto v43_live = std::make_shared<TransitionFake>("holos-uk-speaker43", "holos-fp32-speaker43-r4");
+    auto v43_off = std::make_shared<TransitionFake>("holos-uk-speaker43", "holos-fp32-speaker43-r4");
+    auto vhaska_live = std::make_shared<TransitionFake>("holos-uk-haska", "holos-fp32-haska-r4");
+    auto vhaska_off = std::make_shared<TransitionFake>("holos-uk-haska", "holos-fp32-haska-r4");
+
+    holos::Gateway gw_two("127.0.0.1", 0, key, v84_live, v84_off,
+                          holos::AdaptiveEngines{{v43_live}, {v43_off}});
+    std::thread t_two([&] { gw_two.serve(); });
+    holos::Gateway gw_three("127.0.0.1", 0, key, v84_live, v84_off,
+                            holos::AdaptiveEngines{{v43_live, vhaska_live}, {v43_off, vhaska_off}});
+    std::thread t_three([&] { gw_three.serve(); });
+    struct StopBoth {
+        holos::Gateway& a;
+        std::thread& ta;
+        holos::Gateway& b;
+        std::thread& tb;
+        ~StopBoth() { a.stop(); ta.join(); b.stop(); tb.join(); }
+    } guard{gw_two, t_two, gw_three, t_three};
+
+    const auto caps_two = nlohmann::json::parse(json_body(Client(gw_two.port(), req("/v1/capabilities")).rest()));
+    const auto caps_three = nlohmann::json::parse(json_body(Client(gw_three.port(), req("/v1/capabilities")).rest()));
+
+    // Live and non-adaptive offline recipes remain unchanged.
+    require(caps_two.at("live").at("recipe") == "holos-fp32-speaker84-r4", "s126 live recipe unchanged");
+    require(caps_two.at("offline").at("recipe") == "holos-fp32-speaker84-r4", "s126 non-adaptive offline recipe unchanged");
+    require(caps_two.at("adaptiveVoices").at("voiceTransitionPauseMs") == 135, "s126 transition policy advertised");
+
+    auto find_off_recipe = [](const nlohmann::json& caps, std::string_view voice) {
+        for (const auto& v : caps.at("adaptiveVoices").at("offline")) {
+            if (v.at("voice") == voice) return v.at("recipe").get<std::string>();
+        }
+        return std::string{};
+    };
+    const auto r84_two = find_off_recipe(caps_two, "holos-uk");
+    const auto r43_two = find_off_recipe(caps_two, "holos-uk-speaker43");
+    const auto r84_three = find_off_recipe(caps_three, "holos-uk");
+    const auto r43_three = find_off_recipe(caps_three, "holos-uk-speaker43");
+
+    require(r84_two == "holos-fp32-speaker84-r4-vt135" && r43_two == "holos-fp32-speaker43-r4-vt135",
+            "s126 adaptive offline per-voice recipes include transition tag");
+    // Unrelated catalog addition changes aggregate offlineRecipe but leaves selected per-voice recipes intact.
+    require(caps_two.at("adaptiveVoices").at("offlineRecipe") != caps_three.at("adaptiveVoices").at("offlineRecipe"),
+            "s126 catalog addition changes aggregate offlineRecipe");
+    require(r84_two == r84_three && r43_two == r43_three,
+            "s126 unrelated catalog addition preserves selected per-voice offline recipes");
+
+    const std::string cat_recipe = caps_two.at("adaptiveVoices").at("offlineRecipe").get<std::string>();
+    const std::string job_id = "12612612612612612612612612612601";
+
+    // Stale pre-transition per-voice recipe (missing -vt135) must be rejected with 412 recipe_changed.
+    const std::string stale_body = nlohmann::json{
+        {"config", {{"recipe", cat_recipe}, {"speed", 1.0}, {"textMode", "reader-prepared-v1"}, {"adaptiveVoiceVersion", 1}}},
+        {"chapters", nlohmann::json::array({
+            {{"id", 1}, {"blocks", nlohmann::json::array({
+                {{"id", 1}, {"segments", nlohmann::json::array({
+                    {{"text", "Привіт"}, {"voice", "holos-uk"}, {"recipe", "holos-fp32-speaker84-r4"}},
+                    {{"text", "Світ"}, {"voice", "holos-uk-speaker43"}, {"recipe", "holos-fp32-speaker43-r4"}},
+                })}}
+            })}}
+        })},
+    }.dump();
+    auto stale_resp = Client(gw_two.port(),
+        "PUT /v1/jobs/" + job_id + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + std::string(key) +
+        "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(stale_body.size()) +
+        "\r\nConnection: close\r\n\r\n" + stale_body).rest();
+    status(stale_resp, 412);
+    require(stale_resp.find("recipe_changed") != std::string::npos, "s126 stale pre-transition recipe returns 412");
+
+    // Fresh adaptive save with:
+    // - Block 1: mixed voices without explicit breakMs -> 135 ms (3,240 frames) gap -> 2nd voice starts at 3,600 + 3,240 = 6,840!
+    // - Block 2: same voice without explicit breakMs -> 0 ms gap -> 2nd segment starts at 3,600!
+    // - Block 3: mixed voices with explicit breakMs = 200 ms (4,800 frames >= 135 ms) -> 2nd voice starts at 3,600 + 4,800 = 8,400!
+    const std::string fresh_body = nlohmann::json{
+        {"config", {
+            {"recipe", cat_recipe}, {"speed", 1.0}, {"textMode", "reader-prepared-v1"},
+            {"adaptiveVoiceVersion", 1}, {"narrationControlsVersion", 1},
+            {"narrationControlsRecipe", "narration-controls-v1"},
+        }},
+        {"chapters", nlohmann::json::array({
+            {{"id", 1}, {"blocks", nlohmann::json::array({
+                {{"id", 1}, {"segments", nlohmann::json::array({
+                    {{"text", "Один"}, {"voice", "holos-uk"}, {"recipe", r84_two}},
+                    {{"text", "Два"}, {"voice", "holos-uk-speaker43"}, {"recipe", r43_two}},
+                })}},
+                {{"id", 2}, {"segments", nlohmann::json::array({
+                    {{"text", "Три"}, {"voice", "holos-uk"}, {"recipe", r84_two}},
+                    {{"text", "Чотири"}, {"voice", "holos-uk"}, {"recipe", r84_two}},
+                })}},
+                {{"id", 3}, {"segments", nlohmann::json::array({
+                    {{"text", "П'ять"}, {"voice", "holos-uk"}, {"recipe", r84_two}, {"narrationControl", {{"breakMs", 200}}}},
+                    {{"text", "Шість"}, {"voice", "holos-uk-speaker43"}, {"recipe", r43_two}},
+                })}},
+            })}}
+        })},
+    }.dump();
+
+    auto put1 = Client(gw_two.port(),
+        "PUT /v1/jobs/" + job_id + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + std::string(key) +
+        "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(fresh_body.size()) +
+        "\r\nConnection: close\r\n\r\n" + fresh_body).rest();
+    status(put1, 202);
+    auto put2 = Client(gw_two.port(),
+        "PUT /v1/jobs/" + job_id + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + std::string(key) +
+        "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(fresh_body.size()) +
+        "\r\nConnection: close\r\n\r\n" + fresh_body).rest();
+    status(put2, 202);
+    require(json_body(put1) == json_body(put2), "s126 exact-byte retry returns identical receipt");
+    const auto sub_json = nlohmann::json::parse(json_body(put1));
+
+    nlohmann::json st_json;
+    for (int i = 0; i < 200; ++i) {
+        auto st = Client(gw_two.port(), req("/v1/jobs/" + job_id)).rest();
+        status(st, 200);
+        st_json = nlohmann::json::parse(json_body(st));
+        if (st_json.at("state") == "ready") break;
+        std::this_thread::sleep_for(5ms);
+    }
+    require(st_json.at("state") == "ready", "s126 adaptive job ready");
+
+    auto sidecar_resp = Client(gw_two.port(), req("/v1/jobs/" + job_id + "/chapters/1/chapter.wav.timing.v1.json")).rest();
+    status(sidecar_resp, 200);
+    const auto sidecar = holos::parse_chapter_timing_json(json_body(sidecar_resp));
+    require(sidecar.has_value() && sidecar->blocks.size() == 3, "s126 sidecar has 3 blocks");
+    const auto expected_seed = sub_json.at("recipe").get<std::string>() + ":" +
+                               sub_json.at("requestSha256").get<std::string>() + ":" + job_id;
+    require(sidecar->generation == sha256_hex(expected_seed).substr(0, 40), "s126 timing generation bound to new recipe");
+
+    // Verify exact frame offsets:
+    require(sidecar->blocks[0].spans.size() == 2 &&
+            sidecar->blocks[0].spans[1].start_frame == 3600 + 3240,
+            "s126 mixed voices without breakMs insert exact 135ms (3240 frames) gap");
+    require(sidecar->blocks[1].spans.size() == 2 &&
+            sidecar->blocks[1].spans[1].start_frame == 3600,
+            "s126 same-voice control inserts 0 transition gap");
+    require(sidecar->blocks[2].spans.size() == 2 &&
+            sidecar->blocks[2].spans[1].start_frame == 3600 + 4800,
+            "s126 explicit 200ms breakMs not inflated by transition pause");
+
+    status(Client(gw_two.port(), delete_req("/v1/jobs/" + job_id)).rest(), 202);
+}
+
 int main() {
     try {
         run_contract();
@@ -1780,6 +2089,8 @@ int main() {
         run_optional_timing_publication_contract();
         run_operator_metrics_correlation();
         run_timing_sidecar_emission_contract();
+        run_bounded_timing_sidecar_contract();
+        run_adaptive_transition_recipe_contract();
         std::cout << "Gateway socket contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

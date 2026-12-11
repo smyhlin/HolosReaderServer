@@ -278,6 +278,11 @@ int main() {
         if (v.at("voice") == "supertonic-3-f1") super_m48_recipe = v.at("recipe");
         if (v.at("voice") == "holos-uk-speaker43") limited_m48_recipe = v.at("recipe");
     }
+    std::string holos_off_m48_recipe, super_off_m48_recipe;
+    for (const auto& v : caps.at("mixedVoiceCatalog").at("offline")) {
+        if (v.at("voice") == "holos-uk") holos_off_m48_recipe = v.at("recipe");
+        if (v.at("voice") == "supertonic-3-f1") super_off_m48_recipe = v.at("recipe");
+    }
     const std::string mixed_off_recipe = caps.at("mixedVoiceCatalog").at("offlineRecipe");
 
     // 2. Unsupported / invalid controls return clear 400 errors.
@@ -386,15 +391,15 @@ int main() {
             {"chapters", Json::array({
                 {{"id", 3}, {"blocks", Json::array({
                     {{"id", 2}, {"segments", Json::array({
-                        {{"text", t_narrator}, {"voice", "holos-uk"}, {"recipe", holos_m48_recipe},
+                        {{"text", t_narrator}, {"voice", "holos-uk"}, {"recipe", holos_off_m48_recipe},
                          {"narrationControl", {{"rate", 0.85}, {"breakMs", 300}}}},
-                        {{"text", t_system}, {"voice", "supertonic-3-f1"}, {"recipe", super_m48_recipe},
+                        {{"text", t_system}, {"voice", "supertonic-3-f1"}, {"recipe", super_off_m48_recipe},
                          {"narrationControl", {{"rate", 1.25}, {"breakMs", 150}}}}
                     })}},
                     {{"id", 7}, {"segments", Json::array({
-                        {{"text", t_narrator}, {"voice", "supertonic-3-f1"}, {"recipe", super_m48_recipe},
+                        {{"text", t_narrator}, {"voice", "supertonic-3-f1"}, {"recipe", super_off_m48_recipe},
                          {"narrationControl", {{"rate", 0.85}, {"breakMs", 200}}}},
-                        {{"text", t_system}, {"voice", "holos-uk"}, {"recipe", holos_m48_recipe},
+                        {{"text", t_system}, {"voice", "holos-uk"}, {"recipe", holos_off_m48_recipe},
                          {"narrationControl", {{"rate", 1.25}, {"breakMs", 100}}}}
                     })}}
                 })}}

@@ -86,22 +86,28 @@ class ChapterWriter {
         if (timing_generation_.empty()) return std::nullopt;
         const auto staged = dir_ / "chapter.wav.timing.v1.json.part";
         const auto final = dir_ / timing_sidecar_name;
-        const auto payload = to_json(ChapterTimingSidecar{
+        const auto payload = serialize_bounded_chapter_timing_json(ChapterTimingSidecar{
             .generation = std::move(timing_generation_),
             .sample_rate = rate_,
             .data_bytes = bytes_,
             .block_count = blocks_,
             .text_units = std::move(timing_text_units_),
             .blocks = std::move(block_timings_),
-        }).dump();
+        });
+        if (!payload.has_value()) {
+            std::error_code ec;
+            std::filesystem::remove_all(staged, ec);
+            std::filesystem::remove_all(final, ec);
+            return std::nullopt;
+        }
         try {
             std::ofstream out;
             out.exceptions(std::ios::badbit | std::ios::failbit);
             out.open(staged, std::ios::binary);
-            out << payload;
+            out << *payload;
             out.close();
             auto artifact = measure_artifact(staged);
-            if (artifact.bytes != payload.size()) throw std::runtime_error("artifact_size");
+            if (artifact.bytes != payload->size()) throw std::runtime_error("artifact_size");
             std::filesystem::rename(staged, final);
             return artifact;
         } catch (const std::runtime_error&) {

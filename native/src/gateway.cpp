@@ -127,6 +127,7 @@ std::string_view reason(int status) {
         case 500: return "Internal Server Error";
         case 503: return "Service Unavailable";
         case 505: return "HTTP Version Not Supported";
+        case 507: return "Insufficient Storage";
         default: return "Error";
     }
 }
@@ -599,7 +600,7 @@ constexpr std::string_view voice_plan_prefix = "holos-adaptive-voice-plan-v1\n";
 
 bool valid_adaptive_id(std::string_view id) {
     constexpr std::string_view allowed="abcdefghijklmnopqrstuvwxyz0123456789-_.";
-    return !id.empty() && id.size()<=96 && id.find_first_not_of(allowed)==id.npos;
+    return !id.empty() && id.size()<=128 && id.find_first_not_of(allowed)==id.npos;
 }
 
 std::string sha256(std::string_view bytes) {
@@ -665,6 +666,59 @@ bool requests_addons(const nlohmann::json& config) {
     return config.contains("audioAddonVersion") || config.contains("audioAddons");
 }
 using EngineHandle=std::shared_ptr<Engine>;
+
+constexpr std::string_view adaptive_offline_transition_tag = "-vt135";
+
+std::string adaptive_offline_voice_recipe(std::string_view base_recipe) {
+    if (base_recipe.ends_with(adaptive_offline_transition_tag)) {
+        return std::string(base_recipe);
+    }
+    return std::string(base_recipe) + std::string(adaptive_offline_transition_tag);
+}
+
+// Tags adaptive offline voice profiles with the Save worker's 135 ms inter-voice
+// transition policy (#126) so fresh adaptive saves and Reader compatibility keys
+// distinguish post-transition caches from pre-upgrade downloads without altering
+// live or non-adaptive offline recipes.
+class AdaptiveOfflineVoiceEngine final : public Engine {
+    EngineHandle source_;
+    std::string recipe_;
+public:
+    explicit AdaptiveOfflineVoiceEngine(EngineHandle source)
+        : source_(std::move(source)),
+          recipe_(adaptive_offline_voice_recipe(source_->recipe())) {}
+    std::string_view voice() const noexcept override { return source_->voice(); }
+    std::string_view recipe() const noexcept override { return recipe_; }
+    std::string_view model_id() const noexcept override { return source_->model_id(); }
+    std::string_view backend() const noexcept override { return source_->backend(); }
+    int rate() const noexcept override { return source_->rate(); }
+    std::string_view offline_timing_granularity() const noexcept override {
+        return source_->offline_timing_granularity();
+    }
+    std::string_view live_timing_granularity() const noexcept override {
+        return source_->live_timing_granularity();
+    }
+    bool supports_prepared_text() const noexcept override { return source_->supports_prepared_text(); }
+    bool valid_prepared_text(std::string_view text) const override { return source_->valid_prepared_text(text); }
+    NarrationControlSupport narration_control_support(bool is_live) const noexcept override {
+        return source_->narration_control_support(is_live);
+    }
+    EngineResult synthesize(std::string_view text, float speed, PcmSink& sink) override {
+        return source_->synthesize(text, speed, sink);
+    }
+    EngineResult synthesize_prepared(std::string_view text, float speed, PcmSink& sink) override {
+        return source_->synthesize_prepared(text, speed, sink);
+    }
+};
+
+VoiceCatalog wrap_adaptive_offline_catalog(const VoiceCatalog& catalog) {
+    VoiceCatalog out;
+    out.reserve(catalog.size());
+    for (const auto& entry : catalog) {
+        out.push_back(std::make_shared<AdaptiveOfflineVoiceEngine>(entry));
+    }
+    return out;
+}
 
 // An alternate 48 kHz profile lets an adaptive plan switch between native
 // voice rates without reopening the Android AudioTrack or corrupting WAV offsets.
@@ -1125,10 +1179,16 @@ struct GatewayState {
         for (const auto& voice:voices) {
             auto dry=addons.private_voice(voice,offline,false);
             if (dry) {
-                if (!mixed_offline.empty()) profiles.mixed.push_back(std::make_shared<Pcm48Engine>(dry));
+                if (!mixed_offline.empty()) {
+                    EngineHandle mixed_engine = std::make_shared<Pcm48Engine>(dry);
+                    if (offline) mixed_engine = std::make_shared<AdaptiveOfflineVoiceEngine>(std::move(mixed_engine));
+                    profiles.mixed.push_back(std::move(mixed_engine));
+                }
+                if (offline) dry = std::make_shared<AdaptiveOfflineVoiceEngine>(std::move(dry));
                 profiles.dry.push_back(std::move(dry));
             }
             if (auto flash=addons.private_voice(voice,offline,true)) {
+                if (offline) flash = std::make_shared<AdaptiveOfflineVoiceEngine>(std::move(flash));
                 if (!mixed_flash_offline.empty()) profiles.mixed_flash.push_back(flash);
                 profiles.flash.push_back(std::move(flash));
             }
@@ -3023,6 +3083,7 @@ struct GatewayState {
                                            const VoiceCatalog& enrolled_live={},const VoiceCatalog& enrolled_offline={}) {
                     Json descriptor{{"version",1},{"live",adaptive_descriptors(live,enrolled_live,true)},{"offline",adaptive_descriptors(offline,enrolled_offline,false)}};
                     if (!recipe.empty()) descriptor["offlineRecipe"]=recipe;
+                    if (!offline.empty()) descriptor["voiceTransitionPauseMs"]=135;
                     return descriptor;
                 };
                 const bool extended=!legacy_adaptive_live.empty();
@@ -3040,7 +3101,10 @@ struct GatewayState {
                 if (!flash_adaptive_live.empty() || !flash_adaptive_offline.empty()) {
                     Json combined{{"addons",{flashsr_addon_id}},{"live",adaptive_descriptors(flash_adaptive_live,private_live.flash,true)},
                                   {"offline",adaptive_descriptors(flash_adaptive_offline,private_offline.flash)}};
-                    if (!flash_adaptive_offline.empty()) combined["offlineRecipe"]=flash_adaptive_offline_recipe;
+                    if (!flash_adaptive_offline.empty()) {
+                        combined["offlineRecipe"]=flash_adaptive_offline_recipe;
+                        combined["voiceTransitionPauseMs"]=135;
+                    }
                     result["adaptiveVoices"]["audioAddons"]=Json::array({std::move(combined)});
                 }
             }
@@ -3502,12 +3566,30 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
     if (!state_->legacy_adaptive_live.empty() && !state_->adaptive_offline.empty()) {
         state_->mixed_live=make_pcm48_catalog(state_->adaptive_live);
         state_->mixed_offline=make_pcm48_catalog(state_->adaptive_offline);
-        state_->mixed_offline_recipe=adaptive_recipe(state_->mixed_offline);
         if (!state_->flash_adaptive_live.empty() && !state_->flash_adaptive_offline.empty()) {
             state_->mixed_flash_live=make_pcm48_catalog(state_->adaptive_live,state_->flash_adaptive_live);
             state_->mixed_flash_offline=make_pcm48_catalog(state_->adaptive_offline,state_->flash_adaptive_offline);
-            state_->mixed_flash_offline_recipe=adaptive_recipe(state_->mixed_flash_offline,true);
         }
+    }
+    if (!state_->adaptive_offline.empty()) {
+        state_->adaptive_offline = wrap_adaptive_offline_catalog(state_->adaptive_offline);
+        state_->adaptive_offline_recipe = adaptive_recipe(state_->adaptive_offline);
+    }
+    if (!state_->legacy_adaptive_offline.empty()) {
+        state_->legacy_adaptive_offline = wrap_adaptive_offline_catalog(state_->legacy_adaptive_offline);
+        state_->legacy_adaptive_offline_recipe = adaptive_recipe(state_->legacy_adaptive_offline);
+    }
+    if (!state_->flash_adaptive_offline.empty()) {
+        state_->flash_adaptive_offline = wrap_adaptive_offline_catalog(state_->flash_adaptive_offline);
+        state_->flash_adaptive_offline_recipe = adaptive_recipe(state_->flash_adaptive_offline, true);
+    }
+    if (!state_->mixed_offline.empty()) {
+        state_->mixed_offline = wrap_adaptive_offline_catalog(state_->mixed_offline);
+        state_->mixed_offline_recipe = adaptive_recipe(state_->mixed_offline);
+    }
+    if (!state_->mixed_flash_offline.empty()) {
+        state_->mixed_flash_offline = wrap_adaptive_offline_catalog(state_->mixed_flash_offline);
+        state_->mixed_flash_offline_recipe = adaptive_recipe(state_->mixed_flash_offline, true);
     }
     state_->addons=std::move(addons);
     state_->engine = std::move(engine);

@@ -140,6 +140,25 @@ std::optional<std::string> read_file_nofollow(
     return out;
 }
 
+bool valid_segment_filename(std::string_view name) noexcept {
+    if (!name.starts_with("seg-") || !name.ends_with(".json")) return false;
+    const auto inner = name.substr(4, name.size() - 9);
+    const auto dash = inner.find('-');
+    if (dash == std::string_view::npos || dash == 0 || dash + 1 >= inner.size()) return false;
+    const auto a = inner.substr(0, dash);
+    const auto b = inner.substr(dash + 1);
+    auto all_digits = [](std::string_view s) noexcept {
+        return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+    };
+    return all_digits(a) && all_digits(b);
+}
+
+void cleanup_files(const std::vector<std::filesystem::path>& paths) noexcept {
+    for (const auto& p : paths) {
+        ::unlink(p.c_str());
+    }
+}
+
 } // namespace
 
 bool valid_sync_owner_id(std::string_view id) noexcept {
@@ -147,18 +166,36 @@ bool valid_sync_owner_id(std::string_view id) noexcept {
 }
 
 struct SyncStore::OwnerLog {
+    struct SegmentMeta {
+        std::string file;
+        std::uint64_t first_seq = 0;
+        std::uint64_t last_seq = 0;
+        std::uint64_t bytes = 0;
+    };
+
     std::uint64_t latest_seq = 0;
     std::uint64_t generation = 0;
     // Keyed by "<entityType>:<syncId>"
     std::unordered_map<std::string, Json> entities;
-    // Append-only committed events ordered by serverSeq
+    // Active tail of append-only committed events ordered by serverSeq
     std::vector<Json> events;
-    // Keyed by eventId -> original EventResult JSON
-    std::unordered_map<std::string, Json> applied_events;
+    // Keyed by eventId -> original EventResult JSON (active in state.json)
+    std::unordered_map<std::string, Json> active_applied_events;
+    // Keyed by eventId -> original EventResult JSON (archived in immutable cold segments)
+    std::unordered_map<std::string, Json> archived_applied_events;
+    // Ordered immutable cold history segments under segments/
+    std::vector<SegmentMeta> segments;
 };
 
-SyncStore::SyncStore(std::filesystem::path state_root) : state_root_(std::move(state_root)) {
+SyncStore::SyncStore(
+    std::filesystem::path state_root,
+    std::size_t max_snapshot_bytes,
+    std::size_t max_owner_bytes)
+    : state_root_(std::move(state_root)),
+      max_snapshot_bytes_(max_snapshot_bytes),
+      max_owner_bytes_(std::max(max_owner_bytes, max_snapshot_bytes)) {
     if (state_root_.empty()) throw RuntimeError("sync_state_root_empty");
+    if (max_snapshot_bytes_ < 1024) throw RuntimeError("sync_max_snapshot_invalid");
     ensure_dir_0700(state_root_);
     ensure_dir_0700(state_root_ / "owners");
 }
@@ -179,8 +216,9 @@ SyncStore::OwnerLog& SyncStore::load_owner_locked(const std::string& owner_id) {
     // histories > 4 MiB remain readable after restart (#93).
     OwnerStoreRoot store_root(state_root_);
     (void)store_root.for_owner_id(owner_id, "sync");
-    const auto state_path = owner_sync_dir(owner_id) / "state.json";
-    if (const auto raw = read_file_nofollow(state_path, sync_max_snapshot_bytes)) {
+    const auto sync_dir = owner_sync_dir(owner_id);
+    const auto state_path = sync_dir / "state.json";
+    if (const auto raw = read_file_nofollow(state_path, max_snapshot_bytes_)) {
         const auto parsed = Json::parse(*raw, nullptr, false);
         // Reject damaged/corrupt snapshots instead of resetting and overwriting the owner log (#91).
         if (!parsed.is_object() ||
@@ -204,7 +242,59 @@ SyncStore::OwnerLog& SyncStore::load_owner_locked(const std::string& owner_id) {
         }
         for (const auto& [k, v] : parsed["appliedEvents"].items()) {
             if (!v.is_object()) throw RuntimeError("sync_store_corrupt_snapshot");
-            log->applied_events.emplace(k, v);
+            log->active_applied_events.emplace(k, v);
+        }
+        if (parsed.contains("segments")) {
+            if (!parsed["segments"].is_array()) throw RuntimeError("sync_store_corrupt_snapshot");
+            std::uint64_t prev_last = 0;
+            for (const auto& sm : parsed["segments"]) {
+                if (!sm.is_object() ||
+                    !sm.contains("file") || !sm["file"].is_string() ||
+                    !sm.contains("firstSeq") || !sm["firstSeq"].is_number_unsigned() ||
+                    !sm.contains("lastSeq") || !sm["lastSeq"].is_number_unsigned()) {
+                    throw RuntimeError("sync_store_corrupt_snapshot");
+                }
+                OwnerLog::SegmentMeta meta;
+                meta.file = sm["file"].get<std::string>();
+                meta.first_seq = sm["firstSeq"].get<std::uint64_t>();
+                meta.last_seq = sm["lastSeq"].get<std::uint64_t>();
+                meta.bytes = sm.value("bytes", std::uint64_t{0});
+                if (!valid_segment_filename(meta.file) || meta.first_seq == 0 ||
+                    meta.last_seq < meta.first_seq || meta.first_seq <= prev_last ||
+                    meta.last_seq > log->latest_seq) {
+                    throw RuntimeError("sync_store_corrupt_snapshot");
+                }
+                prev_last = meta.last_seq;
+                const auto seg_raw = read_file_nofollow(sync_dir / "segments" / meta.file, max_snapshot_bytes_);
+                if (!seg_raw) throw RuntimeError("sync_store_corrupt_snapshot");
+                const auto seg_doc = Json::parse(*seg_raw, nullptr, false);
+                if (!seg_doc.is_object() ||
+                    !seg_doc.contains("schemaVersion") || !seg_doc["schemaVersion"].is_number_integer() ||
+                    seg_doc["schemaVersion"].get<int>() != 1 ||
+                    !seg_doc.contains("firstSeq") || !seg_doc["firstSeq"].is_number_unsigned() ||
+                    seg_doc["firstSeq"].get<std::uint64_t>() != meta.first_seq ||
+                    !seg_doc.contains("lastSeq") || !seg_doc["lastSeq"].is_number_unsigned() ||
+                    seg_doc["lastSeq"].get<std::uint64_t>() != meta.last_seq ||
+                    !seg_doc.contains("events") || !seg_doc["events"].is_array() ||
+                    !seg_doc.contains("appliedEvents") || !seg_doc["appliedEvents"].is_object()) {
+                    throw RuntimeError("sync_store_corrupt_snapshot");
+                }
+                for (const auto& ev : seg_doc["events"]) {
+                    if (!ev.is_object()) throw RuntimeError("sync_store_corrupt_snapshot");
+                }
+                for (const auto& [k, v] : seg_doc["appliedEvents"].items()) {
+                    if (!v.is_object()) throw RuntimeError("sync_store_corrupt_snapshot");
+                    log->archived_applied_events.emplace(k, v);
+                }
+                if (meta.bytes == 0) meta.bytes = static_cast<std::uint64_t>(seg_raw->size());
+                log->segments.push_back(std::move(meta));
+            }
+            if (!log->segments.empty() && !log->events.empty()) {
+                const auto first_active_seq = log->events.front().value("serverSeq", std::uint64_t{0});
+                if (first_active_seq <= log->segments.back().last_seq) {
+                    throw RuntimeError("sync_store_corrupt_snapshot");
+                }
+            }
         }
     }
     auto* ptr = log.get();
@@ -212,30 +302,130 @@ SyncStore::OwnerLog& SyncStore::load_owner_locked(const std::string& owner_id) {
     return *ptr;
 }
 
-void SyncStore::persist_owner_locked(const std::string& owner_id, const OwnerLog& log) {
+void SyncStore::persist_owner_locked(const std::string& owner_id, OwnerLog& log) {
     OwnerStoreRoot store_root(state_root_);
     OwnerScopedStore scoped = store_root.for_owner_id(owner_id, "sync");
+    const auto sync_dir = owner_sync_dir(owner_id);
 
-    Json entities_obj = Json::object();
-    for (const auto& [k, v] : log.entities) entities_obj[k] = v;
-    Json applied_obj = Json::object();
-    for (const auto& [k, v] : log.applied_events) applied_obj[k] = v;
-
-    Json root{
-        {"schemaVersion", 1},
-        {"ownerId", owner_id},
-        {"latestSeq", log.latest_seq},
-        {"generation", log.generation},
-        {"entities", std::move(entities_obj)},
-        {"events", log.events},
-        {"appliedEvents", std::move(applied_obj)},
+    auto serialize_state = [&]() -> std::string {
+        Json entities_obj = Json::object();
+        for (const auto& [k, v] : log.entities) entities_obj[k] = v;
+        Json applied_obj = Json::object();
+        for (const auto& [k, v] : log.active_applied_events) applied_obj[k] = v;
+        Json root{
+            {"schemaVersion", 1},
+            {"ownerId", owner_id},
+            {"latestSeq", log.latest_seq},
+            {"generation", log.generation},
+            {"entities", std::move(entities_obj)},
+            {"events", log.events},
+            {"appliedEvents", std::move(applied_obj)},
+        };
+        if (!log.segments.empty()) {
+            Json segs = Json::array();
+            for (const auto& s : log.segments) {
+                segs.push_back({
+                    {"file", s.file},
+                    {"firstSeq", s.first_seq},
+                    {"lastSeq", s.last_seq},
+                    {"bytes", s.bytes},
+                });
+            }
+            root["segments"] = std::move(segs);
+        }
+        return root.dump();
     };
-    const std::string serialized = root.dump();
-    if (serialized.size() > sync_max_snapshot_bytes) {
-        throw RuntimeError("sync_store_snapshot_too_large");
+
+    std::size_t archived_bytes = 0;
+    for (const auto& s : log.segments) archived_bytes += static_cast<std::size_t>(s.bytes);
+
+    std::string serialized = serialize_state();
+    std::vector<std::filesystem::path> staged_segments;
+
+    try {
+        while (serialized.size() > max_snapshot_bytes_ && !log.events.empty()) {
+            const std::size_t seg_budget = std::max<std::size_t>(2048, max_snapshot_bytes_ / 2);
+            const std::size_t max_take = std::max<std::size_t>(1, log.events.size() / 2);
+            Json seg_events = Json::array();
+            std::size_t approx_bytes = 128;
+            std::size_t take = 0;
+            while (take < log.events.size()) {
+                const std::size_t ev_bytes = log.events[take].dump().size() + 1;
+                if (take > 0 && (take >= max_take || approx_bytes + ev_bytes > seg_budget)) break;
+                seg_events.push_back(log.events[take]);
+                approx_bytes += ev_bytes;
+                ++take;
+            }
+            const auto first_seq = seg_events.front().value("serverSeq", std::uint64_t{0});
+            const auto last_seq = seg_events.back().value("serverSeq", std::uint64_t{0});
+            if (first_seq == 0 || last_seq < first_seq) {
+                throw RuntimeError("sync_store_corrupt_snapshot");
+            }
+
+            Json seg_applied = Json::object();
+            std::vector<std::string> moved_receipt_keys;
+            std::size_t receipt_bytes = 0;
+            for (const auto& [ev_id, receipt] : log.active_applied_events) {
+                if (receipt.value("serverSeq", std::uint64_t{0}) <= last_seq) {
+                    const std::size_t entry_bytes = ev_id.size() + receipt.dump().size() + 6;
+                    if (approx_bytes + receipt_bytes + entry_bytes <= max_snapshot_bytes_) {
+                        seg_applied[ev_id] = receipt;
+                        moved_receipt_keys.push_back(ev_id);
+                        receipt_bytes += entry_bytes;
+                    }
+                }
+            }
+
+            Json seg_doc{
+                {"schemaVersion", 1},
+                {"firstSeq", first_seq},
+                {"lastSeq", last_seq},
+                {"events", std::move(seg_events)},
+                {"appliedEvents", std::move(seg_applied)},
+            };
+            const std::string seg_serialized = seg_doc.dump();
+            if (seg_serialized.size() > max_snapshot_bytes_ ||
+                archived_bytes + seg_serialized.size() > max_owner_bytes_) {
+                throw RuntimeError("sync_storage_full");
+            }
+
+            const auto seg_dir = sync_dir / "segments";
+            ensure_dir_0700(seg_dir);
+            const std::string seg_name = "seg-" + std::to_string(first_seq) + "-" + std::to_string(last_seq) + ".json";
+            const auto seg_path = seg_dir / seg_name;
+            write_file_atomic_0600(seg_path, seg_serialized);
+            staged_segments.push_back(seg_path);
+
+            log.segments.push_back(OwnerLog::SegmentMeta{
+                seg_name, first_seq, last_seq, static_cast<std::uint64_t>(seg_serialized.size())});
+            archived_bytes += seg_serialized.size();
+            log.events.erase(log.events.begin(), log.events.begin() + static_cast<std::ptrdiff_t>(take));
+            for (const auto& k : moved_receipt_keys) {
+                auto it = log.active_applied_events.find(k);
+                if (it != log.active_applied_events.end()) {
+                    log.archived_applied_events.emplace(k, std::move(it->second));
+                    log.active_applied_events.erase(it);
+                }
+            }
+            serialized = serialize_state();
+        }
+
+        if (serialized.size() > max_snapshot_bytes_ ||
+            archived_bytes + serialized.size() > max_owner_bytes_) {
+            throw RuntimeError("sync_storage_full");
+        }
+
+        write_file_atomic_0600(sync_dir / "state.json", serialized);
+    } catch (...) {
+        cleanup_files(staged_segments);
+        throw;
     }
-    write_file_atomic_0600(owner_sync_dir(owner_id) / "state.json", serialized);
-    (void)scoped.bump_generation();
+
+    // state.json is the single durable commit point (#122); .generation is an auxiliary cache marker.
+    try {
+        (void)scoped.bump_generation();
+    } catch (...) {
+    }
 }
 
 SyncResponse SyncStore::status(std::string_view owner_id_sv) {
@@ -264,6 +454,7 @@ SyncResponse SyncStore::status(std::string_view owner_id_sv) {
             {"latestSeq", log.latest_seq},
             {"generation", log.generation},
             {"maxPullResponseBytes", sync_max_pull_response_bytes},
+            {"archivedSegments", log.segments.size()},
             {"entityCounts", {
                 {"positions", positions},
                 {"bookmarks", bookmarks},
@@ -305,20 +496,40 @@ SyncResponse SyncStore::pull_events(
 
         Json events_out = Json::array();
         bool has_more = false;
-        for (const auto& ev : log.events) {
-            const auto seq = ev.value("serverSeq", std::uint64_t{0});
-            if (seq <= since_seq) continue;
-            if (events_out.size() >= limit) {
-                has_more = true;
-                break;
+        auto append_events = [&](const auto& seq_events) {
+            for (const auto& ev : seq_events) {
+                const auto seq = ev.value("serverSeq", std::uint64_t{0});
+                if (seq <= since_seq) continue;
+                if (events_out.size() >= limit) {
+                    has_more = true;
+                    return false;
+                }
+                const std::size_t ev_bytes = ev.dump().size() + (events_out.empty() ? 0u : 1u);
+                if (!events_out.empty() && current_bytes + ev_bytes > max_response_bytes) {
+                    has_more = true;
+                    return false;
+                }
+                current_bytes += ev_bytes;
+                events_out.push_back(ev);
             }
-            const std::size_t ev_bytes = ev.dump().size() + (events_out.empty() ? 0u : 1u);
-            if (!events_out.empty() && current_bytes + ev_bytes > max_response_bytes) {
-                has_more = true;
-                break;
+            return true;
+        };
+
+        if (!log.segments.empty() && since_seq < log.segments.back().last_seq) {
+            const auto seg_dir = owner_sync_dir(owner_id) / "segments";
+            for (const auto& seg : log.segments) {
+                if (seg.last_seq <= since_seq) continue;
+                const auto seg_raw = read_file_nofollow(seg_dir / seg.file, max_snapshot_bytes_);
+                if (!seg_raw) throw RuntimeError("sync_store_corrupt_snapshot");
+                const auto seg_doc = Json::parse(*seg_raw, nullptr, false);
+                if (!seg_doc.is_object() || !seg_doc.contains("events") || !seg_doc["events"].is_array()) {
+                    throw RuntimeError("sync_store_corrupt_snapshot");
+                }
+                if (!append_events(seg_doc["events"])) break;
             }
-            current_bytes += ev_bytes;
-            events_out.push_back(ev);
+        }
+        if (!has_more) {
+            (void)append_events(log.events);
         }
 
         Json out{
@@ -427,8 +638,16 @@ SyncResponse SyncStore::push_events(std::string_view owner_id_sv, std::string_vi
 
             // Idempotent retry check: preserve conflict receipts verbatim (#75),
             // and return "duplicate" only for previously applied events.
-            if (const auto dup = candidate.applied_events.find(event_id); dup != candidate.applied_events.end()) {
-                Json replay = dup->second;
+            const Json* existing_receipt = nullptr;
+            if (const auto dup = candidate.active_applied_events.find(event_id);
+                dup != candidate.active_applied_events.end()) {
+                existing_receipt = &dup->second;
+            } else if (const auto arch = candidate.archived_applied_events.find(event_id);
+                       arch != candidate.archived_applied_events.end()) {
+                existing_receipt = &arch->second;
+            }
+            if (existing_receipt != nullptr) {
+                Json replay = *existing_receipt;
                 if (replay.value("status", std::string{}) != "conflict") {
                     replay["status"] = "duplicate";
                 }
@@ -487,7 +706,7 @@ SyncResponse SyncStore::push_events(std::string_view owner_id_sv, std::string_vi
                     {"serverSeq", seq},
                     {"revision", new_rev},
                 };
-                candidate.applied_events[event_id] = res;
+                candidate.active_applied_events[event_id] = res;
                 results.push_back(std::move(res));
                 dirty = true;
             } else {
@@ -503,7 +722,7 @@ SyncResponse SyncStore::push_events(std::string_view owner_id_sv, std::string_vi
                 if (ent_it != candidate.entities.end()) {
                     res["serverEntity"] = ent_it->second;
                 }
-                candidate.applied_events[event_id] = res;
+                candidate.active_applied_events[event_id] = res;
                 results.push_back(std::move(res));
                 dirty = true;
             }
@@ -520,6 +739,10 @@ SyncResponse SyncStore::push_events(std::string_view owner_id_sv, std::string_vi
         };
         return {200, out.dump(), {}};
     } catch (const RuntimeError& e) {
+        const std::string_view code = e.what();
+        if (code == "sync_storage_full" || code == "sync_store_snapshot_too_large") {
+            return {507, {}, "sync_storage_full"};
+        }
         return {503, {}, e.what()};
     }
 }

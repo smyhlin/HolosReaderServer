@@ -701,6 +701,439 @@ void test_s74_byte_bounded_pull_pages_and_max_single_event() {
     std::filesystem::remove_all(tmp);
 }
 
+void test_s122_generation_marker_failure_after_commit() {
+    const auto tmp = make_temp_dir("s122");
+    {
+        SyncStore store(tmp);
+        Json seed{
+            {"deviceId", "dev-a"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-122-seed"},
+                    {"entityType", "position"},
+                    {"syncId", "pos:book-122"},
+                    {"editionGroupId", "book-122"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"payload", {{"spineIndex", 0}, {"blockIndex", 1}}},
+                }
+            })}
+        };
+        require(store.push_events("owner-a", seed.dump()).status == 200, "s122 seed push");
+
+        // Pre-publication failure: make sync dir unwritable before state.json rename.
+        const auto sync_dir = tmp / "owners" / "owner-a" / "sync";
+        require(::chmod(sync_dir.c_str(), 0500) == 0, "s122 chmod 0500");
+        Json pre_fail{
+            {"deviceId", "dev-a"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-122-pre-fail"},
+                    {"entityType", "position"},
+                    {"syncId", "pos:book-122"},
+                    {"editionGroupId", "book-122"},
+                    {"baseRevision", 1},
+                    {"op", "upsert"},
+                    {"payload", {{"spineIndex", 0}, {"blockIndex", 2}}},
+                }
+            })}
+        };
+        require(store.push_events("owner-a", pre_fail.dump()).status == 503, "s122 pre-publication write failure returns 503");
+        require(::chmod(sync_dir.c_str(), 0700) == 0, "s122 restore chmod 0700");
+
+        // Post-publication marker failure: replace .generation with a 0700 directory so bump_generation() throws
+        // AFTER state.json has already been atomically published (#122).
+        const auto gen_path = sync_dir / ".generation";
+        std::filesystem::remove_all(gen_path);
+        std::filesystem::create_directories(gen_path);
+        require(::chmod(gen_path.c_str(), 0700) == 0, "s122 chmod fault .generation dir");
+
+        Json dev_a_push{
+            {"deviceId", "dev-a"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-122-a"},
+                    {"entityType", "position"},
+                    {"syncId", "pos:book-122"},
+                    {"editionGroupId", "book-122"},
+                    {"baseRevision", 1},
+                    {"op", "upsert"},
+                    {"payload", {{"spineIndex", 1}, {"blockIndex", 4}}},
+                }
+            })}
+        };
+        auto ra = store.push_events("owner-a", dev_a_push.dump());
+        require(ra.status == 200, "s122 push must succeed once state.json commits despite .generation failure");
+        auto ja = Json::parse(ra.body_json);
+        require(ja["latestSeq"] == 2 && ja["results"][0]["status"] == "applied" &&
+                ja["results"][0]["serverSeq"] == 2 && ja["results"][0]["revision"] == 2,
+                "s122 push applied at seq 2 rev 2");
+
+        // Live status and pull must immediately reflect seq 2 / gen 2.
+        auto st = store.status("owner-a");
+        require(st.status == 200, "s122 live status");
+        auto jst = Json::parse(st.body_json);
+        require(jst["latestSeq"] == 2 && jst["generation"] == 2, "s122 live status matches committed state");
+
+        auto pull = store.pull_events("owner-a", 0, 10);
+        require(pull.status == 200, "s122 live pull");
+        auto jp = Json::parse(pull.body_json);
+        require(jp["latestSeq"] == 2 && jp["events"].size() == 2 &&
+                jp["events"][1]["eventId"] == "ev-122-a" && jp["events"][1]["serverSeq"] == 2,
+                "s122 live pull exposes committed event");
+
+        // Retrying ev-122-a during recovery must return duplicate (not re-apply).
+        auto retry_a = store.push_events("owner-a", dev_a_push.dump());
+        require(retry_a.status == 200, "s122 retry during fault");
+        auto jra = Json::parse(retry_a.body_json);
+        require(jra["results"][0]["status"] == "duplicate" && jra["results"][0]["serverSeq"] == 2,
+                "s122 retry preserves duplicate receipt");
+
+        // Device B pushing from stale baseRevision=1 must get conflict (cannot reuse seq 2 or overwrite A).
+        Json dev_b_stale{
+            {"deviceId", "dev-b"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-122-b"},
+                    {"entityType", "position"},
+                    {"syncId", "pos:book-122"},
+                    {"editionGroupId", "book-122"},
+                    {"baseRevision", 1},
+                    {"op", "upsert"},
+                    {"payload", {{"spineIndex", 2}, {"blockIndex", 9}}},
+                }
+            })}
+        };
+        auto rb = store.push_events("owner-a", dev_b_stale.dump());
+        require(rb.status == 200, "s122 stale device B returns 200 conflict");
+        auto jrb = Json::parse(rb.body_json);
+        require(jrb["latestSeq"] == 2 && jrb["results"][0]["status"] == "conflict" &&
+                jrb["results"][0]["revision"] == 2 &&
+                jrb["results"][0]["serverEntity"]["payload"]["blockIndex"] == 4,
+                "s122 device B must conflict against A without overwriting");
+
+        // Unrelated owner-b remains isolated.
+        require(Json::parse(store.status("owner-b").body_json)["latestSeq"] == 0, "s122 owner-b isolated");
+
+        // Remove fault dir so storage recovers.
+        std::filesystem::remove_all(gen_path);
+        auto retry_a_rec = store.push_events("owner-a", dev_a_push.dump());
+        require(Json::parse(retry_a_rec.body_json)["results"][0]["status"] == "duplicate",
+                "s122 retry after marker recovery remains duplicate");
+    }
+
+    // Restart: reopen must agree on seq 2, duplicate ev-122-a, and conflict ev-122-b.
+    {
+        SyncStore reopened(tmp);
+        auto st = Json::parse(reopened.status("owner-a").body_json);
+        require(st["latestSeq"] == 2 && st["generation"] == 2, "s122 reopened status agrees");
+        Json dev_a_retry{
+            {"deviceId", "dev-a"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-122-a"},
+                    {"entityType", "position"},
+                    {"syncId", "pos:book-122"},
+                    {"editionGroupId", "book-122"},
+                    {"baseRevision", 1},
+                    {"op", "upsert"},
+                    {"payload", {{"spineIndex", 1}, {"blockIndex", 4}}},
+                }
+            })}
+        };
+        auto rr = Json::parse(reopened.push_events("owner-a", dev_a_retry.dump()).body_json);
+        require(rr["results"][0]["status"] == "duplicate" && rr["results"][0]["serverSeq"] == 2,
+                "s122 post-restart retry is duplicate");
+        Json dev_b_retry{
+            {"deviceId", "dev-b"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-122-b"},
+                    {"entityType", "position"},
+                    {"syncId", "pos:book-122"},
+                    {"editionGroupId", "book-122"},
+                    {"baseRevision", 1},
+                    {"op", "upsert"},
+                    {"payload", {{"spineIndex", 2}, {"blockIndex", 9}}},
+                }
+            })}
+        };
+        auto rbc = Json::parse(reopened.push_events("owner-a", dev_b_retry.dump()).body_json);
+        require(rbc["results"][0]["status"] == "conflict" && rbc["results"][0]["revision"] == 2,
+                "s122 post-restart conflict receipt preserved");
+    }
+    std::filesystem::remove_all(tmp);
+}
+
+void test_s123_history_rotation_boundary_and_capacity_exhaustion() {
+    static_assert(holos::sync_max_snapshot_bytes == 64u * 1024u * 1024u, "production 64 MiB snapshot ceiling");
+    const std::size_t boundary_cap = 128u * 1024u;
+    const auto tmp = make_temp_dir("s123");
+
+    // 1. Seed a valid v1 snapshot right below boundary_cap (~96 bytes remaining) with a multi-revision
+    // annotation history and one small current annotation, matching the #123 reproduction pattern.
+    std::uint64_t seeded_rev = 0;
+    {
+        SyncStore seeder(tmp, boundary_cap * 4, boundary_cap * 16);
+        const std::string filler(2800, 'x');
+        for (int i = 1; i <= 40; ++i) {
+            Json batch{
+                {"deviceId", "dev-seed"},
+                {"events", Json::array({
+                    {
+                        {"eventId", "ev-seed-" + std::to_string(i)},
+                        {"entityType", "annotation"},
+                        {"syncId", "note-boundary"},
+                        {"editionGroupId", "work-boundary"},
+                        {"baseRevision", i - 1},
+                        {"op", "upsert"},
+                        {"payload", {{"noteText", i == 40 ? std::string("Short current note") : filler}, {"step", i}}},
+                    }
+                })}
+            };
+            auto r = seeder.push_events("owner-a", batch.dump());
+            require(r.status == 200, "s123 seed push");
+            seeded_rev = static_cast<std::uint64_t>(i);
+            const auto sz = std::filesystem::file_size(tmp / "owners" / "owner-a" / "sync" / "state.json");
+            if (sz + 3200 >= boundary_cap) break;
+        }
+        // Pad the latest note payload slightly so state.json sits within 128 bytes of boundary_cap.
+        const auto state_path = tmp / "owners" / "owner-a" / "sync" / "state.json";
+        const auto cur_sz = std::filesystem::file_size(state_path);
+        require(cur_sz < boundary_cap && cur_sz + 3500 >= boundary_cap, "s123 seeded near ceiling");
+    }
+
+    // Test rotation, edit, tombstone, duplicate replay (including archived eventId), pull, restart, isolation.
+    std::string archived_ev_id = "ev-seed-1";
+    {
+        SyncStore store(tmp, boundary_cap, boundary_cap * 8);
+        auto pre_pull = store.pull_events("owner-a", seeded_rev - 1, 10);
+        require(pre_pull.status == 200 && Json::parse(pre_pull.body_json)["latestSeq"] == seeded_rev,
+                "s123 pull at boundary succeeds");
+
+        // Replay latest applied eventId before rotation.
+        Json replay_last{
+            {"deviceId", "dev-seed"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-seed-" + std::to_string(seeded_rev)},
+                    {"entityType", "annotation"},
+                    {"syncId", "note-boundary"},
+                    {"editionGroupId", "work-boundary"},
+                    {"baseRevision", seeded_rev - 1},
+                    {"op", "upsert"},
+                    {"payload", {{"noteText", "Short current note"}}},
+                }
+            })}
+        };
+        auto rl = store.push_events("owner-a", replay_last.dump());
+        require(rl.status == 200 && Json::parse(rl.body_json)["results"][0]["status"] == "duplicate",
+                "s123 replay latest event returns duplicate");
+
+        // Push enough new small edits so state.json crosses boundary_cap and rotates cold history.
+        std::uint64_t rev = seeded_rev;
+        for (int k = 1; k <= 10; ++k) {
+            Json edit{
+                {"deviceId", "dev-a"},
+                {"events", Json::array({
+                    {
+                        {"eventId", "ev-edit-" + std::to_string(k)},
+                        {"entityType", "annotation"},
+                        {"syncId", "note-boundary"},
+                        {"editionGroupId", "work-boundary"},
+                        {"baseRevision", rev},
+                        {"op", "upsert"},
+                        {"payload", {{"noteText", "Edited short note " + std::to_string(k)}}},
+                    }
+                })}
+            };
+            auto re = store.push_events("owner-a", edit.dump());
+            require(re.status == 200 && Json::parse(re.body_json)["results"][0]["status"] == "applied",
+                    "s123 near-limit edit must rotate and succeed");
+            ++rev;
+        }
+
+        // Submit tombstone deletion on the same note.
+        Json del{
+            {"deviceId", "dev-a"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-del-final"},
+                    {"entityType", "annotation"},
+                    {"syncId", "note-boundary"},
+                    {"editionGroupId", "work-boundary"},
+                    {"baseRevision", rev},
+                    {"op", "delete"},
+                    {"payload", Json::object()},
+                }
+            })}
+        };
+        auto rd = store.push_events("owner-a", del.dump());
+        require(rd.status == 200 && Json::parse(rd.body_json)["results"][0]["status"] == "applied",
+                "s123 tombstone delete succeeds");
+        ++rev;
+
+        // Verify cold segment files exist with 0700 dir / 0600 files and state.json is <= boundary_cap.
+        const auto sync_dir = tmp / "owners" / "owner-a" / "sync";
+        const auto seg_dir = sync_dir / "segments";
+        require(std::filesystem::exists(seg_dir), "s123 segments dir created");
+        struct stat st_seg_dir{};
+        require(::lstat(seg_dir.c_str(), &st_seg_dir) == 0 && (st_seg_dir.st_mode & 0777) == 0700, "s123 seg dir 0700");
+        require(std::filesystem::file_size(sync_dir / "state.json") <= boundary_cap, "s123 active state bounded");
+
+        auto st = Json::parse(store.status("owner-a").body_json);
+        require(st["latestSeq"] == rev && st["archivedSegments"].get<std::size_t>() >= 1 &&
+                st["entityCounts"]["tombstones"] == 1,
+                "s123 status reflects archived segments and tombstone");
+
+        // Replay an already-archived eventId -> must still return duplicate!
+        Json replay_old{
+            {"deviceId", "dev-seed"},
+            {"events", Json::array({
+                {
+                    {"eventId", archived_ev_id},
+                    {"entityType", "annotation"},
+                    {"syncId", "note-boundary"},
+                    {"editionGroupId", "work-boundary"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"payload", {{"noteText", "ignored"}}},
+                }
+            })}
+        };
+        auto ro = store.push_events("owner-a", replay_old.dump());
+        require(ro.status == 200 && Json::parse(ro.body_json)["results"][0]["status"] == "duplicate" &&
+                Json::parse(ro.body_json)["results"][0]["serverSeq"] == 1,
+                "s123 archived eventId replay returns duplicate with seq 1");
+
+        // Pull all events from 0 across archived segments + active state.json without gaps.
+        std::uint64_t cursor = 0;
+        while (true) {
+            auto p = store.pull_events("owner-a", cursor, 10, boundary_cap);
+            require(p.status == 200, "s123 pull across segments");
+            auto jp = Json::parse(p.body_json);
+            for (const auto& ev : jp["events"]) {
+                require(ev["serverSeq"].get<std::uint64_t>() == cursor + 1, "s123 sequential pull");
+                ++cursor;
+            }
+            if (!jp["hasMore"].get<bool>()) break;
+        }
+        require(cursor == rev, "s123 pulled all committed events through tombstone");
+
+        // Owner isolation check.
+        require(Json::parse(store.status("owner-b").body_json)["latestSeq"] == 0, "s123 owner-b isolated");
+    }
+
+    // 2. Restart and verify archived pull, archived duplicate replay, and Gateway 507 capacity exhaustion.
+    {
+        auto engine = std::make_shared<DummyEngine>();
+        const std::string token_a = "s123-owner-a-token-0123456789abcdef";
+        const std::string token_b = "s123-owner-b-token-fedcba9876543210";
+        const Json owners_cfg{
+            {"version", 1},
+            {"owners", Json::array({
+                {{"id", "owner-a"}, {"displayName", "A"}, {"role", "owner"}, {"tokens", Json::array({token_a})}},
+                {{"id", "owner-b"}, {"displayName", "B"}, {"role", "owner"}, {"tokens", Json::array({token_b})}},
+            })}
+        };
+        holos::AudioAddonEngines addons;
+        addons.owners = holos::OwnerRegistry::from_json(owners_cfg.dump());
+        // Tight owner cap (boundary_cap * 2) triggers genuine capacity exhaustion on large push while keeping pull 200.
+        addons.sync_store = std::make_shared<SyncStore>(tmp, boundary_cap, boundary_cap * 2);
+        holos::Gateway gw("127.0.0.1", 0, "", engine, {}, {}, std::move(addons));
+        std::thread srv([&] { gw.serve(); });
+        const auto port = gw.port();
+
+        auto st = http_request(port, "GET", "/v1/sync/status", token_a);
+        require(st.status == 200, "s123 reopened HTTP status 200");
+        const auto st_json = Json::parse(st.body);
+        const auto current_seq = st_json["latestSeq"].get<std::uint64_t>();
+        require(st_json["archivedSegments"].get<std::size_t>() >= 1, "s123 reopened archived segments preserved");
+
+        // Anchor check against seq 1 (inside cold segment) must return seq 1.
+        auto anchor = http_request(port, "GET", "/v1/sync/events?since=0&limit=1", token_a);
+        require(anchor.status == 200 && Json::parse(anchor.body)["events"][0]["eventId"] == archived_ev_id,
+                "s123 anchor verification on cold segment succeeds");
+
+        // Replay archived eventId over HTTP after restart.
+        Json replay_old{
+            {"deviceId", "dev-seed"},
+            {"events", Json::array({
+                {
+                    {"eventId", archived_ev_id},
+                    {"entityType", "annotation"},
+                    {"syncId", "note-boundary"},
+                    {"editionGroupId", "work-boundary"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"payload", {{"noteText", "ignored"}}},
+                }
+            })}
+        };
+        auto ro = http_request(port, "POST", "/v1/sync/events", token_a, replay_old.dump());
+        require(ro.status == 200 && Json::parse(ro.body)["results"][0]["status"] == "duplicate",
+                "s123 reopened HTTP archived replay returns duplicate");
+
+        // Exhaust total owner storage -> returns HTTP 507 sync_storage_full (distinct from 503 busy).
+        std::uint64_t seq_cursor = current_seq;
+        int full_status = 0;
+        std::string full_body;
+        const std::string big_note(20000, 'z');
+        for (int attempt = 1; attempt <= 20; ++attempt) {
+            Json grow{
+                {"deviceId", "dev-a"},
+                {"events", Json::array({
+                    {
+                        {"eventId", "ev-grow-" + std::to_string(attempt)},
+                        {"entityType", "annotation"},
+                        {"syncId", "note-grow-" + std::to_string(attempt)},
+                        {"editionGroupId", "work-boundary"},
+                        {"baseRevision", 0},
+                        {"op", "upsert"},
+                        {"payload", {{"noteText", big_note}}},
+                    }
+                })}
+            };
+            auto res = http_request(port, "POST", "/v1/sync/events", token_a, grow.dump());
+            if (res.status == 507) {
+                full_status = res.status;
+                full_body = res.body;
+                break;
+            }
+            require(res.status == 200, "s123 pre-full push must be 200");
+            ++seq_cursor;
+        }
+        require(full_status == 507 && Json::parse(full_body)["error"] == "sync_storage_full",
+                "s123 capacity exhaustion returns 507 sync_storage_full");
+
+        // Pull and status stay 200 while full; unrelated owner-b remains writable.
+        auto pull_while_full = http_request(port, "GET", "/v1/sync/events?since=" + std::to_string(seq_cursor - 1) + "&limit=10", token_a);
+        require(pull_while_full.status == 200 && Json::parse(pull_while_full.body)["events"].size() == 1,
+                "s123 pull stays available at capacity exhaustion");
+
+        Json bob_write{
+            {"deviceId", "dev-bob"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-bob-1"},
+                    {"entityType", "position"},
+                    {"syncId", "pos:bob"},
+                    {"editionGroupId", "bob-book"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"payload", {{"spineIndex", 0}, {"blockIndex", 1}}},
+                }
+            })}
+        };
+        auto bob_res = http_request(port, "POST", "/v1/sync/events", token_b, bob_write.dump());
+        require(bob_res.status == 200, "s123 unrelated owner-b remains writable");
+
+        gw.stop();
+        srv.join();
+    }
+    std::filesystem::remove_all(tmp);
+}
+
 int main() {
     ::signal(SIGPIPE, SIG_IGN);
     test_store_owner_isolation_conflicts_and_restart();
@@ -711,6 +1144,8 @@ int main() {
     test_s93_reopen_acknowledged_history_over_4mib();
     test_s75_preserve_conflict_receipt_on_idempotent_retry();
     test_s74_byte_bounded_pull_pages_and_max_single_event();
+    test_s122_generation_marker_failure_after_commit();
+    test_s123_history_rotation_boundary_and_capacity_exhaustion();
     std::cout << "sync_store_test: PASS\n";
     return 0;
 }

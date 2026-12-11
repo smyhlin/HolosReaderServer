@@ -69,6 +69,8 @@ public:
     virtual std::string_view backend() const noexcept = 0;
     // Verified offline Save timing granularity advertised in /v1/capabilities ("block", "sentence", "word").
     virtual std::string_view offline_timing_granularity() const noexcept { return "block"; }
+    // Return a bounded, non-sensitive effective execution device label (e.g. "cpu", "triton-cuda").
+    virtual std::string_view device() const noexcept { return "cpu"; }
     // Verified live Play timing granularity advertised in /v1/capabilities ("block", "sentence", "word").
     virtual std::string_view live_timing_granularity() const noexcept { return offline_timing_granularity(); }
     // A successful run without output returns HTTP 422.

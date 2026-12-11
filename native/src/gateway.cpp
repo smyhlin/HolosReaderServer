@@ -1694,44 +1694,38 @@ struct GatewayState {
             const auto action = rest.substr(slash + 1);
             if (!OpdsCatalog::valid_book_id(book_id)) return wire.error(404, "not_found");
 
+            if (action != "cover" && action != "download") return wire.error(404, "not_found");
+
+            std::string_view edition, expected_sha256;
+            if (!query.empty()) {
+                const auto eq = query.find('=');
+                if (eq == std::string_view::npos) return wire.error(400, "invalid_opds_query");
+                const auto key = query.substr(0, eq);
+                const auto value = query.substr(eq + 1);
+                if (!OpdsCatalog::valid_sha256_hex(value)) return wire.error(400, "invalid_opds_query");
+                if (key == "edition") edition = value;
+                else if (key == "sha256" && action == "download") expected_sha256 = value;
+                else return wire.error(400, "invalid_opds_query");
+            }
+
             if (action == "cover") {
-                if (!query.empty()) return wire.error(400, "invalid_opds_query");
-                const auto cover = addons.opds_catalog->read_cover(book_id);
-                if (!cover) return wire.error(404, "not_found");
+                const auto cover = addons.opds_catalog->read_cover(book_id, edition);
+                if (!cover) {
+                    if (!edition.empty()) return wire.error(410, "opds_edition_changed");
+                    return wire.error(404, "not_found");
+                }
                 std::string header = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
                                      "Content-Type: " + cover->mime_type + "\r\n"
                                      "Content-Length: " + std::to_string(cover->bytes.size()) + "\r\n\r\n";
                 if (wire.write(header)) wire.write(cover->bytes);
                 return;
             }
-            if (action == "download") {
-                std::string_view expected_sha256;
-                if (!query.empty()) {
-                    std::size_t pos = 0;
-                    while (pos < query.size()) {
-                        const auto amp = query.find('&', pos);
-                        const auto param = (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
-                        if (!param.empty()) {
-                            const auto eq = param.find('=');
-                            if (eq == std::string_view::npos) return wire.error(400, "invalid_opds_query");
-                            const auto k = param.substr(0, eq);
-                            const auto v = param.substr(eq + 1);
-                            if (k == "sha256") {
-                                if (!expected_sha256.empty() || !OpdsCatalog::valid_sha256_hex(v))
-                                    return wire.error(400, "invalid_opds_query");
-                                expected_sha256 = v;
-                            } else {
-                                return wire.error(400, "invalid_opds_query");
-                            }
-                        }
-                        if (amp == std::string_view::npos) break;
-                        pos = amp + 1;
-                    }
+            {
+                const auto info = addons.opds_catalog->resolve_download(book_id, edition);
+                if (!info || (!expected_sha256.empty() && info->sha256_hex != expected_sha256)) {
+                    if (!edition.empty() || !expected_sha256.empty()) return wire.error(410, "opds_edition_changed");
+                    return wire.error(404, "not_found");
                 }
-                const auto info = addons.opds_catalog->resolve_download(book_id);
-                if (!info || !info->open_fd || *info->open_fd < 0) return wire.error(404, "not_found");
-                if (!expected_sha256.empty() && info->sha256_hex != expected_sha256)
-                    return wire.error(410, "opds_edition_changed");
                 const int fd = *info->open_fd;
                 std::string header = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
                                      "Content-Type: application/epub+zip\r\n"

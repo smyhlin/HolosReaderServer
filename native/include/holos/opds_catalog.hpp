@@ -15,24 +15,6 @@
 
 namespace holos {
 
-struct OpdsBookMeta {
-    std::string id;              // 32-char lowercase hex SHA-256 prefix of relative path
-    std::string relative_path;   // normalized POSIX relative path within library root
-    std::filesystem::path full_path;
-    std::string filename;        // sanitized basename for Content-Disposition
-    std::uint64_t file_size = 0;
-    std::int64_t mtime_sec = 0;
-    std::string content_sha256;  // 64-char lowercase hex SHA-256 of the advertised EPUB edition
-    std::string title;
-    std::vector<std::string> authors;
-    std::string language;
-    std::string identifier;
-    std::string series;
-    std::string summary;
-    std::string cover_zip_path;  // empty if no cover image found
-    std::string cover_mime;      // e.g. image/jpeg, image/png
-};
-
 struct OpdsCoverData {
     std::string mime_type;
     std::string bytes;
@@ -67,44 +49,30 @@ public:
     // Returns std::nullopt if a non-empty rev is unknown or expired.
     std::optional<std::string> render_feed_revision(std::size_t page, std::size_t page_size, std::string_view rev) const;
 
-    // Resolves a validated book ID to its on-disk file for streaming acquisition.
-    std::optional<OpdsDownloadInfo> resolve_download(std::string_view book_id) const;
-
-    // Extracts the cover image bytes for a validated book ID if present.
-    std::optional<OpdsCoverData> read_cover(std::string_view book_id) const;
+    // If supplied, edition must match the opened file's version before any payload is read.
+    std::optional<OpdsDownloadInfo> resolve_download(std::string_view book_id, std::string_view edition = {}) const;
+    std::optional<OpdsCoverData> read_cover(std::string_view book_id, std::string_view edition = {}) const;
 
     static bool valid_book_id(std::string_view id) noexcept;
     static bool valid_sha256_hex(std::string_view hex) noexcept;
 
 private:
-    struct CachedEntry {
-        std::uint64_t dev = 0;
-        std::uint64_t ino = 0;
-        std::uint64_t file_size = 0;
-        std::int64_t mtime_sec = 0;
-        std::int64_t mtime_nsec = 0;
-        std::int64_t ctime_sec = 0;
-        std::int64_t ctime_nsec = 0;
-        OpdsBookMeta meta;
-    };
+    struct BookEdition;
+    struct FeedSnapshot;
+    using Book = std::shared_ptr<const BookEdition>;
+    using MetadataCache = std::unordered_map<std::string, Book>;
 
-    struct FeedSnapshot {
-        std::string rev;
-        std::vector<OpdsBookMeta> books;
-        std::chrono::steady_clock::time_point created_at;
-    };
-
-    std::string format_feed_xml(const std::vector<OpdsBookMeta>& books, std::size_t page,
-                                std::size_t page_size, std::string_view rev) const;
-
-    std::vector<OpdsBookMeta> scan_books() const;
-    std::optional<OpdsBookMeta> find_book(std::string_view book_id) const;
+    std::string format_feed_xml(const FeedSnapshot& snapshot, std::size_t page, std::size_t page_size) const;
+    std::string_view acquisition_digest(const BookEdition& book) const;
+    std::vector<Book> scan_books() const;
+    Book cached_book(const std::string& book_id) const;
+    std::optional<std::filesystem::path> find_book_path(std::string_view book_id) const;
 
     std::filesystem::path root_;
     std::string instance_nonce_;
     mutable std::mutex cache_mutex_;
-    mutable std::unordered_map<std::string, CachedEntry> meta_cache_;
-    mutable std::deque<FeedSnapshot> snapshots_;
+    mutable MetadataCache meta_cache_;
+    mutable std::deque<std::shared_ptr<const FeedSnapshot>> snapshots_;
     mutable std::uint64_t snapshot_seq_ = 0;
 };
 

@@ -10,13 +10,15 @@ Captures:
 - Per-request audio parity against matched CPU runs (length, RMS, peak, maximum error), separate from bitwise determinism
 - Negative fail-fast controls (CPU/AUTO/HETERO device rejection -> rc=2)
 
-Never claims physical Intel Arc qualification without real GPU execution evidence.
+Never claims physical Intel Arc qualification without selected-adapter identity
+and real GPU execution evidence.
 """
 from __future__ import annotations
 
 import argparse
 import datetime
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -34,6 +36,9 @@ from gpu_qualification_common import (
 import subprocess
 
 
+_GPU_SELECTOR = re.compile(r"GPU(?:\.[0-9]+)?")
+
+
 def collect_intel_driver_versions(ov_device: str) -> dict[str, Any]:
     ov_py: dict[str, Any] = {"available": False}
     try:
@@ -42,7 +47,9 @@ def collect_intel_driver_versions(ov_device: str) -> dict[str, Any]:
         core = ov.Core()
         devs = list(core.available_devices)
         dev_props: dict[str, Any] = {}
-        if ov_device in devs:
+        # Enumeration can expose only "GPU" even when "GPU.0" is queryable.
+        # Never substitute another selector when the requested adapter cannot be read.
+        if _GPU_SELECTOR.fullmatch(ov_device):
             for key in ("FULL_DEVICE_NAME", "DEVICE_UUID", "DEVICE_ARCHITECTURE", "OPTIMIZATION_CAPABILITIES"):
                 try:
                     dev_props[key] = str(core.get_property(ov_device, key))
@@ -71,6 +78,23 @@ def collect_intel_driver_versions(ov_device: str) -> dict[str, Any]:
         "intel_gpu_top_available": run_cmd(["which", "intel_gpu_top"]).get("rc") == 0,
         "sysfs_gt_act_freq_mhz": sysfs_gt,
     }
+
+
+def evaluate_adapter_identity_gate(ov_device: str, driver_info: dict[str, Any]) -> dict[str, Any]:
+    if not _GPU_SELECTOR.fullmatch(ov_device):
+        return {"pass": False, "reason": f"{ov_device!r} is not a GPU or GPU.N selector"}
+
+    props = driver_info["openvino_python"].get("target_device_properties", {})
+    name = props.get("FULL_DEVICE_NAME", "").strip()
+    architecture = props.get("DEVICE_ARCHITECTURE", "")
+    vendor = re.search(r"\bvendor\s*[:=]\s*([^\s,;}\]]*)", architecture, re.IGNORECASE)
+    if vendor and vendor.group(1).lower() != "0x8086":
+        return {"pass": False, "reason": f"{ov_device} architecture reports non-Intel or unknown vendor {vendor.group(1)!r}"}
+    if not name:
+        return {"pass": False, "reason": f"OpenVINO did not report FULL_DEVICE_NAME for {ov_device}"}
+    if not re.match(r"Intel(?:\(R\)|®)?\s+Arc\b", name, re.IGNORECASE):
+        return {"pass": False, "reason": f"{ov_device} reports {name!r}, not Intel Arc"}
+    return {"pass": True, "reason": f"OpenVINO identifies {ov_device} as {name}"}
 
 
 def run_negative_controls(server_bin: Path, assets_dir: Path, ort_lib: Path) -> list[dict[str, Any]]:
@@ -116,6 +140,7 @@ def main() -> int:
     corpus = args.corpus_file.read_text(encoding="utf-8").strip() if args.corpus_file else DEFAULT_UK_CORPUS
     host_meta = collect_host_metadata(args.server, args.ort_library, args.assets)
     driver_info = collect_intel_driver_versions(args.openvino_device)
+    adapter_identity_gate = evaluate_adapter_identity_gate(args.openvino_device, driver_info)
     neg_controls = run_negative_controls(args.server, args.assets, args.ort_library)
 
     graph_placement = probe_ort_graph_placement(
@@ -150,9 +175,9 @@ def main() -> int:
     parity_ok = parity["parity_gate_pass"]
     neg_ok = all(c["pass"] for c in neg_controls)
 
-    if gpu_ok and parity_ok and neg_ok and all_stages_placed:
+    if adapter_identity_gate["pass"] and gpu_ok and parity_ok and neg_ok and all_stages_placed:
         verdict = "HARDWARE_VERIFIED"
-    elif gpu_ok and parity_ok and neg_ok:
+    elif adapter_identity_gate["pass"] and gpu_ok and parity_ok and neg_ok:
         verdict = "RUNTIME_PASSED_AWAITING_ORT_PROFILE_PROOF"
     else:
         verdict = "HARDWARE_BLOCKED"
@@ -166,6 +191,7 @@ def main() -> int:
         "verdict": verdict,
         "host": host_meta,
         "driver_and_runtime": driver_info,
+        "adapter_identity_gate": adapter_identity_gate,
         "graph_placement": graph_placement,
         "placement_gate": placement_gate,
         "negative_controls": neg_controls,

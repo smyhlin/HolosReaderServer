@@ -39,8 +39,33 @@ WARM_2 = wave(7000)
 REFERENCE = (COLD, WARM_1, WARM_2)
 
 
-def run_qualification(vendor, cpu_responses, gpu_responses):
+def intel_driver_info(name="Intel(R) Arc(TM) A770 Graphics", pci_vendor="0x8086"):
+    return {"openvino_python": {
+        "available": True,
+        "available_devices": ["CPU", "GPU.0"],
+        "target_device_properties": {
+            "FULL_DEVICE_NAME": name,
+            "DEVICE_ARCHITECTURE": f"vendor={pci_vendor}",
+        },
+    }}
+
+
+def amd_driver_info(**overrides):
+    return {"selected_hip_device": {
+        "name": "AMD Radeon RX 7900 XTX",
+        "pci_bdf": "0000:03:00.0",
+        "vendor": "0x1002",
+        "render_node": "/dev/dri/renderD128",
+        "render_access": True,
+        "kfd_access": True,
+        **overrides,
+    }}
+
+
+def run_qualification(vendor, cpu_responses, gpu_responses, *, driver_info=None, placed=True):
     entrypoint, backend, _, driver_query = vendor
+    if driver_info is None:
+        driver_info = intel_driver_info() if entrypoint is intel else amd_driver_info()
     ports = {"ort-cpu": 31001, backend: 31002}
     synth = {31001: iter(cpu_responses), 31002: iter(gpu_responses)}
 
@@ -73,7 +98,7 @@ def run_qualification(vendor, cpu_responses, gpu_responses):
         model: {
             "session_created": True,
             "inference_executed": True,
-            "profile_trace": {"inference_trace_present": True, "placement_proven": True},
+            "profile_trace": {"inference_trace_present": placed, "placement_proven": placed},
         }
         for model in gqc.HOLOS_STAGE_MODELS
     }}
@@ -90,7 +115,7 @@ def run_qualification(vendor, cpu_responses, gpu_responses):
         stack.enter_context(patch.object(gqc.urllib.request, "urlopen", new=urlopen))
         stack.enter_context(patch.object(gqc, "read_vmhwm_kb", return_value=0))
         stack.enter_context(patch.object(entrypoint, "collect_host_metadata", return_value={}))
-        stack.enter_context(patch.object(entrypoint, driver_query, return_value={}))
+        stack.enter_context(patch.object(entrypoint, driver_query, return_value=driver_info))
         stack.enter_context(patch.object(entrypoint, "probe_ort_graph_placement", return_value=placement))
         stack.enter_context(patch.object(entrypoint, "run_negative_controls", return_value=[{"pass": True}]))
         stack.enter_context(patch.object(entrypoint, "run_cmd", return_value={}))
@@ -110,6 +135,41 @@ class GpuAudioParityTest(unittest.TestCase):
         self.assertEqual([(run["run"], run["kind"]) for run in runs], [(0, "cold"), (1, "warm"), (2, "warm")])
         self.assertEqual([run["run"] for run in runs if not run["parity_gate_pass"]], blocked_runs)
         return runs
+
+    def test_matching_audio_and_ep_placement_do_not_prove_target_adapter(self):
+        cases = (
+            (VENDORS[0], "Arc", intel_driver_info(), True),
+            (VENDORS[0], "NVIDIA", intel_driver_info("NVIDIA GeForce RTX 5090", "0x10de"), False),
+            (VENDORS[0], "missing selected GPU properties",
+             {"openvino_python": {"available": True, "available_devices": ["CPU", "GPU.0"]}}, False),
+            (VENDORS[1], "Radeon", amd_driver_info(), True),
+            (VENDORS[1], "Instinct", amd_driver_info(name="AMD Instinct MI300X"), False),
+            (VENDORS[1], "missing selected HIP device", {}, False),
+            (VENDORS[1], "missing KFD access", amd_driver_info(kfd_access=False), False),
+        )
+        for vendor, adapter, driver_info, identity_ok in cases:
+            for placed in (True, False):
+                with self.subTest(backend=vendor[1], adapter=adapter, placed=placed):
+                    rc, report = run_qualification(
+                        vendor, REFERENCE, REFERENCE, driver_info=driver_info, placed=placed,
+                    )
+                    self.assertEqual(report[vendor[2]]["status"], "PASS")
+                    self.assertIs(report["placement_gate"]["all_stages_placed"], placed)
+                    parity = report["parity_vs_same_host_cpu"]
+                    self.assertTrue(parity["parity_gate_pass"])
+                    self.assertEqual([run["max_abs_diff"] for run in parity["runs"]], [0, 0, 0])
+                    gate = report["adapter_identity_gate"]
+                    self.assertIs(gate["pass"], identity_ok)
+                    self.assertIsInstance(gate["reason"], str)
+                    self.assertTrue(gate["reason"].strip())
+                    if not identity_ok:
+                        expected = "HARDWARE_BLOCKED"
+                    elif placed:
+                        expected = "HARDWARE_VERIFIED"
+                    else:
+                        expected = "RUNTIME_PASSED_AWAITING_ORT_PROFILE_PROOF"
+                    self.assertEqual(report["verdict"], expected)
+                    self.assertEqual(rc, 0 if identity_ok and placed else 1)
 
     def test_matched_controls_use_cpu_from_same_index(self):
         for vendor in VENDORS:

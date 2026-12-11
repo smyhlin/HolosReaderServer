@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 298" role="img" aria-labelledby="title desc">
+  <title id="title">HolosReaderServer deployment and storage</title>
+  <desc id="desc">The Android app connects over trusted HTTPS to a reverse proxy. The proxy forwards to a private native gateway. The gateway reads operator-supplied models and uses separate writable directories for durable state and temporary Save Audio jobs.</desc>
+  <style>
+    svg { color:#1f2328; }
+    text { font:16px system-ui,sans-serif; fill:currentColor; }
+    .label { font-weight:650; }
+    .secondary { font-size:13px; fill:#59636e; }
+    .connection { fill:none; stroke:#0969da; stroke-width:2; marker-end:url(#arrow); }
+    .arrow { fill:#0969da; }
+    .storage { fill:none; stroke:#59636e; stroke-width:1.5; }
+    .node { fill:#f6f8fa; stroke:#d1d9e0; }
+    @media (prefers-color-scheme:dark) {
+      svg { color:#f0f6fc; }
+      .secondary { fill:#a1abb7; }
+      .connection { stroke:#79c0ff; }
+      .arrow { fill:#79c0ff; }
+      .storage { stroke:#a1abb7; }
+      .node { fill:#161b22; stroke:#444c56; }
+    }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path class="arrow" d="M0 0L10 5L0 10Z"/>
+    </marker>
+  </defs>
+  <g text-anchor="middle">
+    <rect class="node" x="18" y="53" width="202" height="74" rx="12"/>
+    <text class="label" x="119" y="84">HolosReader</text>
+    <text class="secondary" x="119" y="107">Play, Save Audio, Reading Sync</text>
+    <path class="connection" d="M220 90H341"/>
+    <text class="secondary" x="280" y="78">Trusted HTTPS</text>
+    <rect class="node" x="343" y="53" width="187" height="74" rx="12"/>
+    <text class="label" x="436" y="84">Reverse proxy</text>
+    <text class="secondary" x="436" y="107">Certificate + ingress</text>
+    <path class="connection" d="M530 90H657"/>
+    <text class="secondary" x="592" y="78">Private HTTP</text>
+    <rect class="node" x="659" y="53" width="243" height="74" rx="12"/>
+    <text class="label" x="780" y="84">Native server · Linux</text>
+    <text class="secondary" x="780" y="107">Authenticated gateway · ONNX</text>
+    <path class="storage" d="M780 127V169H175V203M457 169V203M743 169V203"/>
+    <rect class="node" x="45" y="203" width="260" height="72" rx="12"/>
+    <text class="label" x="175" y="232">Model assets</text>
+    <text class="secondary" x="175" y="254">Operator-provided · read-only</text>
+    <rect class="node" x="327" y="203" width="260" height="72" rx="12"/>
+    <text class="label" x="457" y="232">Private state</text>
+    <text class="secondary" x="457" y="254">Sync, annotations, private voices</text>
+    <rect class="node" x="613" y="203" width="260" height="72" rx="12"/>
+    <text class="label" x="743" y="232">Save Audio spool</text>
+    <text class="secondary" x="743" y="254">Temporary · separate writable mount</text>
+  </g>
+</svg>

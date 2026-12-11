@@ -1,6 +1,6 @@
 # Reader API v1
 
-This is the server contract for [HolosReader #142](https://github.com/smyhlin/HolosReader/issues/142). The Android Audit owns the implementation of Remote TTS and Save Audio and their device acceptance.
+This is the canonical server protocol for Holos Reader. For installation and deployment, see [operations](operations.md). The [Android client](https://github.com/smyhlin/HolosReader) owns the Reader UI, local cache and device verification.
 
 ## Transport and endpoint setup
 
@@ -46,11 +46,11 @@ Reader owns semantic normalization and must send only the already-prepared segme
 
 ## Save Audio
 
-Submit a batch with `PUT /v1/jobs/{key}`. Generate a fresh random 32-character lowercase hex key for each render. Keep the exact UTF-8 JSON bytes for safe retry and verify the server's `requestSha256` against them. Use a new key to retry failed work after preserving chapters that were already downloaded and validated.
+Submit a batch with `PUT /v1/jobs/{key}`. Generate a fresh random 32-character lowercase hex key for each render. Use the advertised offline recipe; the example shows default HolosTTS on CPU. Keep the exact UTF-8 JSON bytes for safe retry and verify the server's `requestSha256` against them. Use a new key to retry failed work after preserving chapters that were already downloaded and validated.
 
 ```json
 {
-  "config": {"recipe": "holos-fp32-speaker84-r2", "speed": 1},
+  "config": {"recipe": "holos-fp32-speaker84-r4", "speed": 1},
   "chapters": [
     {"id": 3, "blocks": [{"id": 2, "text": "Привіт!"}, {"id": 7, "text": "Другий абзац."}]},
     {"id": 19, "blocks": [{"id": 4, "text": "Останній абзац."}]}
@@ -68,13 +68,13 @@ Download the audio artifact (`chapter.wav` by default, or `chapter.ogg` when neg
 
 The WAV is canonical mono PCM16. The tab-separated index records original block ID, start sample and speech sample count. The 260 ms zero pause follows each block and is excluded from speech sample counts. Validate the staged triplet with `OfflineAudioCache.validate(file, expectedIds)`, hold the reader cache lease during publication, and publish the v2 ready marker last. Resolve the local chapter cache before any network request or local TTS bootstrap during playback. Seek and highlighting use the original IDs and offsets.
 
-`DELETE /v1/jobs/{id}` requests cancellation when running and releases a queued or terminal job. Poll after requesting cancellation of a rendering job. Earlier completed chapters remain readable until job release or expiry. A 404 after cancellation or release means the job is gone. Terminal jobs expire 15 minutes after finishing if unconsumed; an admitted download keeps the immutable artifact set retryable while active and for a bounded 5-minute grace window after disconnecting (capped at 45 minutes from job completion) unless explicitly released. Restart discards the job catalog and needs resubmission of outstanding chapters. The default worker renders one chapter at a time with one ORT CPU thread. The gateway retains four jobs and allows two concurrent artifact downloads. The limits are 256 MiB PCM per chapter and 1 GiB PCM per book generation. Plan up to 172.8 MB/hour at 24 kHz or 317.52 MB/hour at 44.1 kHz, plus local staging.
+`DELETE /v1/jobs/{id}` requests cancellation when running and releases a queued or terminal job. Poll after requesting cancellation of a rendering job. Earlier completed chapters remain readable until job release or expiry. A 404 after cancellation or release means the job is gone. Terminal jobs expire 15 minutes after finishing if unconsumed; an admitted download keeps the immutable artifact set retryable while active and for a bounded 5-minute grace window after disconnecting (capped at 45 minutes from job completion) unless explicitly released. Restart discards the job catalog and needs resubmission of outstanding chapters. The default worker renders one chapter at a time with one ORT CPU thread. The gateway allows two concurrent artifact downloads and retains up to four jobs in single-owner mode; multi-owner deployments have separate owner and process quotas (see [storage sizing](operations.md#storage-backups-and-upgrades)). The limits are 256 MiB PCM per chapter and 1 GiB PCM per book generation. Plan up to 172.8 MB/hour at 24 kHz or 317.52 MB/hour at 44.1 kHz, plus local staging.
 
 ## Self-hosted HTTPS
 
 Run the C++ gateway unprivileged on `127.0.0.1:8787` with a protected `HOLOS_TOKEN_FILE`. Bind the HTTPS proxy to the intended interface. Give the reader the HTTPS origin used in the certificate. Host and firewall settings determine LAN, VPN or remote reachability. Keep Triton, its administration and its metrics on private interfaces. The HTTPS proxy should only forward the reader API and should avoid logging authorization, book content or identifiers.
 
-The following NGINX server block forwards only v1 to the local native server. Set the certificate paths and host before use. On a VPN-only or LAN-only installation, use the matching restricted interface in the listen directive.
+The following NGINX server block forwards only v1 to the local native server. Set the certificate paths and host before use. On a VPN-only or LAN-only installation, use the matching restricted interface in the listen directive. The 2 MiB body limit covers Save Audio jobs. If enabling private voice enrollment, raise the proxy's body limit and buffer to 3 MiB for `/v1/voice-enrollments/` (keep the same upstream settings) so it can pass the full WAV size the gateway accepts.
 
 ```nginx
 server {
@@ -178,7 +178,7 @@ When configured with `--opds-library-dir <path>` (or `HOLOS_OPDS_LIBRARY_DIR`), 
 
 When configured with `--sync-state-dir <path>` (or `HOLOS_SYNC_STATE_DIR`) alongside an active bearer token, the gateway serves an opt-in metadata sync delta log for reading positions, bookmarks, and annotations (see [sync design](sync-design.md)). When omitted, `GET /v1/capabilities` omits `sync` and `/v1/sync/*` returns `422 {"error":"sync_unavailable"}`.
 
-- **Capability**: When enabled, `GET /v1/capabilities` includes `"sync": {"version": 1, "endpoint": "/v1/sync", "ownerScope": "deployment-owner-v1", "fields": ["position", "bookmarks", "annotations"], "excludes": ["epub_bytes", "audio", "reading_stats"], "maxEventsPerBatch": 64, "maxRequestBytes": 262144}`.
+- **Capability**: When enabled, `GET /v1/capabilities` includes `"sync": {"version": 1, "endpoint": "/v1/sync", "ownerScope": "deployment-owner-v1", "fields": ["position", "bookmarks", "annotations"], "excludes": ["epub_bytes", "audio", "reading_stats"], "maxEventsPerBatch": 64, "maxRequestBytes": 262144}`. With an owners file, `ownerScope` is `multi-owner-v1`; authenticated status identifies the actual `ownerId`.
 - **Endpoints** (Bearer token required):
   - `GET /v1/sync/status`: returns `{apiVersion, ownerId, latestSeq, generation, entityCounts}`.
   - `POST /v1/sync/events`: submits up to 64 mutation events (`eventId`, `entityType`, `syncId`, `bookSha256`, `editionGroupId`, `baseRevision`, `op`: `"upsert"|"delete"`, `clientUpdatedAtMs`, `payload`). Retrying a previously committed `eventId` returns `status: "duplicate"` without mutating state. Stale `baseRevision != currentRevision` returns `status: "conflict"` with authoritative `serverEntity` (no wall-clock auto-win).

@@ -1,158 +1,75 @@
-# Container Packaging Verification (#23) and Windows Hosting Boundary (#33)
+# Docker deployment and Windows limits
 
-**Issues:** `HolosReaderServer #23` (Versioned Docker images) and `HolosReaderServer #33` (Windows WSL 2 vs native x86-64 hosting)  
-**Base revision:** `8a048cadec13c616e686b4fabe21c6751a3d9002` (`dev`)
+The release container target is **Linux amd64 (x86-64), CPU**. `base` includes the standard gateway, and `onnx` adds Contextual Stress support and the separate `holos-reader-server-local-emotion` binary. Both ship CPU ONNX Runtime and notices, not model graphs, voice data, library files, credentials or writable state.
 
----
+## Run on Linux
 
-## 1. Local/Private Docker Verification (`#23`)
+Use Docker Engine 28.0 or later with the default NAT bridge for [loopback-only publishing](https://docs.docker.com/engine/network/port-publishing/#publishing-ports). Stage [HolosTTS](../README.md#stage-one-model) or [Supertonic 3](operations.md#stage-supertonic-3) before running the image. In the same shell, choose one image source:
 
-### Publication Policy & Release-Held Status
+- **Published image:** If an image has been published, obtain the full GHCR `repository@sha256:…` reference for your variant from the [release](https://github.com/smyhlin/HolosReaderServer/releases) or corresponding [release workflow summary](https://github.com/smyhlin/HolosReaderServer/actions/workflows/release-docker.yml). Enter that reference below, not a version tag or local image ID.
 
-- **Public GHCR publication is explicitly RELEASE-HELD.** No public tags, releases, or registry pushes were performed during this verification.
-- The local/private verification below qualifies both `Dockerfile` variants (`HOLOS_BUILD_ONNX_ADDONS=OFF` base and `HOLOS_BUILD_ONNX_ADDONS=ON` add-ons) on `linux/amd64` with pinned ONNX Runtime `1.32.0` (`sha256:99e1074c4b2197accd5073052a465361be17b89c093b8ffb6e6bd8f986c52df8`).
-- Model weights, voice data, bearer tokens, and writable spool/state directories remain **strictly operator-provided** via read-only and private writable mounts (never baked into images).
+  ```sh
+  printf 'Published image reference: '
+  IFS= read -r image
+  docker pull --platform linux/amd64 "$image"
+  ```
 
-### Verified Local Image Variants (`linux/amd64`)
+- **Local image:** From the matching source checkout, build a local image. Use `ON` instead of `OFF` for `onnx`. Keep a separate tag per build if you intend to compare versions.
 
-| Role | Local Tag | Immutable Image Digest (`Id`) | Size | User | Bundled Notices |
-| --- | --- | --- | ---: | --- | --- |
-| Prior baseline (`f52691e`) | `holos-reader-server:w20-base-f52691e` | `sha256:f10efcf5358247de5bf20b35a6716a44aa8951ff46207c4a57816ac3afdc0d5d` | 264,350,439 B | `10001:10001` | `/usr/share/doc/holos-reader/*` |
-| `dev` (`8a048ca`) Base (`OFF`) | `holos-reader-server:c18-dev-base-8a048ca` | `sha256:f7b90516808dc534a954ab86c1ffe3ac852b0419fc2b568169b16526087ee4dd` | 264,698,668 B | `10001:10001` | `LICENSE`, `LICENSE-HolosTTS.txt`, `LICENSE-ipa-uk.txt`, `THIRD_PARTY.md`, `onnxruntime/{LICENSE,ThirdPartyNotices.txt}` |
-| `dev` (`8a048ca`) ONNX Add-ons (`ON`) | `holos-reader-server:c18-dev-onnx-8a048ca` | `sha256:0454fc2f2f5a512c9e471757ce73eef1f9df3d1e80c4eb4a62980c1cf3571753` | 267,549,329 B | `10001:10001` | Same + `holos-reader-server-local-emotion` binary |
+  ```sh
+  image=holos-reader-server:local-base
+  docker build --platform linux/amd64 --build-arg HOLOS_BUILD_ONNX_ADDONS=OFF -t "$image" .
+  ```
 
-### Upgrade, Rollback & `/healthz` Verification Results
+Run as a non-root host user who can use Docker. This example maps the Linux host user's UID/GID so it can read the private credential file and write the spool. The image defaults to `10001:10001`; if using that default or a user namespace, provision compatible mount ownership for the actual container user. Don't make a secret world-readable to resolve a mount problem.
 
-Executed via [`native/tests/docker_local_verify.py`](../native/tests/docker_local_verify.py) with `--read-only`, `--tmpfs /tmp:rw,noexec,nosuid,size=64m`, loopback port publishing (`127.0.0.1:18787:8787`), read-only `/models` and `/run/holos-token`, and a shared persistent private volume mounted at `/data` (`TMPDIR=/data/spool`):
+```sh
+data="$HOME/.local/share/holos"
+install -d -m 0700 "$data/auth" "$data/spool"
+# First setup only; skip if the token was already generated.
+(umask 077; set -C; openssl rand -hex 32 > "$data/auth/server-token")
 
-1. **Offline binary smoke (`--network none`):** `--help` exited `0` for `base` (`holos-reader-server`) and `onnx` (`holos-reader-server` and `holos-reader-server-local-emotion`).
-2. **Prior container (`w20-base-f52691e`):** `/healthz` returned `200` (`{"backend":"ort-cpu","status":"ready"}`, ready in `2.819 s`). Unauthenticated `/v1/capabilities` returned `401`; authenticated returned `200`. Save Audio produced `chapter.wav` (`243,884 B`, SHA-256 `c9bd955812aa53edbf6cf5242446418e975d26a92438de785858768a153cb363`), `chapter.wav.idx` (`24 B`, `c125a488984a94688dc052c433c97636a2def9d2c26ae0dae8a82dedd7d3c483`), and `chapter.wav.ready` (`57 B`, `ac15f8f0f31e3cbd1c1a1151b1df7722273cab02a0a866c9b7c77f76d3a389f1`). Graceful `docker stop` left `0` spool directories.
-3. **Upgrade (`c18-dev-base-8a048ca` on same persistent volume):** `/healthz` returned `200` (`1.606 s`). Prior persistent volume data verified untouched (`prior_cache_sha256_verified: true`). Save Audio matched prior container outputs **byte-for-byte** (`sha256_parity_with_prior: true`), and graceful stop left `0` spool directories.
-4. **Rollback (`w20-base-f52691e` on same persistent volume):** `/healthz` returned `200` (`2.608 s`). Upgraded persistent volume data verified untouched (`upgrade_cache_sha256_verified: true`). Save Audio matched prior outputs **byte-for-byte** (`sha256_parity_with_prior: true`), and graceful stop left `0` spool directories.
-5. **ONNX add-ons runtime (`c18-dev-onnx-8a048ca`):** `/healthz` returned `200` (`1.605 s`), `/v1/capabilities` returned `200`, graceful stop left `0` spool directories, and all test containers were removed.
+start_holos() {
+  docker run -d --name holos-reader-server --restart unless-stopped \
+    --platform linux/amd64 --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+    --cap-drop ALL --security-opt no-new-privileges \
+    --user "$(id -u):$(id -g)" -p 127.0.0.1:8787:8787 \
+    --mount "type=bind,src=$data/models/onnx,dst=/models,readonly" \
+    --mount "type=bind,src=$data/auth,dst=/run/holos-auth,readonly" \
+    --mount "type=bind,src=$data/spool,dst=/spool" \
+    -e HOLOS_TOKEN_FILE=/run/holos-auth/server-token \
+    -e HOLOS_OFFLINE=1 -e TMPDIR=/spool \
+    "$1"
+}
 
-### Versioned Release Publication Workflow (`#23`, Release-Held Until Owner Invocation)
-
-- **Ordinary PR / `dev` CI (`.github/workflows/docker-image.yml`)** remains strictly **read-only local smoke only** (`permissions: contents: read`; zero registry logins or pushes).
-- **Explicit release workflow (`.github/workflows/release-docker.yml`)** is triggered **only** by explicit owner `workflow_dispatch` (with `publish_dry_run` defaulting to `true` for preflight validation) or a strict semver tag push (`vMAJOR.MINOR.PATCH`).
-- **Fail-closed provenance gate (`scripts/verify_server_release_provenance.sh`):**
-  - Enforces strict semver (`MAJOR.MINOR.PATCH`) matching `project(HolosReaderServer VERSION ...)` in `native/CMakeLists.txt`.
-  - Permits only `refs/heads/main` (for `workflow_dispatch`) or `refs/tags/v<version>` whose commit is an ancestor of `main`. Rejects `refs/heads/dev`, PR refs, invalid semver, and version mismatches fail-closed.
-  - Enforces commit-to-tag binding: if `v<version>` already exists and points to a different commit SHA than `HEAD`, the workflow aborts.
-- **Qualified variants (`linux/amd64` only):**
-  - `base` (`HOLOS_BUILD_ONNX_ADDONS=OFF`): `ghcr.io/<owner>/holos-reader-server:v<version>-base`
-  - `onnx` (`HOLOS_BUILD_ONNX_ADDONS=ON`): `ghcr.io/<owner>/holos-reader-server:v<version>-onnx`
-  - Both images are stamped with OCI metadata labels (`org.opencontainers.image.version`, `org.opencontainers.image.revision`, `org.opencontainers.image.source`, `org.opencontainers.image.created`, `org.opencontainers.image.licenses`, `io.holosreader.variant`, `io.holosreader.onnx_addons`, `io.holosreader.ort_version`, `io.holosreader.ort_wheel_sha256`), scanned before push to confirm non-root `10001:10001`, bundled license notices, and zero baked model weights or private operator data, and attested with SBOM + build provenance when pushed.
-
-#### Owner Release Invocation (When Authorized)
-
-1. Ensure `native/CMakeLists.txt` `VERSION` is bumped on `main` and all CI checks are green.
-2. Run a dry-run preflight first (builds, smoke-tests, and scans both `linux/amd64` variants with zero GHCR push):
-   ```bash
-   gh workflow run release-docker.yml --ref main -f publish_dry_run=true
-   ```
-3. When ready to publish versioned images to GHCR, either dispatch with `publish_dry_run=false` on `main` or push the matching `v<version>` tag on `main`:
-   ```bash
-   gh workflow run release-docker.yml --ref main -f publish_dry_run=false
-   # or:
-   git tag -a v0.2.0 -m "HolosReaderServer v0.2.0" && git push origin v0.2.0
-   ```
-4. Record the exact immutable `@sha256:...` digests printed in the workflow job summary for both `base` and `onnx` variants.
-
-#### Operator Digest-Pinned Deployment, Upgrade & Rollback
-
-Always pin deployments by immutable `@sha256:...` digest rather than mutable tags, keeping `/models` and `/run/holos-token` read-only and `/data` on a persistent private host volume (`chmod 0700`):
-
-```bash
-# 1. Pull by exact immutable digest from the release summary
-IMAGE_V1="ghcr.io/<owner>/holos-reader-server@sha256:<old-digest>"
-IMAGE_V2="ghcr.io/<owner>/holos-reader-server@sha256:<new-digest>"
-docker pull "$IMAGE_V1"
-
-# 2. Start container (read-only rootfs, loopback bind, operator-provided mounts)
-docker run -d --name holos-reader-server \
-  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-  -p 127.0.0.1:8787:8787 \
-  --user "$(id -u):$(id -g)" \
-  --mount type=bind,src=/path/to/models,dst=/models,readonly \
-  --mount type=bind,src=/path/to/holos-token,dst=/run/holos-token,readonly \
-  --mount type=bind,src=/path/to/private-store,dst=/data \
-  -e HOLOS_TOKEN_FILE=/run/holos-token \
-  -e HOLOS_OFFLINE=1 \
-  -e TMPDIR=/data/spool \
-  "$IMAGE_V1"
-
-# Verify health and authenticated capabilities
-curl -fsS http://127.0.0.1:8787/healthz
-curl -fsS -H "Authorization: Bearer $(cat /path/to/holos-token)" http://127.0.0.1:8787/v1/capabilities
-
-# 3. Upgrade to new immutable digest (preserving mounted /data store)
-docker pull "$IMAGE_V2"
-docker stop -t 10 holos-reader-server && docker rm holos-reader-server
-docker run -d --name holos-reader-server \
-  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-  -p 127.0.0.1:8787:8787 \
-  --user "$(id -u):$(id -g)" \
-  --mount type=bind,src=/path/to/models,dst=/models,readonly \
-  --mount type=bind,src=/path/to/holos-token,dst=/run/holos-token,readonly \
-  --mount type=bind,src=/path/to/private-store,dst=/data \
-  -e HOLOS_TOKEN_FILE=/run/holos-token \
-  -e HOLOS_OFFLINE=1 \
-  -e TMPDIR=/data/spool \
-  "$IMAGE_V2"
-curl -fsS http://127.0.0.1:8787/healthz
-
-# 4. Rollback to prior immutable digest (same /data store)
-docker stop -t 10 holos-reader-server && docker rm holos-reader-server
-docker run -d --name holos-reader-server \
-  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-  -p 127.0.0.1:8787:8787 \
-  --user "$(id -u):$(id -g)" \
-  --mount type=bind,src=/path/to/models,dst=/models,readonly \
-  --mount type=bind,src=/path/to/holos-token,dst=/run/holos-token,readonly \
-  --mount type=bind,src=/path/to/private-store,dst=/data \
-  -e HOLOS_TOKEN_FILE=/run/holos-token \
-  -e HOLOS_OFFLINE=1 \
-  -e TMPDIR=/data/spool \
-  "$IMAGE_V1"
-curl -fsS http://127.0.0.1:8787/healthz
+start_holos "$image"
 ```
 
-### Disposable Local Registry Digest Verification (`b4ecf23e`)
+The listener binds to IPv4 inside the container; Docker exposes it on **host loopback only**. Do not publish the port on every host interface or attach untrusted containers to a network that can reach the gateway. Put the [trusted HTTPS proxy](reader-api-v1.md#self-hosted-https) on the host and send it to `127.0.0.1:8787`. This bridge configuration isn't the private-LAN HTTP setup.
 
-- Verified both `linux/amd64` variants (`v0.2.0-base` and `v0.2.0-onnx`) against a disposable local `registry:2` (`127.0.0.1:18850`, dedicated test port `18813`, zero public pushes):
-  - `base` (`OFF`): `sha256:f16daad5e51001dba72ad672fdce2143619bbbb7cf4eebd100294c4e310bc2e4` (`266,018,743` B, `10001:10001`, zero model weights or private files).
-  - `onnx` (`ON`): `sha256:618942f1b12881e7280590207db98a514dadefd23b032575394cccf1999452cf` (`270,090,416` B, `10001:10001`, zero model weights or private files).
-- Removed local tags, pulled both variants strictly by `@sha256:...` digest, verified `/healthz` (`200`) and `/v1/capabilities` (`401` unauthenticated / `200` authenticated), upgraded `base -> onnx` and rolled back `onnx -> base` on the same mounted synthetic persistent store with exact SHA-256 parity (`chapter.wav` `ff95a98c5082b38f4bfe37568d7f52ed5ff5d883c180cfa090ecff00876dd0ea`, synthetic seed files untouched, `0` spool leftovers), and tore down all temporary containers and the disposable registry.
-- **Public GHCR publication remains RELEASE-HELD** until explicitly authorized by the repository owner.
+After warmup, run the [health, authenticated capabilities and sample checks](../README.md#start-and-check-the-native-server), then [try Save Audio](operations.md#try-save-audio-on-loopback). `docker logs holos-reader-server` shows startup failures. If it restarts repeatedly, stop it and check the mount sources, UID/GID, selected bundle, host port and available memory. A running container or healthy live gateway does not guarantee the spool is writable or the optional profiles loaded.
 
----
+### Add models, state, or local profiles
 
-## 2. Windows Hosting Boundary (`#33`)
+- **Standalone Supertonic:** Change the source mounted at `/models` to your `supertonic-3` bundle and add `-e HOLOS_MODEL=supertonic-3 -e HOLOS_SUPERTONIC_VOICE=F1`, using the staged preset. For a combined prepared catalog, leave Holos at `/models` and give Supertonic a second read-only mount and `HOLOS_SUPERTONIC_ASSETS`.
+- **Owners file:** Mount the containing directory as shown above. Use `-e HOLOS_OWNERS_FILE=/run/holos-auth/owners.json` **instead** of `HOLOS_TOKEN_FILE`. Atomic replacement is visible inside a directory mount.
+- **OPDS and dictionaries:** Add separate read-only bind mounts and set `HOLOS_OPDS_LIBRARY_DIR` and/or `HOLOS_DICTIONARY_DIR` to the corresponding container paths.
+- **Private durable state:** Create distinct private writable bind mounts for enabled sync, search and voice stores. Set `HOLOS_SYNC_STATE_DIR`, `HOLOS_SEARCH_STORE` and/or `HOLOS_PRIVATE_VOICE_STORE` to those container paths. Do not use `/spool`, `/tmp`, or the image filesystem for durable state. Follow the [backup and restore procedure](operations.md#storage-backups-and-upgrades).
+- **Loopback-only profiles:** Contextual Stress, Dynamic Emotions and private voice enrollment require the gateway itself to bind to `127.0.0.1` or `::1`; publishing a Docker bridge port on *host* loopback does not satisfy that requirement. On Linux Docker Engine with host networking, replace `-p 127.0.0.1:8787:8787` with `--network host -e HOLOS_BIND=127.0.0.1`, leaving the TLS proxy on the host. For separate namespaces, see the [private relay layout](contextual-stress-profile.md). Mount all model assets read-only; use container paths for manifests and their contents. For Dynamic Emotions, select the `onnx` image and add `--entrypoint /usr/local/bin/holos-reader-server-local-emotion` before the image argument. See [profile requirements](operations.md#optional-narration-profiles) before enabling any add-on.
 
-### Host Availability & Classification
+## Upgrade or roll back
 
-- **Current status:** **Hardware / host-pending (`BLOCKED_NO_WINDOWS_WSL2_HOST`).**
-- Checked host environment on HomePC (`Linux Home-PCL 7.3.5-arch1-1 x86_64`, EndeavourOS): no `wsl.exe` binary and non-WSL Linux kernel (`/proc/version` has no `Microsoft` / WSL signature). No authorized Windows 11 / WSL 2 test host is attached, so **zero Windows or WSL 2 runtime tests were fabricated or claimed**.
+1. Record the old digest (or keep the local image by ID), start command, mounts and model pins. Obtain the new digest and pull it without changing the running container. Save the current `image` as `old_image` before selecting a new one. For a local build, capture the exact current image ID with `docker inspect --format '{{.Image}}' holos-reader-server` and keep that image.
+2. Download any needed completed chapters, quiesce clients, and stop with `docker stop -t 120 holos-reader-server`. Back up optional persistent stores and configuration while stopped. Follow [operations](operations.md#storage-backups-and-upgrades); the spool cannot recover jobs after a restart.
+3. Remove only the stopped container with `docker rm holos-reader-server`, then run `start_holos "$image"` with the new pinned image and the same mount layout. Verify local health, authenticated capabilities and a synthetic Play/Save operation through HTTPS before reopening access.
+4. If rollback is needed, stop the candidate, retain a copy of its state, and restore the matching pre-upgrade snapshot if backwards compatibility is unknown. Remove the stopped candidate and use `start_holos "$old_image"` with the prior config and assets. Repeat the same checks. Never use two running containers with the same writable stores.
 
-### Path 1: Windows via WSL 2 + Linux Container Image (Recommended Path Once Host Is Available)
+### Reference evidence
 
-Because the Linux `linux/amd64` container image (`#23`) already bundles the native binary and pinned ORT `1.32.0`, running it under WSL 2 (Docker Desktop or native Docker Engine inside WSL 2) avoids all Win32 portability gaps. When an authorized Windows/WSL 2 host is available, qualification must explicitly verify:
+The [local Docker fixture](../native/tests/docker_local_verify.py) recorded upgrade/rollback on Linux amd64 at `8a048cadec13c616e686b4fabe21c6751a3d9002`: both variants booted; the base upgrade/rollback preserved synthetic mounted data, reproduced all three Save Audio artifacts byte-for-byte and left no spool directories after graceful stop. A later disposable-registry run at `b4ecf23e` exercised digest-only pulls and base/onnx replacement against the same synthetic store. These are local test snapshots, not GHCR references or Windows/device qualification.
 
-1. **Filesystem & mount boundary:** Store the writable spool (`TMPDIR`) and private state on the **WSL 2 Linux ext4 filesystem** (not `/mnt/c/...` DrvFS/9P) to preserve POSIX `rename(2)` atomicity, `0700`/`0600` mode enforcement, and `flock(2)` semantics. Model weights can be mounted read-only.
-2. **Networking & trusted HTTPS:** Verify port forwarding / mirrored networking mode between Windows LAN interface, the HTTPS reverse proxy (NGINX/Caddy on Windows or inside WSL 2), and the container's loopback bind (`127.0.0.1:8787`), plus authentic Reader TLS certificate trust, capability discovery, Play, Save Audio, exact Retry, and restart recovery.
-3. **Container restart behavior:** Verify WSL 2 shutdown (`wsl --shutdown`) / Docker restart preserves mounted private state and cleans up or safely isolates abandoned `holos-chapters-*` spool directories.
+## Windows and other platforms
 
-### Path 2: Native Windows x86-64 Build Evaluation (Separate Portability Track — Not Currently Supported)
+There is **no native Windows binary**. The code uses POSIX sockets, `dlopen`, signals, filesystem permissions and advisory locking. The release does not qualify Windows, WSL 2, ARM64 or emulation. Intel Arc and AMD Radeon GPU paths are not qualified for this release; [NVIDIA Triton](triton-native.md) is a separate deployment, not bundled GPU execution.
 
-Source audit of `native/CMakeLists.txt` and `native/src/` identifies concrete POSIX/Linux-only dependencies that currently prevent a native MSVC/MinGW Windows build without dedicated porting work:
-
-| Subsystem | Current Linux/POSIX Implementation (`native/src/`) | Native Windows x86-64 Porting Requirement |
-| --- | --- | --- |
-| **Sockets & I/O multiplexing** | `<sys/socket.h>`, `<arpa/inet.h>`, `<netinet/tcp.h>`, `<poll.h>`, `<unistd.h>` (`gateway.cpp`, `main.cpp`) | Port to Winsock2 (`WSAStartup`, `WSAPoll`, `closesocket`, `SOCKET` handle vs `int` fd) |
-| **Dynamic ORT loading** | `<dlfcn.h>` (`dlopen`/`dlsym` in `ort_cpu.cpp`) + Linux `.so` wheel in `native/tools/ort-cpu.lock` | Port to `LoadLibraryW`/`GetProcAddress` + pin Windows `onnxruntime.dll` (`win-x64`) SHA-256 & headers |
-| **Spool & file locking** | `mkdtemp(3)`, `access(2)` (`jobs.hpp`), `flock(2)`, `open(2)`/`O_NOFOLLOW`, `chmod`/`fstat` (`voice_enrollment.cpp`) | Port to Win32 unique temp dirs, `LockFileEx`, Win32 ACLs / reparse-point checks, and handle open-file unlink differences (Windows cannot unlink/replace an open file while a reader holds a handle without `FILE_SHARE_DELETE`) |
-| **Signals & threads** | `<pthread.h>` (`main.cpp`), POSIX `SIGINT`/`SIGTERM`/`SIGPIPE` handling | Port to `SetConsoleCtrlHandler` and `std::thread` / Win32 thread primitives |
-| **Dependencies & CI** | `pkg-config` (`libcurl`, `opus`, `ogg`), system ICU, OpenSSL, ZLIB; `ubuntu-latest` CI only | vcpkg/MSYS2 dependency pinning + dedicated `windows-latest` GitHub Actions job |
-
-**Boundary decision:** Keep **WSL 2 + Linux container** as the primary Windows target once a Windows host is available for qualification; treat **native Windows x86-64** as unsupported until the POSIX abstractions above and a dedicated `windows-latest` CI workflow are implemented and verified.
+If evaluating Windows yourself, use an x86-64 Windows machine with WSL 2 and a Linux Docker Engine or Docker Desktop in Linux-container mode. Run the Linux commands from the WSL distribution. Keep private state, credentials and spool on its Linux filesystem, not `/mnt/c`, so POSIX modes, locks and atomic rename can be verified. Qualify the Windows-to-WSL ingress and certificate trust on the exact Reader client; do not assume localhost forwarding or mirrored networking gives the desired LAN access. Check authenticated capabilities, Play, Save and the [restart/restore boundary](operations.md#storage-backups-and-upgrades) before relying on that host.

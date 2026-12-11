@@ -15,6 +15,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <memory>
@@ -496,27 +498,39 @@ void run_timing_diagnostics() {
     require(!spool.at("freeBytes").is_null() && !spool.at("capacityBytes").is_null(), "spool capacity reported");
 }
 
-void run_spool_failure_recovery() {
-    auto tmp_parent = std::filesystem::temp_directory_path() / "holos-s45-spool-test";
-    std::error_code ec;
-    std::filesystem::remove_all(tmp_parent, ec);
-    std::filesystem::create_directories(tmp_parent);
-    const char* prev_tmp = std::getenv("TMPDIR");
-    std::string saved_tmp = prev_tmp ? prev_tmp : "";
-    setenv("TMPDIR", tmp_parent.c_str(), 1);
-    struct EnvRestore {
-        std::filesystem::path parent;
-        std::string saved;
-        bool had;
-        ~EnvRestore() {
-            if (had) setenv("TMPDIR", saved.c_str(), 1);
-            else unsetenv("TMPDIR");
-            std::error_code e;
-            for (auto& entry : std::filesystem::directory_iterator(parent, e))
-                chmod(entry.path().c_str(), 0700);
-            std::filesystem::remove_all(parent, e);
+class TestJobSpool {
+    std::filesystem::path parent_;
+    std::optional<std::string> previous_tmp_;
+public:
+    explicit TestJobSpool(std::string_view prefix) {
+        if (auto* previous = std::getenv("TMPDIR")) previous_tmp_ = previous;
+        auto pattern = (std::filesystem::temp_directory_path() / (std::string(prefix) + "-XXXXXX")).string();
+        require(::mkdtemp(pattern.data()) != nullptr, "create isolated job spool");
+        parent_ = pattern;
+        if (::setenv("TMPDIR", parent_.c_str(), 1) != 0) {
+            std::filesystem::remove(parent_);
+            throw std::runtime_error("set isolated TMPDIR");
         }
-    } restore{tmp_parent, saved_tmp, prev_tmp != nullptr};
+    }
+    ~TestJobSpool() {
+        if (previous_tmp_) ::setenv("TMPDIR", previous_tmp_->c_str(), 1);
+        else ::unsetenv("TMPDIR");
+        std::error_code ec;
+        for (auto& entry : std::filesystem::directory_iterator(parent_, ec))
+            ::chmod(entry.path().c_str(), 0700);
+        std::filesystem::remove_all(parent_, ec);
+    }
+    std::filesystem::path root() const {
+        for (const auto& entry : std::filesystem::directory_iterator(parent_)) {
+            if (entry.is_directory() && entry.path().filename().string().starts_with("holos-chapters-"))
+                return entry.path();
+        }
+        throw std::runtime_error("expected isolated holos-chapters spool dir");
+    }
+};
+
+void run_spool_failure_recovery() {
+    TestJobSpool spool("holos-s45-spool-test");
 
     auto live = std::make_shared<Fake>();
     auto offline = std::make_shared<Fake>();
@@ -530,11 +544,7 @@ void run_spool_failure_recovery() {
         ~Stop() { g.stop(); t.join(); }
     } stop{gateway, worker};
 
-    std::filesystem::path spool_dir;
-    for (auto& entry : std::filesystem::directory_iterator(tmp_parent)) {
-        if (entry.is_directory()) { spool_dir = entry.path(); break; }
-    }
-    require(!spool_dir.empty(), "expected isolated holos-chapters spool dir");
+    const auto spool_dir = spool.root();
 
     const std::string job_body = R"({"blocks":[{"id":1,"text":"Hello"}]})";
     auto put_req = [&](const std::string& path, const std::string& body) {
@@ -1093,6 +1103,164 @@ void run_compressed_save_contract() {
 #endif
 }
 
+void run_optional_timing_publication_contract() {
+    namespace fs = std::filesystem;
+    constexpr auto sidecar = "chapter.wav.timing.v1.json";
+    const auto stage = std::string(sidecar) + ".part";
+    TestJobSpool spool("holos-s115-spool-test");
+    class FaultEngine final : public holos::Engine {
+        const TestJobSpool& spool_;
+        const std::string& stage_;
+        size_t sequence_ = 0;
+    public:
+        std::atomic_int at_promotion = 0, release_promotion = 0;
+        FaultEngine(const TestJobSpool& spool, const std::string& stage) : spool_(spool), stage_(stage) {}
+        std::string_view backend() const noexcept override { return "onnx-test"; }
+        holos::EngineResult synthesize(std::string_view text, float, holos::PcmSink& sink) override {
+            if (!sink.send(std::array<std::int16_t, 3>{1, -2, 3})) return holos::EngineResult::cancelled;
+            const auto chapter = spool_.root() / std::to_string(++sequence_) / "7";
+            if (text == "timing stage") {
+                require(fs::create_directory(chapter / stage_), "block timing staging open");
+            } else if (text == "timing promote") {
+                require(fs::create_directory(chapter / "chapter.wav.timing.v1.json"), "block timing promotion");
+                const auto current = ++at_promotion;
+                const auto deadline = std::chrono::steady_clock::now() + 3s;
+                while (release_promotion < current) {
+                    if (sink.cancelled()) return holos::EngineResult::cancelled;
+                    if (std::chrono::steady_clock::now() >= deadline) return holos::EngineResult::failed;
+                    std::this_thread::sleep_for(2ms);
+                }
+            } else if (text == "timing digest") {
+                const auto file = chapter / stage_;
+                std::ofstream dest(file);
+                dest.close();
+                require(static_cast<bool>(dest), "create write-only timing stage");
+                fs::permissions(file, fs::perms::owner_write);
+                // Root can still read a write-only file; a sink instead makes the
+                // digest read back zero bytes after successfully accepting the write.
+                if (::access(file.c_str(), R_OK) == 0) {
+                    fs::remove(file);
+                    fs::create_symlink("/dev/null", file);
+                }
+            } else if (text == "required audio") {
+                const auto name = fs::exists(chapter / "chapter.ogg.part") ? "chapter.ogg" : "chapter.wav";
+                require(fs::create_directory(chapter / name), "block required audio promotion");
+            } else if (text == "required index") {
+                require(fs::create_directory(chapter / "chapter.wav.idx"), "block required index promotion");
+            } else if (text == "required ready") {
+                require(fs::create_directory(chapter / "chapter.wav.ready"), "block required ready promotion");
+            }
+            return holos::EngineResult::completed;
+        }
+    };
+
+    auto offline = std::make_shared<FaultEngine>(spool, stage);
+    holos::Gateway gateway("127.0.0.1", 0, key, std::make_shared<Fake>(), offline);
+    std::thread worker([&] { gateway.serve(); });
+    struct Stop {
+        holos::Gateway& gateway;
+        std::thread& worker;
+        ~Stop() { gateway.stop(); worker.join(); }
+    } stop{gateway, worker};
+
+    const auto spool_dir = spool.root();
+    auto get = [&](std::string_view path) { return Client(gateway.port(), req(path)).rest(); };
+    auto verify = [&](const std::string& path, std::string_view mime) {
+        const auto response = get(path);
+        status(response, 200);
+        const auto body = raw_body(response);
+        require(header_value(response, "Content-Type") == mime, "saved artifact type");
+        require(std::stoull(header_value(response, "Content-Length")) == body.size(), "saved artifact length");
+        require(header_value(response, "X-Holos-Content-SHA256") == sha256_hex(body), "saved artifact digest");
+        return body;
+    };
+
+    size_t sequence = 0;
+    int promotion_count = 0;
+    auto run_cases = [&](bool opus) {
+        const std::string audio = opus ? "chapter.ogg" : "chapter.wav";
+        for (const std::string_view fault : {"control", "timing stage", "timing promote", "timing digest",
+                                            "required audio", "required index", "required ready"}) {
+            auto id = std::to_string(++sequence);
+            id.insert(0, 32 - id.size(), '0');
+            const auto job = "/v1/jobs/" + id;
+            const auto route = job + "/chapters/7/";
+            const auto chapter = spool_dir / std::to_string(sequence) / "7";
+            const nlohmann::json body = {
+                {"config", {{"recipe", offline->recipe()}, {"speed", 1.0},
+                            {"audioFormat", opus ? "ogg_opus" : "pcm_s16le"}}},
+                {"chapters", {{{"id", 7}, {"blocks", {{{"id", 2}, {"text", fault}}}}}}},
+            };
+            const auto submit = Client(gateway.port(), put_req(job, body.dump())).rest();
+            status(submit, 202);
+            const auto receipt = nlohmann::json::parse(json_body(submit));
+            if (opus) require(receipt.at("audioFormat") == "ogg_opus", "negotiated Ogg Opus");
+            if (fault == "timing promote") {
+                counter(offline->at_promotion, ++promotion_count);
+                status(get(route + sidecar), 409);
+                status(get(route + stage), 404);
+                offline->release_promotion = promotion_count;
+            }
+
+            nlohmann::json terminal;
+            const auto deadline = std::chrono::steady_clock::now() + 3s;
+            do {
+                const auto response = get(job);
+                status(response, 200);
+                terminal = nlohmann::json::parse(json_body(response));
+                if (terminal.at("state") == "ready" || terminal.at("state") == "failed") break;
+                std::this_thread::sleep_for(2ms);
+            } while (std::chrono::steady_clock::now() < deadline);
+            const bool required_fault = fault.starts_with("required");
+            const std::string context = audio + " / " + std::string(fault);
+            require(terminal.at("completedBlocks") == 1, context + ": audio synthesized");
+            require(terminal.at("chapters").at(0).at("ready") == !required_fault, context + ": chapter visibility");
+            if (required_fault) {
+                require(terminal.at("state") == "failed" && terminal.at("failureCode") == "artifact_publish_failed",
+                        context + ": required failure is terminal");
+                status(get(route + audio), 409);
+                status(get(route + "chapter.wav.idx"), 409);
+                status(get(route + "chapter.wav.ready"), 409);
+                status(get(route + sidecar), 409);
+                require(!fs::exists(chapter), context + ": failed chapter scrubbed");
+            } else {
+                require(terminal.at("state") == "ready" && !terminal.contains("failureCode"), context + ": job ready");
+                const auto audio_bytes = verify(route + audio, opus ? "audio/ogg" : "audio/wav");
+                const auto index = verify(route + "chapter.wav.idx", "text/plain");
+                const auto ready = verify(route + "chapter.wav.ready", "text/plain");
+                require(audio_bytes.starts_with(opus ? "OggS" : "RIFF"), context + ": audio format");
+                require(index == "2\t0\t3\n", context + ": block index");
+                require(ready.starts_with("version=2\nsampleRate=24000\ndataBytes=12486\nblockCount=1\n"),
+                        context + ": ready marker");
+                if (opus) {
+                    require(ready.find("audioSha256=" + sha256_hex(audio_bytes) + "\n") != std::string::npos &&
+                            ready.find("indexSha256=" + sha256_hex(index) + "\n") != std::string::npos,
+                            context + ": Opus manifest verifies audio and index");
+                }
+                if (fault == "control") {
+                    const auto timing = holos::parse_chapter_timing_json(verify(route + sidecar, "application/json"));
+                    const auto seed = receipt.at("recipe").get<std::string>() + ":" +
+                                      receipt.at("requestSha256").get<std::string>() + ":" + id;
+                    require(timing && holos::validate_chapter_timing(*timing, sha256_hex(seed).substr(0, 40),
+                                                                   24000, 12486, {{2, 0, 3, fault.size()}}),
+                            context + ": timing bound to verified chapter");
+                } else {
+                    status(get(route + sidecar), 404);
+                    require(!fs::exists(fs::symlink_status(chapter / sidecar)), context + ": final sidecar scrubbed");
+                }
+                require(!fs::exists(fs::symlink_status(chapter / stage)), context + ": timing stage scrubbed");
+            }
+            status(get(route + stage), 404);
+            status(Client(gateway.port(), delete_req(job)).rest(), 202);
+            status(get(job), 404);
+        }
+    };
+    run_cases(false);
+#ifdef HOLOS_OGG_OPUS
+    run_cases(true);
+#endif
+}
+
 void run_operator_metrics_correlation() {
     auto live = std::make_shared<Fake>();
     auto offline = std::make_shared<DelayedFake>();
@@ -1609,6 +1777,7 @@ int main() {
         run_live_final_write_diagnostics();
         run_slow_delivery_and_stuck_reader();
         run_compressed_save_contract();
+        run_optional_timing_publication_contract();
         run_operator_metrics_correlation();
         run_timing_sidecar_emission_contract();
         std::cout << "Gateway socket contract checks passed\n";

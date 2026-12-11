@@ -194,7 +194,7 @@ std::size_t count_occurrences(const std::string& s, std::string_view needle) {
 
 std::string make_epub(const std::string& title, const std::string& author, const std::string& lang,
                       const std::string& id, const std::string& cover_name, const std::string& cover_mime,
-                      const std::string& cover_bytes, bool epub3_cover = true) {
+                      const std::string& cover_bytes, bool epub3_cover = true, std::size_t stored_bytes = 0) {
     std::vector<ZipInput> files;
     files.push_back({"mimetype", "application/epub+zip", false});
     files.push_back({"META-INF/container.xml",
@@ -219,8 +219,19 @@ std::string make_epub(const std::string& title, const std::string& author, const
     opf += "</manifest><spine><itemref idref=\"ch1\"/></spine></package>";
     files.push_back({"OEBPS/content.opf", opf, true});
     files.push_back({"OEBPS/ch1.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Hello world.</p></body></html>", true});
+    if (stored_bytes != 0) files.push_back({"OEBPS/padding.bin", std::string(stored_bytes, 'x'), false});
     return make_zip(files);
 }
+
+#ifdef __linux__
+std::uint64_t logical_bytes_read() {
+    std::ifstream io("/proc/self/io");
+    std::string key;
+    std::uint64_t value = 0;
+    require(static_cast<bool>(io >> key >> value) && key == "rchar:", "Linux rchar counter");
+    return value;
+}
+#endif
 
 int main() {
     const std::string bearer_hdr = "Authorization: Bearer " + std::string(kToken) + "\r\n";
@@ -455,13 +466,13 @@ int main() {
         require(feed1.find("Edition: urn:example:shared") == std::string::npos, "S85 must not use secondary id");
 
         const auto hash_pos = feed1.find("Cover Hash");
-        const auto hash_id = extract_between(feed1, "href=\"/v1/opds/books/", "/cover\"", hash_pos);
+        const auto hash_id = extract_between(feed1, "href=\"/v1/opds/books/", "/cover?edition=", hash_pos);
         require(!hash_id.empty(), "S100 hash cover link advertised");
         const auto hash_cov = cat.read_cover(hash_id);
         require(hash_cov && hash_cov->bytes == png_bytes, "S100 hash cover bytes match");
 
         const auto pct_pos = feed1.find("Cover Pct");
-        const auto pct_id = extract_between(feed1, "href=\"/v1/opds/books/", "/cover\"", pct_pos);
+        const auto pct_id = extract_between(feed1, "href=\"/v1/opds/books/", "/cover?edition=", pct_pos);
         require(!pct_id.empty(), "S100 percent cover link advertised");
         const auto pct_cov = cat.read_cover(pct_id);
         require(pct_cov && pct_cov->bytes == png_bytes, "S100 percent cover bytes match");
@@ -544,7 +555,8 @@ int main() {
             std::filesystem::remove_all(tmp109);
             std::filesystem::create_directories(tmp109);
             const std::string book_a = build_epub("Alpha First", "<dc:identifier id=\"pub\">urn:s109:a</dc:identifier>");
-            const std::string epub_ed_a = build_epub("Zeta Edition A", "<dc:identifier id=\"pub\">urn:s109:ed:a</dc:identifier>");
+            const std::string epub_ed_a = build_epub("Zeta Edition A", "<dc:identifier id=\"pub\">urn:s109:ed:a</dc:identifier>",
+                "cover.png", "OEBPS/cover.png", png_bytes);
             const std::string epub_ed_b = build_epub("Zeta Edition B Longer Title", "<dc:identifier id=\"pub\">urn:s109:ed:b-longer</dc:identifier>");
             const std::string epub_ed_c = build_epub("Zeta Edition C Longer Title", "<dc:identifier id=\"pub\">urn:s109:ed:c-longer</dc:identifier>");
             require(epub_ed_a.size() != epub_ed_b.size(), "S109 different-length fixture");
@@ -580,7 +592,14 @@ int main() {
             require(hp2.find("200 OK") != std::string::npos, "S109 pinned page 2 200");
             require(bp2.find("Zeta Edition A") != std::string::npos, "S109 pinned page 2 advertises Edition A");
             const std::string acq_a = extract_between(bp2, "rel=\"http://opds-spec.org/acquisition\" href=\"", "\"");
-            require(acq_a.find("?sha256=") != std::string::npos, "S109 acquisition link carries sha256 validator");
+            const auto old_cover = extract_between(bp2, "rel=\"http://opds-spec.org/image\" href=\"", "\"");
+            const auto old_edition = extract_between(bp2, "/cover?edition=", "\"");
+            require(holos::OpdsCatalog::valid_sha256_hex(old_edition) &&
+                    acq_a.ends_with("?edition=" + old_edition), "unread stale edition advertises no replacement digest");
+            const auto [hc_stale_a, bc_stale_a] = split_http(http_exchange(port109,
+                "GET " + old_cover + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth109 + "\r\n"));
+            require(hc_stale_a.find("410 Gone") != std::string::npos &&
+                    bc_stale_a.find("opds_edition_changed") != std::string::npos, "unread stale artwork is unavailable");
 
             // 3. Downloading stale Edition A URL MUST return 410 opds_edition_changed
             const auto [hd_stale_a, bd_stale_a] = split_http(http_exchange(port109,
@@ -593,7 +612,7 @@ int main() {
                 "GET /v1/opds/catalog.xml?page=1&page_size=20 HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth109 + "\r\n"));
             require(hf_b.find("200 OK") != std::string::npos && bf_b.find("Zeta Edition B") != std::string::npos, "S109 refreshed feed shows Edition B");
             const std::string acq_b = extract_between(bf_b, "rel=\"http://opds-spec.org/acquisition\" href=\"", "\"", bf_b.find("Zeta Edition B"));
-            require(acq_b != acq_a, "S109 Edition B has distinct validator");
+            require(acq_b.ends_with("?sha256=" + sha256_hex(epub_ed_b)), "current edition advertises its EPUB digest");
 
             write_bytes(tmp109 / ".zeta.tmp", epub_ed_c);
             std::filesystem::rename(tmp109 / ".zeta.tmp", zeta_path);
@@ -608,6 +627,7 @@ int main() {
                 "GET /v1/opds/catalog.xml?page=1&page_size=20 HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth109 + "\r\n"));
             require(hf_c.find("200 OK") != std::string::npos && bf_c.find("Zeta Edition C") != std::string::npos, "S109 refreshed feed shows Edition C");
             const std::string acq_c = extract_between(bf_c, "rel=\"http://opds-spec.org/acquisition\" href=\"", "\"", bf_c.find("Zeta Edition C"));
+            require(acq_c.ends_with("?sha256=" + sha256_hex(epub_ed_c)), "refresh advertises replacement EPUB digest");
             const auto [hd_c, bd_c] = split_http(http_exchange(port109,
                 "GET " + acq_c + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth109 + "\r\n"));
             require(hd_c.find("200 OK") != std::string::npos && bd_c == epub_ed_c, "S109 refreshed Edition C downloads cleanly");
@@ -645,6 +665,166 @@ int main() {
         std::filesystem::remove_all(tmp87);
         std::filesystem::remove_all(tmp81);
     }
+
+    // The full-size and thumbnail URLs stay bound to already observed pages even for a
+    // same-size, same-title replacement with the exact same last-write timestamp.
+    {
+        const auto covers = temp_root / "cover-editions";
+        const auto path = covers / "zulu.epub";
+        const std::string art_a = "\x89PNG\r\n\x1a\nAAAA";
+        const std::string art_b = "\x89PNG\r\n\x1a\nZZZZ";
+        const auto book_a = make_epub("Zulu", "", "", "edition", "art.png", "image/png", art_a);
+        const auto book_b = make_epub("Zulu", "", "", "edition", "art.png", "image/png", art_b);
+        require(book_a.size() == book_b.size() && book_a != book_b, "same-size artwork fixture");
+        write_bytes(covers / "alpha.epub", epub_a);
+        write_bytes(path, book_a);
+        const auto time = std::filesystem::last_write_time(path);
+
+        holos::AudioAddonEngines cover_addons;
+        auto catalog = std::make_shared<holos::OpdsCatalog>(covers);
+        cover_addons.opds_catalog = catalog;
+        TestServer cover_server(kToken, std::move(cover_addons));
+        const auto request = [&](const std::string& href) {
+            return split_http(http_exchange(cover_server.gateway.port(),
+                "GET " + href + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + bearer_hdr + "\r\n"));
+        };
+        const auto page1 = catalog->render_feed(1, 1);
+        const auto rev = extract_between(page1, "&amp;rev=", "\"", page1.find("rel=\"next\""));
+        const auto old_page = catalog->render_feed_revision(2, 1, rev);
+        require(old_page.has_value(), "original cover page available");
+        const auto image = [](const std::string& page) {
+            return extract_between(page, "rel=\"http://opds-spec.org/image\" href=\"", "\"");
+        };
+        const auto thumbnail = [](const std::string& page) {
+            return extract_between(page, "rel=\"http://opds-spec.org/image/thumbnail\" href=\"", "\"");
+        };
+        const auto download = [](const std::string& page) {
+            return extract_between(page, "rel=\"http://opds-spec.org/acquisition\" href=\"", "\"");
+        };
+        const auto old_image = image(*old_page);
+        const auto old_download = download(*old_page);
+        require(old_image == thumbnail(*old_page) && old_image.find("/cover?edition=") != std::string::npos,
+                "full-size and thumbnail links use the same edition-bound artwork");
+        require(old_download.ends_with("?sha256=" + sha256_hex(book_a)), "observed page advertises original EPUB digest");
+        const auto [before_head, before_body] = request(old_image);
+        require(before_head.find("200 OK") != std::string::npos && before_body == art_a, "original artwork bytes");
+
+        const auto replacement = covers / ".replacement";
+        write_bytes(replacement, book_b);
+        std::filesystem::last_write_time(replacement, time);
+        std::filesystem::rename(replacement, path);
+        require(std::filesystem::last_write_time(path) == time, "replacement preserves the exact timestamp");
+
+        const auto new_page = catalog->render_feed(2, 1);
+        const auto new_image = image(new_page);
+        require(new_page.find("<title>Zulu</title>") != std::string::npos && new_image != old_image,
+                "same-title refresh advertises a different artwork URL");
+        require(catalog->render_feed_revision(2, 1, rev) == old_page, "observed page keeps its original links");
+        const auto [stale_head, stale_body] = request(old_image);
+        require(stale_head.find("410 Gone") != std::string::npos &&
+                stale_body.find("opds_edition_changed") != std::string::npos, "old artwork never serves replacement bytes");
+        const auto [stale_dl_head, stale_dl_body] = request(old_download);
+        require(stale_dl_head.find("410 Gone") != std::string::npos &&
+                stale_dl_body.find("opds_edition_changed") != std::string::npos, "observed acquisition stays stale");
+        const auto [new_head, new_body] = request(new_image);
+        require(new_head.find("200 OK") != std::string::npos && new_body == art_b, "fresh artwork shows the replacement");
+
+        const auto legacy = new_image.substr(0, new_image.find('?'));
+        const auto [legacy_head, legacy_body] = request(legacy);
+        require(legacy_head.find("200 OK") != std::string::npos && legacy_body == art_b, "legacy artwork serves current cover");
+        const auto token = extract_between(new_page, "/cover?edition=", "\"");
+        require(request(legacy + "?edition=bad").first.find("400 Bad Request") != std::string::npos,
+                "cover rejects malformed edition");
+        require(request(new_image + "&edition=" + token).first.find("400 Bad Request") != std::string::npos,
+                "cover rejects duplicate edition");
+        require(request(download(new_page) + "&edition=" + token).first.find("400 Bad Request") != std::string::npos,
+                "download rejects mixed digest and edition validators");
+    }
+
+    // An alias must not occupy a page or displace a real, same-title edition.
+    {
+        const auto aliases = temp_root / "aliases";
+        write_bytes(aliases / "a.epub", epub_b);
+        write_bytes(aliases / "b.epub", epub_c);
+        auto deep_dir = aliases;
+        for (std::size_t depth = 0; depth <= holos::OpdsCatalog::kMaxScanDepth; ++depth) deep_dir /= "deep";
+        write_bytes(deep_dir / "hidden.epub", epub_out);
+        std::filesystem::create_directory_symlink(deep_dir, aliases / "short");
+        std::filesystem::create_symlink(outside_dir / "secret.epub", aliases / "outside.epub");
+
+        const auto acquisition = [](const std::string& feed) {
+            return extract_between(feed, "rel=\"http://opds-spec.org/acquisition\" href=\"", "\"");
+        };
+        holos::OpdsCatalog catalog(aliases);
+        const auto original_a = acquisition(catalog.render_feed(1, 1));
+        const auto original_b = acquisition(catalog.render_feed(2, 1));
+        require(original_a.ends_with("?sha256=" + sha256_hex(epub_b)) &&
+                original_b.ends_with("?sha256=" + sha256_hex(epub_c)), "same-title editions have distinct acquisitions");
+
+        const auto alias = aliases / "favorites" / "alias.epub";
+        std::filesystem::create_directory(alias.parent_path());
+        std::filesystem::create_symlink("../a.epub", alias);
+        const auto first = catalog.render_feed(1, 1);
+        const auto rev = extract_between(first, "&amp;rev=", "\"", first.find("rel=\"next\""));
+        require(acquisition(first) == original_a && !rev.empty(), "alias does not change canonical acquisition");
+
+        std::filesystem::remove(alias);
+        const auto second = catalog.render_feed_revision(2, 1, rev);
+        require(second && acquisition(*second) == original_b && second->find("rel=\"next\"") == std::string::npos,
+                "alias and directory symlinks add no pinned slots");
+        require(acquisition(catalog.render_feed(2, 1)) == original_b &&
+                count_occurrences(catalog.render_feed(1, 10), "<entry>") == 2,
+                "removing alias leaves the same two selectable editions");
+    }
+
+#ifdef __linux__
+    // rchar measures logical reads independently of page-cache warmth or storage speed.
+    {
+        constexpr std::size_t payload_size = 2 * 1024 * 1024;
+        const auto budget = temp_root / "read-budget";
+        std::string first_digest, second_digest;
+        for (int i = 0; i < 8; ++i) {
+            const auto volume = std::to_string(i);
+            auto epub = make_epub("Volume " + volume, "", "", "volume:" + volume,
+                "art.png", "image/png", png_bytes, true, payload_size);
+            write_bytes(budget / (volume + ".epub"), epub);
+            if (i == 0) first_digest = sha256_hex(epub);
+            if (i == 1) second_digest = sha256_hex(epub);
+        }
+
+        holos::OpdsCatalog catalog(budget);
+        auto before = logical_bytes_read();
+        const auto first = catalog.render_feed(1, 1);
+        auto read = logical_bytes_read() - before;
+        require(read < 3 * 1024 * 1024, "cold first page reads at most one large EPUB body plus metadata");
+        require(extract_between(first, "/download?sha256=", "\"") == first_digest,
+                "cold page hashes the EPUB it actually advertises");
+        const auto rev = extract_between(first, "&amp;rev=", "\"", first.find("rel=\"next\""));
+
+        before = logical_bytes_read();
+        const auto warm = catalog.render_feed(1, 1);
+        read = logical_bytes_read() - before;
+        require(read < 64 * 1024 && extract_between(warm, "/download?sha256=", "\"") == first_digest,
+                "warm first page reuses the content digest");
+        const auto later = catalog.render_feed_revision(2, 1, rev);
+        require(later && later->find("Volume 1") != std::string::npos &&
+                extract_between(*later, "/download?sha256=", "\"") == second_digest,
+                "unchanged later page gets a content digest when requested");
+
+        const auto id = extract_between(first, "urn:holos:opds:book:", "</id>");
+        const auto edition = extract_between(first, "/cover?edition=", "\"");
+        require(holos::OpdsCatalog::valid_book_id(id) && holos::OpdsCatalog::valid_sha256_hex(edition),
+                "first page advertises an edition-bound cover");
+        const holos::OpdsCatalog cover_only(budget);
+        for (int i = 0; i < 2; ++i) {
+            before = logical_bytes_read();
+            const auto cover = cover_only.read_cover(id, edition);
+            read = logical_bytes_read() - before;
+            require(cover && cover->bytes == png_bytes && read < 256 * 1024,
+                    "cold and warm cover requests read only the target ZIP metadata and artwork");
+        }
+    }
+#endif
 
     std::cout << "opds_catalog_contract: PASS\n";
     return 0;

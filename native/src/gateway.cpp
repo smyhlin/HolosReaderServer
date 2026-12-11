@@ -701,6 +701,7 @@ public:
     std::string_view recipe() const noexcept override { return recipe_; }
     std::string_view model_id() const noexcept override { return source_->model_id(); }
     std::string_view backend() const noexcept override { return source_->backend(); }
+    std::string_view device() const noexcept override { return source_->device(); }
     int rate() const noexcept override { return source_->rate(); }
     std::string_view offline_timing_granularity() const noexcept override {
         return source_->offline_timing_granularity();

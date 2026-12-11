@@ -265,6 +265,70 @@ void test_default_missing_and_sanitized_provider() {
     }
 }
 
+class AdaptiveGpuStubEngine final : public holos::Engine {
+public:
+    AdaptiveGpuStubEngine(std::string voice, std::string recipe, std::string backend, std::string device)
+        : voice_(std::move(voice)),
+          recipe_(std::move(recipe)),
+          backend_(std::move(backend)),
+          device_(std::move(device)) {}
+
+    std::string_view voice() const noexcept override { return voice_; }
+    std::string_view recipe() const noexcept override { return recipe_; }
+    std::string_view model_id() const noexcept override { return "holos-tts"; }
+    std::string_view backend() const noexcept override { return backend_; }
+    std::string_view device() const noexcept override { return device_; }
+    bool supports_prepared_text() const noexcept override { return true; }
+    bool valid_prepared_text(std::string_view) const override { return true; }
+
+    holos::EngineResult synthesize(std::string_view, float, holos::PcmSink& sink) override {
+        const std::array<std::int16_t, 2> pcm{12, -12};
+        return sink.send(pcm) ? holos::EngineResult::completed : holos::EngineResult::cancelled;
+    }
+
+private:
+    std::string voice_;
+    std::string recipe_;
+    std::string backend_;
+    std::string device_;
+};
+
+void test_adaptive_offline_preserves_gpu_device() {
+    auto live = std::make_shared<AdaptiveGpuStubEngine>("holos-uk", "holos-fp32-speaker84-r4", "ort-cuda", "cuda:0");
+    auto offline = std::make_shared<AdaptiveGpuStubEngine>("holos-uk", "holos-fp32-speaker84-r4", "ort-cuda", "cuda:0");
+    holos::AdaptiveEngines adaptive;
+    adaptive.live.push_back(std::make_shared<AdaptiveGpuStubEngine>(
+        "holos-uk-speaker43", "holos-fp32-speaker43-r4", "ort-cuda", "cuda:0"));
+    adaptive.offline.push_back(std::make_shared<AdaptiveGpuStubEngine>(
+        "holos-uk-speaker43", "holos-fp32-speaker43-r4", "ort-cuda", "cuda:0"));
+
+    holos::AudioAddonEngines addons;
+    addons.timing_diagnostics = true;
+    holos::Gateway gateway("127.0.0.1", 0, kToken, live, offline, std::move(adaptive), std::move(addons));
+    std::thread worker([&] { gateway.serve(); });
+    struct Guard {
+        holos::Gateway& gw;
+        std::thread& t;
+        ~Guard() {
+            gw.stop();
+            t.join();
+        }
+    } guard{gateway, worker};
+
+    const auto caps = nlohmann::json::parse(http_get(gateway.port(), "/v1/capabilities").body);
+    require(caps.at("offline").at("device") == "cuda:0", "offline device preserved");
+    const auto& adv_live = caps.at("adaptiveVoices").at("live");
+    const auto& adv_off = caps.at("adaptiveVoices").at("offline");
+    require(adv_live.size() == 2 && adv_off.size() == 2, "adaptive live/offline entry count");
+    for (const auto& entry : adv_live) {
+        require(entry.at("device") == "cuda:0", "adaptive live entry preserves GPU device");
+    }
+    for (const auto& entry : adv_off) {
+        require(entry.at("device") == "cuda:0",
+                "AdaptiveOfflineVoiceEngine preserves wrapped GPU device");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -272,6 +336,7 @@ int main() {
     test_direct_cpu_and_auth_boundary();
     test_configured_triton_cuda();
     test_default_missing_and_sanitized_provider();
+    test_adaptive_offline_preserves_gpu_device();
     std::cout << "Effective device diagnostics & auth boundary contract checks passed\n";
     return 0;
 }

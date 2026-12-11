@@ -20,6 +20,7 @@
 | Supertonic 3, model pins and provisioning | `native/src/supertonic.cpp`, `native/src/assets.cpp`, `native/tools/` |
 | Stock Triton transport and optional native Triton module | `native/src/triton.cpp`, `native/src/triton_custom.cpp`, `native/triton-custom/` |
 | Build and verification | `native/CMakeLists.txt`, `native/tests/`, root `Dockerfile` |
+| Release candidates and OCI provenance | `.github/workflows/release-docker.yml`, `scripts/verify_server_release_provenance.sh`, `scripts/package_server_release.sh` |
 
 ## Invariants to preserve
 
@@ -54,3 +55,10 @@ HOLOS_MODEL=holos HOLOS_TEST_HTTPS=1 python3 -B native/tests/offline_http.py \
 Repeat with `HOLOS_MODEL=supertonic-3` and the Supertonic bundle for shared gateway/cache changes. For artifact changes, preserve and run the Android `OfflineAudioCache.validate` check with expected IDs 2 and 7 when the validator is available. The deterministic fixture must yield 24,000 and 12,000 speech samples, block 7 start 30,240, and 96,960 PCM data bytes at 24 kHz.
 
 Report exactly which model, backend, platform and test mode ran. Keep socket fixtures, real CPU inference, Triton simulator/mock results, actual GPU execution and real-phone acceptance distinct. Keep tests on loopback unless exercising an explicitly authorized deployment. Keep commits focused on the task and inspect `git diff --check` before handoff.
+
+## Release candidates
+
+- `native/CMakeLists.txt` is the release version source. Verify the exact checkout revision and the matching semver tag's commit, if the tag already exists. Manual runs on `main` must use its current tip. A matching tag must point to a commit reachable from `main`.
+- The release workflow defaults to dry-run for manual dispatch. It stages a CI artifact for each Linux/amd64 variant; it does not publish GitHub release assets. Only a qualified semver tag push or explicitly non-dry manual dispatch on `main` can push images to GHCR.
+- For local staging, build each Docker variant with `--platform linux/amd64`, `HOLOS_BUILD_ONNX_ADDONS=OFF` for `base` or `ON` for `onnx`, and OCI labels `org.opencontainers.image.version` and `org.opencontainers.image.revision`. Run `scripts/package_server_release.sh <local-image> <version-without-v> <base|onnx> <output-dir>` with Docker, GNU tar and `readelf` (binutils). Generate `SHA256SUMS` in the output directory for both archive filenames when assembling a release.
+- Extract from the loaded image, not a running operator deployment. The tar includes application ELF binaries, CPU ONNX Runtime, notices and build metadata; it uses host Debian 13 libraries. Do not bundle model, voice, spool, state, or credential files.

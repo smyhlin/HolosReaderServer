@@ -1,0 +1,12 @@
+# Changelog
+
+## v0.2.0
+
+First versioned server release.
+
+- Native Debian 13 x86-64 CPU archives and Linux/amd64 container variants use the same server builds and pinned ONNX Runtime. The archives include notices and build metadata; models, voices, credentials, and writable data are supplied separately.
+- The `base` variant includes the standard server. The `onnx` variant also enables operator-provisioned Contextual Stress and includes the separate local Emotion Pacing executable. Neither ships add-on models or manifests.
+- Reader API v1 supports live speech and offline Save Audio jobs. Optional services include read-only OPDS access, owner-scoped reader sync, search, and dictionary lookup.
+- Manual release dry runs stage workflow artifacts and verify the source revision without pushing to GHCR or publishing GitHub Release assets.
+
+The native archives target Debian 13 system libraries, not a generic static Linux runtime. Native Windows, WSL, and Intel Arc or AMD Radeon GPU execution are outside this release's qualification.

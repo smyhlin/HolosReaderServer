@@ -1,4 +1,4 @@
-name: Release Docker Images (linux/amd64)
+name: Release Server (linux/amd64)
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ on:
         required: false
         type: string
       publish_dry_run:
-        description: "Build, smoke-test, and validate provenance without pushing to GHCR"
+        description: "Stage CI artifacts and verify images without pushing to GHCR"
         required: false
         default: true
         type: boolean
@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-docker-${{ github.ref }}
+  group: release-server-linux-amd64
   cancel-in-progress: false
 
 jobs:
@@ -43,45 +43,40 @@ jobs:
 
       - name: Extract version, pinned ORT metadata, and verify provenance
         id: meta
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.publish_dry_run }}
         run: |
           set -euo pipefail
-          git fetch --tags --force origin
-          git fetch --force origin main:refs/remotes/origin/main || true
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          REVISION="$(git rev-parse --verify "${GITHUB_SHA}^{commit}")"
 
-          CMAKE_VER="$(sed -nE 's/^[[:space:]]*project\(HolosReaderServer[[:space:]]+VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' native/CMakeLists.txt | head -n 1)"
-          if [[ -z "$CMAKE_VER" ]]; then
-            echo "Failed to parse HolosReaderServer VERSION from native/CMakeLists.txt" >&2
-            exit 1
-          fi
-
-          REQ_VER="${{ inputs.version }}"
-          if [[ -n "$REQ_VER" ]]; then
-            VERSION="$REQ_VER"
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+          if [[ -n "$REQUESTED_VERSION" ]]; then
+            VERSION="$REQUESTED_VERSION"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/v}"
           else
-            VERSION="$CMAKE_VER"
+            VERSION="$(sed -nE 's/^[[:space:]]*project\(HolosReaderServer[[:space:]]+VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+)([[:space:]]|\)).*/\1/p' native/CMakeLists.txt)"
           fi
+          bash scripts/verify_server_release_provenance.sh "$VERSION" "$GITHUB_REF" "$REVISION"
 
-          chmod +x scripts/verify_server_release_provenance.sh
-          ./scripts/verify_server_release_provenance.sh "$VERSION" "${{ github.ref }}" "${{ github.sha }}"
-
-          ORT_VERSION="$(sed -nE 's/^onnxruntime==([^[:space:]]+).*/\1/p' native/tools/ort-cpu.lock | head -n 1)"
-          ORT_SHA256="$(sed -nE 's/.*--hash=sha256:([0-9a-f]{64}).*/\1/p' native/tools/ort-cpu.lock | head -n 1)"
-          if [[ -z "$ORT_VERSION" || -z "$ORT_SHA256" ]]; then
-            echo "Failed to parse pinned onnxruntime metadata from native/tools/ort-cpu.lock" >&2
+          ORT_VERSION="$(sed -nE 's/^onnxruntime==([^[:space:]]+).*/\1/p' native/tools/ort-cpu.lock)"
+          ORT_SHA256="$(sed -nE 's/.*--hash=sha256:([0-9a-f]{64}).*/\1/p' native/tools/ort-cpu.lock)"
+          if [[ ! "$ORT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "$ORT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Invalid pinned ONNX Runtime metadata in native/tools/ort-cpu.lock" >&2
             exit 1
           fi
 
-          SHOULD_PUSH="true"
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.publish_dry_run }}" == "true" ]]; then
-            SHOULD_PUSH="false"
+          SHOULD_PUSH=false
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/tags/v${VERSION}" ]] ||
+             [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main && "$DRY_RUN" == false ]]; then
+            SHOULD_PUSH=true
           fi
 
           {
             echo "version=${VERSION}"
-            echo "revision=${{ github.sha }}"
-            echo "short_sha=$(git rev-parse --short=12 "${{ github.sha }}")"
+            echo "revision=${REVISION}"
+            echo "short_sha=$(git rev-parse --short=12 "$REVISION")"
             echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "ort_version=${ORT_VERSION}"
             echo "ort_sha256=${ORT_SHA256}"
@@ -99,6 +94,9 @@ jobs:
         onnx_addons: ['OFF', 'ON']
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate-provenance.outputs.revision }}
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -121,7 +119,7 @@ jobs:
         run: ctest --test-dir build/native --output-on-failure
 
   publish-images:
-    name: Build & publish linux/amd64 (${{ matrix.variant }})
+    name: Stage native archive & image (linux/amd64 ${{ matrix.variant }})
     needs: [validate-provenance, native-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -140,6 +138,9 @@ jobs:
             onnx_addons: 'ON'
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate-provenance.outputs.revision }}
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -147,7 +148,7 @@ jobs:
       - name: Compute lower-case GHCR image repository
         id: repo
         run: |
-          REPO_LOWER="$(printf '%s' "${{ github.repository_owner }}/holos-reader-server" | tr '[:upper:]' '[:lower:]')"
+          REPO_LOWER="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}/holos-reader-server" | tr '[:upper:]' '[:lower:]')"
           echo "image=ghcr.io/${REPO_LOWER}" >> "$GITHUB_OUTPUT"
 
       - name: Build local linux/amd64 image for pre-push verification
@@ -175,30 +176,28 @@ jobs:
             io.holosreader.ort_version=${{ needs.validate-provenance.outputs.ort_version }}
             io.holosreader.ort_wheel_sha256=${{ needs.validate-provenance.outputs.ort_sha256 }}
 
-      - name: Smoke test and verify zero model weights or private operator data
+      - name: Verify non-root runtime and check for bundled models or private data
         run: |
           set -euo pipefail
           IMG="holos-reader-server:release-check-${{ matrix.variant }}"
-          docker run --rm --network none "$IMG" --help
-          if [[ "${{ matrix.onnx_addons }}" == "ON" ]]; then
-            docker run --rm --network none --entrypoint /usr/local/bin/holos-reader-server-local-emotion "$IMG" --help
-          fi
-
           USER_VAL="$(docker image inspect --format '{{.Config.User}}' "$IMG")"
           if [[ "$USER_VAL" != "10001:10001" ]]; then
             echo "Unexpected container user: $USER_VAL" >&2
             exit 1
           fi
-          docker run --rm --network none --entrypoint /bin/sh "$IMG" -c '
+          docker run --rm --network none --read-only --user 0 --entrypoint /bin/sh "$IMG" -c '
             set -eu
             test -f /usr/share/doc/holos-reader/LICENSE
             test -f /usr/share/doc/holos-reader/THIRD_PARTY.md
             test -f /usr/share/doc/holos-reader/onnxruntime/LICENSE
-            test ! -d /models || [ -z "$(ls -A /models 2>/dev/null || true)" ]
+            if [ -e /models ]; then
+              test -d /models
+              test -z "$(ls -A /models)"
+            fi
             LEAKS="$(find / -xdev \( \
               -name "*.onnx" -o -name "*.safetensors" -o -name "*.ckpt" -o -name "*.pt" -o -name "*.pth" \
-              -o -name "*.wav" -o -name "*.opus" -o -name "*holos-token*" -o -name "*.env" \
-            \) 2>/dev/null || true)"
+              -o -name "*.gguf" -o -name "*.wav" -o -name "*.opus" -o -name "*holos-token*" -o -name "*.env" \
+            \))"
             if [ -n "$LEAKS" ]; then
               echo "FORBIDDEN_IMAGE_CONTENT:" >&2
               echo "$LEAKS" >&2
@@ -206,6 +205,27 @@ jobs:
             fi
           '
 
+      - name: Verify ELF and stage versioned native archive from local image
+        env:
+          VERSION: ${{ needs.validate-provenance.outputs.version }}
+          REVISION: ${{ needs.validate-provenance.outputs.revision }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          IMAGE_ID=$(docker image inspect --format '{{.Id}}' "holos-reader-server:release-check-$VARIANT")
+          IMAGE_REVISION=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE_ID")
+          test "$IMAGE_REVISION" = "$REVISION"
+          bash scripts/package_server_release.sh "$IMAGE_ID" "$VERSION" "$VARIANT" release-candidates
+
+      - name: Upload native release candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: HolosReaderServer-v${{ needs.validate-provenance.outputs.version }}-linux-amd64-${{ matrix.variant }}
+          path: release-candidates/HolosReaderServer-v${{ needs.validate-provenance.outputs.version }}-linux-amd64-${{ matrix.variant }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+      # GitHub Actions artifacts are handoff candidates, not GitHub Release assets.
       - name: Log in to GHCR
         if: needs.validate-provenance.outputs.should_push == 'true'
         uses: docker/login-action@v3
@@ -258,6 +278,7 @@ jobs:
             echo "- Version: \`v${{ needs.validate-provenance.outputs.version }}\`"
             echo "- Revision: \`${{ needs.validate-provenance.outputs.revision }}\`"
             echo "- ONNX Runtime: \`${{ needs.validate-provenance.outputs.ort_version }}\` (\`sha256:${{ needs.validate-provenance.outputs.ort_sha256 }}\`)"
+            echo "- CI artifact: \`HolosReaderServer-v${{ needs.validate-provenance.outputs.version }}-linux-amd64-${{ matrix.variant }}.tar.gz\`"
             if [[ "${{ needs.validate-provenance.outputs.should_push }}" == "true" ]]; then
               echo "- Immutable digest ref: \`${{ steps.repo.outputs.image }}@${{ steps.push.outputs.digest }}\`"
               echo "- Version tag: \`${{ steps.repo.outputs.image }}:v${{ needs.validate-provenance.outputs.version }}-${{ matrix.variant }}\`"

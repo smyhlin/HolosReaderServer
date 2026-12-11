@@ -985,6 +985,103 @@ int main() {
                 "#127 pre-restart revisions expire after restart");
     }
 
+    // #131: Keep generated OPDS pages within Reader's 2 MiB feed limit while preserving
+    // UTF-8 validity, full book IDs, revision tokens, acquisition hashes, and cover links.
+    {
+        const auto big_meta_dir = temp_root / "feed-byte-limit";
+        const std::string creator_prefix(6700, 'A');
+        const std::string utf8_creator = creator_prefix + "ЇїЄє😀";
+        auto make_heavy_epub = [&](const std::string& title, const std::string& id_str, const std::string& cover_bytes) {
+            const std::string container =
+                "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+                "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+            std::string opf =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><package version=\"3.0\" xmlns=\"http://www.idpf.org/opf\">"
+                "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+                "<dc:title>" + title + "</dc:title>"
+                "<dc:identifier id=\"pub\">" + id_str + "</dc:identifier>";
+            for (int c = 0; c < 16; ++c) {
+                opf += "<dc:creator>" + utf8_creator + "</dc:creator>";
+            }
+            opf += "</metadata><manifest>"
+                   "<item id=\"cov\" href=\"art.png\" media-type=\"image/png\" properties=\"cover-image\"/>"
+                   "</manifest><spine/></package>";
+            return make_zip({
+                {"mimetype", "application/epub+zip", false},
+                {"META-INF/container.xml", container, true},
+                {"OEBPS/content.opf", opf, true},
+                {"OEBPS/art.png", cover_bytes, true},
+            });
+        };
+
+        std::vector<std::string> digests;
+        for (int i = 1; i <= 21; ++i) {
+            char fname[32];
+            char title[32];
+            std::snprintf(fname, sizeof(fname), "heavy_%02d.epub", i);
+            std::snprintf(title, sizeof(title), "Heavy Book %02d", i);
+            auto epub = make_heavy_epub(title, std::string("urn:heavy:") + std::to_string(i), png_bytes);
+            digests.push_back(sha256_hex(epub));
+            write_bytes(big_meta_dir / fname, epub);
+        }
+
+        auto heavy_catalog = std::make_shared<holos::OpdsCatalog>(big_meta_dir);
+        holos::AudioAddonEngines heavy_addons;
+        heavy_addons.opds_catalog = heavy_catalog;
+        TestServer heavy_server(kToken, std::move(heavy_addons));
+
+        // Default page_size=20 must stay <= 2 MiB and reach all 21 books across Next/Previous.
+        const auto [h1, b1] = split_http(http_exchange(heavy_server.gateway.port(),
+            "GET /v1/opds/catalog.xml HTTP/1.1\r\nHost: 127.0.0.1\r\n" + bearer_hdr + "\r\n"));
+        require(h1.find("200 OK") != std::string::npos, "#131 default page returns 200");
+        require(b1.size() <= holos::OpdsCatalog::kMaxXmlBytes, "#131 default page fits within 2 MiB limit");
+        require(count_occurrences(b1, "<entry>") == 20, "#131 default page has all 20 entries");
+        require(count_occurrences(b1, "/download?sha256=") == 20, "#131 all 20 entries keep acquisition hashes");
+        require(count_occurrences(b1, "/cover?edition=") == 40, "#131 all 20 entries keep full+thumb cover links");
+        require(b1.find("</feed>") != std::string::npos, "#131 feed XML terminates cleanly");
+
+        const auto next_href = extract_between(b1, "rel=\"next\" href=\"", "\"");
+        const auto amp_pos = next_href.find("&amp;");
+        std::string next_req = next_href;
+        while (true) {
+            const auto p = next_req.find("&amp;");
+            if (p == std::string::npos) break;
+            next_req.replace(p, 5, "&");
+        }
+        (void)amp_pos;
+        const auto [h2, b2] = split_http(http_exchange(heavy_server.gateway.port(),
+            "GET " + next_req + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + bearer_hdr + "\r\n"));
+        require(h2.find("200 OK") != std::string::npos && b2.size() <= holos::OpdsCatalog::kMaxXmlBytes,
+                "#131 page 2 fits within 2 MiB");
+        require(count_occurrences(b2, "<entry>") == 1 && b2.find("Heavy Book 21") != std::string::npos,
+                "#131 page 2 reaches Heavy Book 21");
+
+        // Maximum supported page_size=100 must also stay <= 2 MiB.
+        const auto pmax = heavy_catalog->render_feed(1, holos::OpdsCatalog::kMaxPageSize);
+        require(pmax.size() <= holos::OpdsCatalog::kMaxXmlBytes && count_occurrences(pmax, "<entry>") == 21,
+                "#131 max page_size fits within 2 MiB with all 21 entries");
+
+        // Verify valid UTF-8 (no split multi-byte sequence from truncation).
+        for (const std::string* xml_ptr : {&b1, &b2, &pmax}) {
+            const std::string& xml_s = *xml_ptr;
+            for (std::size_t i = 0; i < xml_s.size();) {
+                const unsigned char c = static_cast<unsigned char>(xml_s[i]);
+                std::size_t len = 1;
+                if (c < 0x80) len = 1;
+                else if ((c & 0xE0) == 0xC0) len = 2;
+                else if ((c & 0xF0) == 0xE0) len = 3;
+                else if ((c & 0xF8) == 0xF0) len = 4;
+                else require(false, "#131 invalid UTF-8 lead byte in feed");
+                require(i + len <= xml_s.size(), "#131 truncated UTF-8 sequence in feed");
+                for (std::size_t k = 1; k < len; ++k) {
+                    require((static_cast<unsigned char>(xml_s[i + k]) & 0xC0) == 0x80,
+                            "#131 invalid UTF-8 continuation byte in feed");
+                }
+                i += len;
+            }
+        }
+    }
+
     std::cout << "opds_catalog_contract: PASS\n";
     return 0;
 }

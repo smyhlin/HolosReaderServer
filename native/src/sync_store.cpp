@@ -747,4 +747,40 @@ SyncResponse SyncStore::push_events(std::string_view owner_id_sv, std::string_vi
     }
 }
 
+SyncAnnotationDelta SyncStore::snapshot_annotations_since(std::string_view owner_id_sv, std::uint64_t since_seq) {
+    if (!valid_sync_owner_id(owner_id_sv)) {
+        throw RuntimeError("invalid_owner_id");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto& log = load_owner_locked(std::string(owner_id_sv));
+    SyncAnnotationDelta delta;
+    delta.latest_seq = log.latest_seq;
+    if (log.latest_seq <= since_seq) {
+        return delta;
+    }
+    for (const auto& [_, ent] : log.entities) {
+        if (ent.value("entityType", std::string{}) != "annotation") continue;
+        const auto last_seq = ent.value("lastServerSeq", std::uint64_t{0});
+        if (last_seq <= since_seq) continue;
+        SyncAnnotationSnapshotItem item;
+        item.sync_id = ent.value("syncId", std::string{});
+        item.book_sha256 = ent.value("bookSha256", std::string{});
+        item.edition_group_id = ent.value("editionGroupId", std::string{});
+        item.deleted = ent.value("deleted", false);
+        item.client_updated_at_ms = ent.value("clientUpdatedAtMs", std::int64_t{0});
+        item.server_received_at_ms = ent.value("serverReceivedAtMs", std::int64_t{0});
+        item.last_server_seq = last_seq;
+        if (ent.contains("payload") && ent["payload"].is_object()) {
+            item.payload_json = ent["payload"].dump();
+        } else {
+            item.payload_json = "{}";
+        }
+        delta.items.push_back(std::move(item));
+    }
+    std::sort(delta.items.begin(), delta.items.end(), [](const auto& a, const auto& b) {
+        return a.last_server_seq < b.last_server_seq;
+    });
+    return delta;
+}
+
 } // namespace holos

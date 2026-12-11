@@ -3,8 +3,10 @@
 #include "holos/gateway.hpp"
 #include "holos/library_search.hpp"
 #include "holos/runtime.hpp"
+#include "holos/sync_store.hpp"
 
 #include "json.hpp"
+#include <unicode/unistr.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -676,6 +678,629 @@ void test_gateway_http_owner_isolation_and_routes() {
     std::cout << "[PASS] test_gateway_http_owner_isolation_and_routes\n";
 }
 
+std::string utf16_slice_utf8(std::string_view utf8, std::int32_t offset_u16, std::int32_t length_u16) {
+    const icu::UnicodeString us = icu::UnicodeString::fromUTF8(
+        icu::StringPiece(utf8.data(), static_cast<std::int32_t>(utf8.size())));
+    assert(offset_u16 >= 0);
+    assert(length_u16 >= 0);
+    assert(offset_u16 + length_u16 <= us.length());
+    std::string out;
+    us.tempSubStringBetween(offset_u16, offset_u16 + length_u16).toUTF8String(out);
+    return out;
+}
+
+void test_s135_empty_export_selection_stays_empty() {
+    TempDir tmp("holos_s135_export");
+    const std::string tok = "s135-token-0123456789abcdef01234567";
+    holos::AudioAddonEngines addons;
+    addons.search_store = std::make_shared<holos::LibrarySearchStore>(tmp.path / "store", true);
+    auto engine = std::make_shared<DummyEngine>();
+    holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, std::move(addons));
+    std::thread server([&] { gw.serve(); });
+
+    for (int i = 1; i <= 4; ++i) {
+        const Json ann{
+            {"bookId", "book-s135"},
+            {"editionId", "ed-1"},
+            {"bookTitle", "Export Scope Book"},
+            {"locator", {{"chapterIndex", 0}, {"chapterHref", "ch0.xhtml"}, {"blockId", i}, {"utf16Start", 0}, {"utf16End", 5}}},
+            {"quote", "Quote " + std::to_string(i)},
+            {"note", "Note " + std::to_string(i)},
+        };
+        assert(http_request(gw.port(), "PUT", "/v1/annotations/ann-" + std::to_string(i), tok, ann.dump()).status == 200);
+    }
+
+    // 1. Omitted annotationIds keeps full scope (4) across all formats; explicit [] stays empty (0) across all formats.
+    for (const char* fmt : {"markdown", "json", "text", "html"}) {
+        const auto full = http_request(gw.port(), "POST", "/v1/annotations/export", tok,
+            Json{{"format", fmt}}.dump());
+        assert(full.status == 200);
+        assert(full.headers.find("X-Holos-Annotation-Count: 4") != std::string::npos);
+
+        const auto empty_sel = http_request(gw.port(), "POST", "/v1/annotations/export", tok,
+            Json{{"format", fmt}, {"annotationIds", Json::array()}}.dump());
+        assert(empty_sel.status == 200);
+        assert(empty_sel.headers.find("X-Holos-Annotation-Count: 0") != std::string::npos);
+        assert(empty_sel.body.find("ann-1") == std::string::npos);
+        if (std::string_view(fmt) == "json") {
+            const auto j = Json::parse(empty_sel.body);
+            assert(j["count"] == 0);
+            assert(j["annotations"].empty());
+        }
+    }
+
+    // 2. Nonempty selection + unknown ID + combined filters.
+    const auto one = http_request(gw.port(), "POST", "/v1/annotations/export", tok,
+        Json{{"format", "json"}, {"annotationIds", Json::array({"ann-2"})}, {"bookId", "book-s135"}}.dump());
+    assert(one.status == 200);
+    assert(one.headers.find("X-Holos-Annotation-Count: 1") != std::string::npos);
+    assert(Json::parse(one.body)["annotations"][0]["id"] == "ann-2");
+
+    const auto unknown = http_request(gw.port(), "POST", "/v1/annotations/export", tok,
+        Json{{"format", "json"}, {"annotationIds", Json::array({"ann-missing"})}}.dump());
+    assert(unknown.status == 200);
+    assert(unknown.headers.find("X-Holos-Annotation-Count: 0") != std::string::npos);
+    assert(Json::parse(unknown.body)["count"] == 0);
+
+    gw.stop();
+    server.join();
+    std::cout << "[PASS] test_s135_empty_export_selection_stays_empty\n";
+}
+
+void test_s134_unplaced_and_missing_locators_stay_unresolved() {
+    TempDir tmp("holos_s134_locators");
+    const std::string tok = "s134-token-0123456789abcdef01234567";
+    const auto store_dir = tmp.path / "store";
+
+    {
+        holos::AudioAddonEngines addons;
+        addons.search_store = std::make_shared<holos::LibrarySearchStore>(store_dir, true);
+        auto engine = std::make_shared<DummyEngine>();
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, std::move(addons));
+        std::thread server([&] { gw.serve(); });
+
+        // 1. Missing locator entirely
+        assert(http_request(gw.port(), "PUT", "/v1/annotations/ann-missing", tok, Json{
+            {"bookId", "book-134"}, {"note", "unplaced missinglocnote"}
+        }.dump()).status == 200);
+
+        // 2. Empty locator {}
+        assert(http_request(gw.port(), "PUT", "/v1/annotations/ann-empty", tok, Json{
+            {"bookId", "book-134"}, {"locator", Json::object()}, {"note", "unplaced emptylocnote"}
+        }.dump()).status == 200);
+
+        // 3. Explicit unplaced (-1, -1) preserving original href/cfi evidence
+        assert(http_request(gw.port(), "PUT", "/v1/annotations/ann-unplaced", tok, Json{
+            {"bookId", "book-134"},
+            {"locator", {{"chapterIndex", -1}, {"blockId", -1}, {"chapterHref", "Text/ch4.xhtml"},
+                         {"cfi", "epubcfi(/6/10!/4/2)"}, {"utf16Start", 0}, {"utf16End", 0}}},
+            {"note", "unplaced negcoordnote"}
+        }.dump()).status == 200);
+
+        // 4. Explicit unresolved status even with valid coords
+        assert(http_request(gw.port(), "PUT", "/v1/annotations/ann-exp-unres", tok, Json{
+            {"bookId", "book-134"},
+            {"locator", {{"chapterIndex", 0}, {"blockId", 0}, {"chapterHref", "Text/ch0.xhtml"},
+                         {"utf16Start", 0}, {"utf16End", 5}, {"anchorStatus", "unresolved"}}},
+            {"note", "explicit unresolvednote"}
+        }.dump()).status == 200);
+
+        // 5. Placed at chapter 0, block 0 with range 0..10
+        assert(http_request(gw.port(), "PUT", "/v1/annotations/ann-ch0-range", tok, Json{
+            {"bookId", "book-134"},
+            {"locator", {{"chapterIndex", 0}, {"blockId", 0}, {"chapterHref", "Text/ch0.xhtml"},
+                         {"utf16Start", 0}, {"utf16End", 10}}},
+            {"note", "placed ch0rangenote"}
+        }.dump()).status == 200);
+
+        // 6. Legitimate point anchor at chapter 0, block 0 with href evidence
+        assert(http_request(gw.port(), "PUT", "/v1/annotations/ann-ch0-point", tok, Json{
+            {"bookId", "book-134"},
+            {"locator", {{"chapterIndex", 0}, {"blockId", 0}, {"chapterHref", "Text/ch0.xhtml"},
+                         {"utf16Start", 0}, {"utf16End", 0}}},
+            {"note", "placed ch0pointnote"}
+        }.dump()).status == 200);
+
+        const auto list = http_request(gw.port(), "GET", "/v1/annotations?bookId=book-134", tok);
+        assert(list.status == 200);
+        const auto list_j = Json::parse(list.body);
+        assert(list_j["annotations"].size() == 6);
+        for (const auto& a : list_j["annotations"]) {
+            const std::string id = a["id"];
+            if (id == "ann-ch0-range" || id == "ann-ch0-point") {
+                assert(a["locator"]["anchorStatus"] == "working");
+                assert(a["locator"]["chapterIndex"] == 0);
+                assert(a["locator"]["blockId"] == 0);
+            } else {
+                assert(a["locator"]["anchorStatus"] == "unresolved");
+                if (id == "ann-unplaced") {
+                    assert(a["locator"]["chapterIndex"] == -1);
+                    assert(a["locator"]["blockId"] == -1);
+                    assert(a["locator"]["chapterHref"] == "Text/ch4.xhtml");
+                    assert(a["locator"]["cfi"] == "epubcfi(/6/10!/4/2)");
+                }
+            }
+        }
+
+        // Export with includeUnresolved=false excludes the 4 unresolved notes and keeps only the 2 working ch0 notes.
+        const auto exp_work = http_request(gw.port(), "GET",
+            "/v1/annotations/export?format=json&includeUnresolved=false", tok);
+        assert(exp_work.status == 200);
+        const auto ew_j = Json::parse(exp_work.body);
+        assert(ew_j["count"] == 2);
+        assert(ew_j["workingAnchors"] == 2);
+        assert(ew_j["unresolvedAnchors"] == 0);
+
+        // All unresolved notes remain searchable by text and report anchorStatus="unresolved".
+        for (const char* q : {"missinglocnote", "emptylocnote", "negcoordnote", "unresolvednote"}) {
+            const auto sr = http_request(gw.port(), "POST", "/v1/search/query", tok,
+                Json{{"query", q}, {"scope", "annotations"}}.dump());
+            assert(sr.status == 200);
+            const auto sj = Json::parse(sr.body);
+            assert(sj["totalHits"] == 1);
+            assert(sj["hits"][0]["anchorStatus"] == "unresolved");
+        }
+
+        gw.stop();
+        server.join();
+    }
+
+    // Legacy persisted record on disk with unusable locator + stale anchorStatus="working"
+    // must normalize to "unresolved" on reload.
+    {
+        const auto ann_path = store_dir / "owners" / "deployment-owner-v1" / "search" / "annotations.json";
+        std::ifstream in(ann_path);
+        Json persisted = Json::parse(in);
+        in.close();
+        persisted["annotations"].push_back(Json{
+            {"id", "ann-legacy-bad"},
+            {"bookId", "book-134"},
+            {"editionId", "book-134"},
+            {"locator", {{"chapterIndex", -1}, {"blockId", -1}, {"utf16Start", 0}, {"utf16End", 0}, {"anchorStatus", "working"}}},
+            {"quote", ""},
+            {"note", "legacybadlocnote"},
+            {"deleted", false},
+        });
+        std::ofstream out(ann_path, std::ios::trunc);
+        out << persisted.dump(2) << "\n";
+    }
+    {
+        holos::LibrarySearchStore reopened(store_dir, true);
+        const auto anns = reopened.list_annotations("deployment-owner-v1", "book-134");
+        bool saw_legacy = false;
+        for (const auto& a : anns) {
+            if (a.id == "ann-legacy-bad") {
+                saw_legacy = true;
+                assert(a.locator.anchor_status == "unresolved");
+            }
+        }
+        assert(saw_legacy);
+        const auto sr = reopened.search("deployment-owner-v1", {.query = "legacybadlocnote", .scope = holos::SearchScope::annotations});
+        assert(sr.total_hits == 1);
+        assert(sr.hits[0].anchor_status == "unresolved");
+        const auto exp = reopened.export_annotations("deployment-owner-v1", {.format = holos::AnnotationExportFormat::json, .include_unresolved = false});
+        assert(exp.annotation_count == 2);
+    }
+
+    std::cout << "[PASS] test_s134_unplaced_and_missing_locators_stay_unresolved\n";
+}
+
+void test_s129_search_snippets_aligned_with_match_ranges() {
+    TempDir tmp("holos_s129_snippets");
+    const std::string tok = "s129-token-0123456789abcdef01234567";
+    holos::AudioAddonEngines addons;
+    addons.search_store = std::make_shared<holos::LibrarySearchStore>(tmp.path / "store", true);
+    auto engine = std::make_shared<DummyEngine>();
+    holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, std::move(addons));
+    std::thread server([&] { gw.serve(); });
+
+    std::string phrase = "firstmarker";
+    for (int i = 0; i < 20; ++i) phrase += " middleword";
+    phrase += " lastmarker"; // 242 UTF-16 units
+    assert(phrase.size() == 242);
+
+    // 600 UTF-16 units prefix with non-BMP emoji near potential clipping boundaries + long tail.
+    std::string prefix;
+    while (prefix.size() < 596) prefix += "alpha ";
+    prefix.resize(596, 'x');
+    prefix += "\xF0\x9F\x98\x80"; // 2 UTF-16 units (596..598)
+    prefix += "  "; // 600 UTF-16 units total
+    const std::string block_text = prefix + phrase + " " + std::string(100, 'z');
+
+    assert(http_request(gw.port(), "PUT", "/v1/search/books/book-129", tok, Json{
+        {"editionId", "ed-129"},
+        {"title", "Snippet Test Book"},
+        {"chapters", Json::array({
+            {{"index", 0}, {"id", "c0"}, {"title", "Ch 0"}, {"href", "ch0.xhtml"},
+             {"blocks", Json::array({{{"blockId", 7}, {"text", block_text}}})}}
+        })}
+    }.dump()).status == 200);
+
+    // Annotation with long phrase + non-BMP emoji near clipping boundary, preserving original locator.
+    std::string ann_prefix(570, 'p');
+    ann_prefix += "\xF0\x9F\x9A\x80\xF0\x9F\x9A\x80 "; // 4 UTF-16 units + 1 space = 575 UTF-16 units
+    ann_prefix += std::string(24, 'q') + " "; // 575 + 25 = 600 UTF-16 units
+    const std::string ann_note = ann_prefix + phrase + " tailnote";
+    assert(http_request(gw.port(), "PUT", "/v1/annotations/ann-129", tok, Json{
+        {"bookId", "book-129"},
+        {"editionId", "ed-129"},
+        {"locator", {{"chapterIndex", 2}, {"blockId", 19}, {"chapterHref", "ch2.xhtml"}, {"utf16Start", 11}, {"utf16End", 22}}},
+        {"quote", ""},
+        {"note", ann_note},
+    }.dump()).status == 200);
+
+    // 1. Long phrase exceeding 160-unit window: opening match must stay visible and report truncated highlight.
+    {
+        const auto res = http_request(gw.port(), "POST", "/v1/search/query", tok,
+            Json{{"query", phrase}}.dump());
+        assert(res.status == 200);
+        const auto j = Json::parse(res.body);
+        assert(j["totalHits"] == 2);
+        for (const auto& h : j["hits"]) {
+            assert(h["matchOffsetUtf16"] == 600);
+            assert(h["matchLengthUtf16"] == 242);
+            assert(h["snippetMatchTruncated"] == true);
+            const std::string snip = h["snippet"];
+            const std::int32_t off = h["snippetMatchOffsetUtf16"];
+            const std::int32_t len = h["snippetMatchLengthUtf16"];
+            assert(snip.find("firstmarker") != std::string::npos);
+            const std::string visible_match = utf16_slice_utf8(snip, off, len);
+            assert(visible_match.rfind("firstmarker", 0) == 0);
+            if (h["kind"] == "annotation") {
+                assert(h["chapterIndex"] == 2);
+                assert(h["blockId"] == 19);
+                assert(h["utf16Start"] == 11);
+                assert(h["utf16End"] == 22);
+            }
+        }
+    }
+
+    // 2. Short term late in long block: snippet-relative highlight slices exact "lastmarker".
+    {
+        const auto res = http_request(gw.port(), "POST", "/v1/search/query", tok,
+            Json{{"query", "lastmarker"}}.dump());
+        assert(res.status == 200);
+        const auto j = Json::parse(res.body);
+        assert(j["totalHits"] == 2);
+        for (const auto& h : j["hits"]) {
+            assert(h["matchOffsetUtf16"] == 832);
+            assert(h["matchLengthUtf16"] == 10);
+            assert(h["snippetMatchTruncated"] == false);
+            const std::string visible_match = utf16_slice_utf8(
+                h["snippet"].get<std::string>(),
+                h["snippetMatchOffsetUtf16"].get<std::int32_t>(),
+                h["snippetMatchLengthUtf16"].get<std::int32_t>());
+            assert(visible_match == "lastmarker");
+        }
+    }
+
+    // 3. Non-BMP surrogate pairs straddling exact clipping boundary never split UTF-8 or offset alignment.
+    {
+        std::string emoji_prefix;
+        for (int i = 0; i < 60; ++i) emoji_prefix += "\xF0\x9F\x98\x80"; // 120 UTF-16 units
+        const std::string emoji_block = emoji_prefix + " targetboundary " + emoji_prefix;
+        assert(http_request(gw.port(), "PUT", "/v1/search/books/book-129-bmp", tok, Json{
+            {"editionId", "ed-bmp"},
+            {"title", "BMP Boundary"},
+            {"chapters", Json::array({
+                {{"index", 0}, {"id", "c0"}, {"title", "Ch 0"}, {"href", "ch0.xhtml"},
+                 {"blocks", Json::array({{{"blockId", 0}, {"text", emoji_block}}})}}
+            })}
+        }.dump()).status == 200);
+        const auto res = http_request(gw.port(), "POST", "/v1/search/query", tok,
+            Json{{"query", "targetboundary"}, {"bookId", "book-129-bmp"}}.dump());
+        assert(res.status == 200);
+        const auto j = Json::parse(res.body);
+        assert(j["totalHits"] == 1);
+        const auto& h = j["hits"][0];
+        const std::string visible = utf16_slice_utf8(
+            h["snippet"].get<std::string>(),
+            h["snippetMatchOffsetUtf16"].get<std::int32_t>(),
+            h["snippetMatchLengthUtf16"].get<std::int32_t>());
+        assert(visible == "targetboundary");
+    }
+
+    gw.stop();
+    server.join();
+    std::cout << "[PASS] test_s129_search_snippets_aligned_with_match_ranges\n";
+}
+
+void test_s130_search_store_write_failure_and_generation_consistency() {
+    TempDir tmp("holos_s130_tx");
+    const std::string tok = "s130-token-0123456789abcdef01234567";
+    const auto store_dir = tmp.path / "store";
+    const auto owner_dir = store_dir / "owners" / "deployment-owner-v1" / "search";
+
+    // 1. Seed Book A + Note A, then fault books.json pending file on replace -> HTTP 503 & live untouched.
+    {
+        holos::AudioAddonEngines addons;
+        addons.search_store = std::make_shared<holos::LibrarySearchStore>(store_dir, true);
+        auto engine = std::make_shared<DummyEngine>();
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, std::move(addons));
+        std::thread server([&] { gw.serve(); });
+
+        assert(http_request(gw.port(), "PUT", "/v1/search/books/book-a", tok, Json{
+            {"editionId", "ed-1"}, {"title", "Book A"},
+            {"chapters", Json::array({{{"index", 0}, {"id", "c0"}, {"title", "C0"}, {"href", "c0.xhtml"},
+                {"blocks", Json::array({{{"blockId", 0}, {"text", "Original alpha text."}}})}}})}
+        }.dump()).status == 200);
+        assert(http_request(gw.port(), "PUT", "/v1/annotations/ann-a", tok, Json{
+            {"bookId", "book-a"},
+            {"locator", {{"chapterIndex", 0}, {"blockId", 0}, {"chapterHref", "c0.xhtml"}, {"utf16Start", 0}, {"utf16End", 5}}},
+            {"note", "Keep this note alive"},
+        }.dump()).status == 200);
+
+        // Inject fault confined to books.json.pending.<pid>
+        const auto pending_book = owner_dir / ("books.json.pending." + std::to_string(::getpid()));
+        std::filesystem::create_directory(pending_book);
+
+        const auto fail_put = http_request(gw.port(), "PUT", "/v1/search/books/book-a", tok, Json{
+            {"editionId", "ed-2"}, {"title", "Book A Replaced"},
+            {"chapters", Json::array({{{"index", 0}, {"id", "c0"}, {"title", "C0"}, {"href", "c0.xhtml"},
+                {"blocks", Json::array({{{"blockId", 0}, {"text", "Failed replacement beta."}}})}}})}
+        }.dump());
+        assert(fail_put.status == 503);
+        assert(Json::parse(fail_put.body)["error"] == "search_store_write_open_failed");
+
+        const auto fail_batch = http_request(gw.port(), "POST", "/v1/search/books/batch", tok, Json{
+            {"books", Json::array({Json{{"bookId", "book-c"}, {"title", "C"}, {"chapters", Json::array()}}})}
+        }.dump());
+        assert(fail_batch.status == 503);
+
+        // Live search still has original alpha and zero beta, generation unchanged (2).
+        const auto st_live = Json::parse(http_request(gw.port(), "GET", "/v1/search/stats", tok).body);
+        assert(st_live["generation"] == 2);
+        assert(Json::parse(http_request(gw.port(), "POST", "/v1/search/query", tok, Json{{"query", "alpha"}}.dump()).body)["totalHits"] == 1);
+        assert(Json::parse(http_request(gw.port(), "POST", "/v1/search/query", tok, Json{{"query", "beta"}}.dump()).body)["totalHits"] == 0);
+
+        std::filesystem::remove(pending_book);
+
+        // Fault annotations.json pending file on delete -> HTTP 503 and live annotation untouched.
+        const auto pending_ann = owner_dir / ("annotations.json.pending." + std::to_string(::getpid()));
+        std::filesystem::create_directory(pending_ann);
+        const auto fail_del = http_request(gw.port(), "DELETE", "/v1/annotations/ann-a", tok);
+        assert(fail_del.status == 503);
+        assert(Json::parse(http_request(gw.port(), "POST", "/v1/search/query", tok, Json{{"query", "alive"}, {"scope", "annotations"}}.dump()).body)["totalHits"] == 1);
+        assert(http_request(gw.port(), "GET", "/v1/annotations/export?format=json", tok).headers.find("X-Holos-Annotation-Count: 1") != std::string::npos);
+        std::filesystem::remove(pending_ann);
+
+        // Clear fault and add unrelated Book B -> failed Book A replacement must NOT leak onto disk!
+        assert(http_request(gw.port(), "PUT", "/v1/search/books/book-b", tok, Json{
+            {"editionId", "ed-b"}, {"title", "Book B"},
+            {"chapters", Json::array({{{"index", 0}, {"id", "c0"}, {"title", "C0"}, {"href", "c0.xhtml"},
+                {"blocks", Json::array({{{"blockId", 0}, {"text", "Unrelated gamma text."}}})}}})}
+        }.dump()).status == 200);
+
+        // Fault .generation marker on Book A update -> write commits (200), generation advances to 4.
+        const auto pending_gen = owner_dir / (".generation.pending." + std::to_string(::getpid()));
+        std::filesystem::create_directory(pending_gen);
+        const auto ok_after_marker_fault = http_request(gw.port(), "PUT", "/v1/search/books/book-a", tok, Json{
+            {"editionId", "ed-3"}, {"title", "Book A Committed"},
+            {"chapters", Json::array({{{"index", 0}, {"id", "c0"}, {"title", "C0"}, {"href", "c0.xhtml"},
+                {"blocks", Json::array({{{"blockId", 0}, {"text", "Committed delta text."}}})}}})}
+        }.dump());
+        assert(ok_after_marker_fault.status == 200);
+        assert(Json::parse(ok_after_marker_fault.body)["generation"] == 4);
+        std::filesystem::remove(pending_gen);
+
+        gw.stop();
+        server.join();
+    }
+
+    // Reopen fresh LibrarySearchStore: must see Committed delta (NOT alpha or failed beta), gamma, and generation == 4.
+    {
+        holos::LibrarySearchStore reopened(store_dir, true);
+        const auto st = reopened.stats("deployment-owner-v1");
+        assert(st.generation == 4);
+        assert(reopened.search("deployment-owner-v1", {.query = "delta"}).total_hits == 1);
+        assert(reopened.search("deployment-owner-v1", {.query = "gamma"}).total_hits == 1);
+        assert(reopened.search("deployment-owner-v1", {.query = "beta"}).total_hits == 0);
+        assert(reopened.search("deployment-owner-v1", {.query = "alpha"}).total_hits == 0);
+
+        // Next write advances cleanly to generation 5 without reusing 4.
+        const auto m5 = reopened.upsert_annotation("deployment-owner-v1", make_annotation(
+            "ann-5", "book-b", "ed-b", "Book B", 0, "C0", 0, "Unrelated", "Fifth gen note"));
+        assert(m5.generation == 5);
+    }
+
+    std::cout << "[PASS] test_s130_search_store_write_failure_and_generation_consistency\n";
+}
+
+void test_s128_synced_reader_annotations_available_to_search_and_export() {
+    TempDir tmp("holos_s128_sync_search");
+    const std::string tok_a = "s128-owner-a-token-0123456789abcdef";
+    const std::string tok_b = "s128-owner-b-token-fedcba9876543210";
+    const auto owners_path = tmp.path / "owners.json";
+    {
+        std::ofstream out(owners_path);
+        out << Json{
+            {"version", 1},
+            {"owners", Json::array({
+                {{"id", "owner-a"}, {"displayName", "Alice"}, {"role", "owner"}, {"token", tok_a}},
+                {{"id", "owner-b"}, {"displayName", "Bob"}, {"role", "owner"}, {"token", tok_b}},
+            })},
+        }.dump(2);
+    }
+
+    const auto sync_dir = tmp.path / "sync";
+    const auto search_dir = tmp.path / "search";
+    const std::string book_sha(64, 'a');
+
+    // 1. Pre-populate SyncStore with an existing committed Reader-shaped annotation BEFORE SearchStore exists.
+    {
+        holos::SyncStore pre_sync(sync_dir);
+        const std::string loc_json = Json{
+            {"v", 1}, {"pub", "reader-book-1"}, {"sha", book_sha},
+            {"si", 1}, {"href", "Text/ch1.xhtml"}, {"occ", 0}, {"bi", 4},
+            {"unit", "utf16_code_unit"}, {"s", 2}, {"e", 18}
+        }.dump();
+        const auto res = pre_sync.push_events("owner-a", Json{
+            {"deviceId", "dev-1"}, {"deviceLabel", "Pixel"},
+            {"events", Json::array({
+                {{"eventId", "ev-pre-1"}, {"entityType", "annotation"}, {"syncId", "sync-ann-1"},
+                 {"bookSha256", book_sha}, {"editionGroupId", "work:Solaris|Stanislaw Lem"},
+                 {"baseRevision", 0}, {"op", "upsert"}, {"clientUpdatedAtMs", 1700000000000LL},
+                 {"payload", {{"kind", "note"}, {"colorHex", "#FFE082"}, {"noteText", "preexisting nebulanote"},
+                              {"quote", "ocean intelligence"}, {"spineIndex", 1}, {"blockIndex", 4},
+                              {"startOffset", 2}, {"endOffset", 18}, {"locatorJson", loc_json}}}}
+            })}
+        }.dump());
+        assert(res.status == 200);
+    }
+
+    // 2. Start Gateway with both SyncStore and LibrarySearchStore (annotation_indexing_enabled=true).
+    {
+        holos::AudioAddonEngines addons;
+        addons.owners = holos::OwnerRegistry::from_file(owners_path);
+        addons.sync_store = std::make_shared<holos::SyncStore>(sync_dir);
+        addons.search_store = std::make_shared<holos::LibrarySearchStore>(search_dir, true);
+        auto engine = std::make_shared<DummyEngine>();
+        holos::Gateway gw("127.0.0.1", 0, "", engine, {}, {}, std::move(addons));
+        std::thread server([&] { gw.serve(); });
+
+        // Pre-existing sync log note is immediately searchable, listable, and exportable for owner-a (metadata-only book).
+        {
+            const auto sr = http_request(gw.port(), "POST", "/v1/search/query", tok_a,
+                Json{{"query", "nebulanote"}, {"scope", "annotations"}}.dump());
+            assert(sr.status == 200);
+            const auto sj = Json::parse(sr.body);
+            assert(sj["totalHits"] == 1);
+            assert(sj["hits"][0]["id"] == "sync-ann-1");
+            assert(sj["hits"][0]["bookId"] == "reader-book-1");
+            assert(sj["hits"][0]["editionId"] == book_sha);
+            assert(sj["hits"][0]["bookTitle"] == "Solaris");
+            assert(sj["hits"][0]["anchorStatus"] == "working");
+
+            // Owner B cannot see Owner A's synced note.
+            const auto sb = http_request(gw.port(), "POST", "/v1/search/query", tok_b,
+                Json{{"query", "nebulanote"}, {"scope", "annotations"}}.dump());
+            assert(sb.status == 200 && Json::parse(sb.body)["totalHits"] == 0);
+        }
+
+        // Operator-imported note with distinct ID coexists cleanly.
+        assert(http_request(gw.port(), "PUT", "/v1/annotations/op-note-1", tok_a, Json{
+            {"bookId", "reader-book-1"}, {"editionId", book_sha}, {"bookTitle", "Solaris"},
+            {"locator", {{"chapterIndex", 0}, {"blockId", 0}, {"chapterHref", "Text/ch0.xhtml"}, {"utf16Start", 0}, {"utf16End", 5}}},
+            {"note", "operatorimportednote"},
+        }.dump()).status == 200);
+
+        // Also test temporary indexing failure recovery: block search annotations.json pending file during sync POST!
+        const auto owner_search_dir = search_dir / "owners" / "owner-a" / "search";
+        const auto pending_ann = owner_search_dir / ("annotations.json.pending." + std::to_string(::getpid()));
+        std::filesystem::create_directory(pending_ann);
+
+        // Sync edit to sync-ann-1 (rev 1 -> 2) AND add unplaced sync-ann-2 while search indexing is faulted.
+        const std::string unplaced_loc = Json{
+            {"v", 1}, {"pub", "reader-book-1"}, {"sha", book_sha},
+            {"si", 3}, {"href", "Text/ch3.xhtml"}, {"occ", 0}, {"bi", 9},
+            {"unit", "utf16_code_unit"}, {"s", 0}, {"e", 4}
+        }.dump();
+        const auto push_edit = http_request(gw.port(), "POST", "/v1/sync/events", tok_a, Json{
+            {"deviceId", "dev-1"}, {"deviceLabel", "Pixel"},
+            {"events", Json::array({
+                {{"eventId", "ev-edit-1"}, {"entityType", "annotation"}, {"syncId", "sync-ann-1"},
+                 {"bookSha256", book_sha}, {"editionGroupId", "work:Solaris|Stanislaw Lem"},
+                 {"baseRevision", 1}, {"op", "upsert"}, {"clientUpdatedAtMs", 1700000005000LL},
+                 {"payload", {{"kind", "note"}, {"colorHex", "#FFE082"}, {"noteText", "edited quasarword"},
+                              {"quote", "ocean intelligence"}, {"spineIndex", 1}, {"blockIndex", 4},
+                              {"startOffset", 2}, {"endOffset", 18}}}},
+                {{"eventId", "ev-unplaced-2"}, {"entityType", "annotation"}, {"syncId", "sync-ann-2"},
+                 {"bookSha256", book_sha}, {"editionGroupId", "work:Solaris|Stanislaw Lem"},
+                 {"baseRevision", 0}, {"op", "upsert"}, {"clientUpdatedAtMs", 1700000006000LL},
+                 {"payload", {{"kind", "note"}, {"colorHex", "#FFF59D"}, {"noteText", "unplaced pulsarword"},
+                              {"quote", "lost anchor quote"}, {"spineIndex", -1}, {"blockIndex", -1},
+                              {"startOffset", 0}, {"endOffset", 4}, {"locatorJson", unplaced_loc}}}}
+            })}
+        }.dump());
+        // Sync commit MUST succeed (200) even when search indexing fails temporarily!
+        assert(push_edit.status == 200);
+        std::filesystem::remove(pending_ann);
+
+        // Next search/export recovers from the missed indexing and serves the updated + unplaced notes!
+        assert(Json::parse(http_request(gw.port(), "POST", "/v1/search/query", tok_a,
+            Json{{"query", "nebulanote"}, {"scope", "annotations"}}.dump()).body)["totalHits"] == 0);
+        assert(Json::parse(http_request(gw.port(), "POST", "/v1/search/query", tok_a,
+            Json{{"query", "quasarword"}, {"scope", "annotations"}}.dump()).body)["totalHits"] == 1);
+        const auto sr_unp = Json::parse(http_request(gw.port(), "POST", "/v1/search/query", tok_a,
+            Json{{"query", "pulsarword"}, {"scope", "annotations"}}.dump()).body);
+        assert(sr_unp["totalHits"] == 1);
+        assert(sr_unp["hits"][0]["anchorStatus"] == "unresolved");
+        assert(sr_unp["hits"][0]["chapterIndex"] == -1);
+        assert(sr_unp["hits"][0]["chapterHref"] == "Text/ch3.xhtml");
+
+        // Duplicate push & stale conflict must NOT overwrite or duplicate search/export.
+        const auto dup_and_conf = http_request(gw.port(), "POST", "/v1/sync/events", tok_a, Json{
+            {"deviceId", "dev-2"}, {"deviceLabel", "Tablet"},
+            {"events", Json::array({
+                {{"eventId", "ev-edit-1"}, {"entityType", "annotation"}, {"syncId", "sync-ann-1"},
+                 {"bookSha256", book_sha}, {"editionGroupId", "work:Solaris|Stanislaw Lem"},
+                 {"baseRevision", 1}, {"op", "upsert"}, {"clientUpdatedAtMs", 1700000005000LL},
+                 {"payload", {{"kind", "note"}, {"colorHex", "#FFE082"}, {"noteText", "edited quasarword"},
+                              {"quote", "ocean intelligence"}, {"spineIndex", 1}, {"blockIndex", 4},
+                              {"startOffset", 2}, {"endOffset", 18}}}},
+                {{"eventId", "ev-conflict-1"}, {"entityType", "annotation"}, {"syncId", "sync-ann-1"},
+                 {"bookSha256", book_sha}, {"editionGroupId", "work:Solaris|Stanislaw Lem"},
+                 {"baseRevision", 0}, {"op", "upsert"}, {"clientUpdatedAtMs", 1700000009000LL},
+                 {"payload", {{"kind", "note"}, {"colorHex", "#FFE082"}, {"noteText", "staleconflictword"},
+                              {"quote", "stale"}, {"spineIndex", 1}, {"blockIndex", 4},
+                              {"startOffset", 2}, {"endOffset", 18}}}}
+            })}
+        }.dump());
+        assert(dup_and_conf.status == 200);
+        assert(Json::parse(http_request(gw.port(), "POST", "/v1/search/query", tok_a,
+            Json{{"query", "staleconflictword"}, {"scope", "annotations"}}.dump()).body)["totalHits"] == 0);
+
+        // Tombstone delete of sync-ann-1 removes it from search & default export while keeping op-note-1 and sync-ann-2.
+        const auto del_push = http_request(gw.port(), "POST", "/v1/sync/events", tok_a, Json{
+            {"deviceId", "dev-1"}, {"deviceLabel", "Pixel"},
+            {"events", Json::array({
+                {{"eventId", "ev-del-1"}, {"entityType", "annotation"}, {"syncId", "sync-ann-1"},
+                 {"bookSha256", book_sha}, {"editionGroupId", "work:Solaris|Stanislaw Lem"},
+                 {"baseRevision", 2}, {"op", "delete"}, {"clientUpdatedAtMs", 1700000010000LL}}
+            })}
+        }.dump());
+        assert(del_push.status == 200);
+        assert(Json::parse(http_request(gw.port(), "POST", "/v1/search/query", tok_a,
+            Json{{"query", "quasarword"}, {"scope", "annotations"}}.dump()).body)["totalHits"] == 0);
+
+        const auto exp_all = http_request(gw.port(), "POST", "/v1/annotations/export", tok_a,
+            Json{{"format", "json"}}.dump());
+        assert(exp_all.status == 200);
+        const auto ea_j = Json::parse(exp_all.body);
+        assert(ea_j["count"] == 2); // op-note-1 (working) + sync-ann-2 (unresolved)
+        assert(ea_j["workingAnchors"] == 1);
+        assert(ea_j["unresolvedAnchors"] == 1);
+
+        // Restart preserves synced state without duplicates.
+        gw.stop();
+        server.join();
+    }
+
+    // 3. Reopen with annotation_indexing_enabled=false: export/list still see synced notes, search returns 0.
+    {
+        holos::AudioAddonEngines addons;
+        addons.owners = holos::OwnerRegistry::from_file(owners_path);
+        addons.sync_store = std::make_shared<holos::SyncStore>(sync_dir);
+        addons.search_store = std::make_shared<holos::LibrarySearchStore>(tmp.path / "search_no_idx", /*annotation_indexing_enabled=*/false);
+        auto engine = std::make_shared<DummyEngine>();
+        holos::Gateway gw("127.0.0.1", 0, "", engine, {}, {}, std::move(addons));
+        std::thread server([&] { gw.serve(); });
+
+        assert(Json::parse(http_request(gw.port(), "POST", "/v1/search/query", tok_a,
+            Json{{"query", "pulsarword"}, {"scope", "annotations"}}.dump()).body)["totalHits"] == 0);
+        const auto exp = http_request(gw.port(), "POST", "/v1/annotations/export", tok_a,
+            Json{{"format", "json"}}.dump());
+        assert(exp.status == 200);
+        assert(Json::parse(exp.body)["count"] == 1);
+        assert(Json::parse(exp.body)["annotations"][0]["id"] == "sync-ann-2");
+
+        gw.stop();
+        server.join();
+    }
+
+    std::cout << "[PASS] test_s128_synced_reader_annotations_available_to_search_and_export\n";
+}
+
 } // namespace
 
 int main() {
@@ -684,6 +1309,11 @@ int main() {
     test_ukrainian_normalization_and_search();
     test_search_store_lifecycle_timing_and_isolation();
     test_gateway_http_owner_isolation_and_routes();
+    test_s135_empty_export_selection_stays_empty();
+    test_s134_unplaced_and_missing_locators_stay_unresolved();
+    test_s129_search_snippets_aligned_with_match_ranges();
+    test_s130_search_store_write_failure_and_generation_consistency();
+    test_s128_synced_reader_annotations_available_to_search_and_export();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

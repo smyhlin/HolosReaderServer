@@ -723,6 +723,106 @@ void test_s120_unicode_canonical_equivalence_over_http() {
     run_suite(true);
 }
 
+void test_s133_explicit_stress_before_monolingual_fallback() {
+    const std::string tok = "s133-dict-stress-fallback-0123456789abcd";
+
+    // Case 1: uk->uk has замо́к (lock), uk->en has за́мок (castle).
+    {
+        TempDir dir("holos_dict_s133_split");
+        {
+            std::ofstream out(dir.path / "01_uk_en.hdict");
+            out << "# id: s133-uk-en\n# name: S133 UK-EN\n# source_lang: uk\n# target_lang: en\n"
+                << "замок\tза\xCC\x81мок\tіменник\tУкріплена споруда.\tcastle\n"
+                << "вежа\tве\xCC\x81жа\tіменник\tВисока споруда.\ttower\n";
+        }
+        {
+            std::ofstream out(dir.path / "02_uk_uk.hdict");
+            out << "# id: s133-uk-uk\n# name: S133 UK-UK\n# source_lang: uk\n# target_lang: uk\n"
+                << "замок\tзамо\xCC\x81к\tіменник\tПристрій для замикання дверей.\n";
+        }
+
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        auto post = [&](const Json& payload) {
+            const auto res = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok, payload.dump());
+            assert(res.status == 200);
+            return Json::parse(res.body);
+        };
+
+        // Explicitly stressed за́мок and «за́мок» in uk->uk lookup must surface the castle sense first.
+        for (const char* q : {"за\xCC\x81мок", "«за\xCC\x81мок»"}) {
+            const auto j = post({{"text", q}, {"source_lang", "uk"}, {"target_lang", "uk"}, {"mode", "lookup"}});
+            assert(j["status"] == "found");
+            assert(!j["entries"].empty());
+            assert(j["entries"][0]["stressed"] == "за\xCC\x81мок");
+            assert(j["entries"][0]["definition"] == "Укріплена споруда.");
+            assert(j["entries"][0]["source_lang"] == "uk");
+            assert(j["entries"][0]["target_lang"] == "en");
+            assert(j["entries"][0]["source_id"] == "s133-uk-en");
+        }
+
+        // Control: замо́к still resolves directly from uk->uk monolingual pack.
+        const auto lock = post({{"text", "замо\xCC\x81к"}, {"source_lang", "uk"}, {"target_lang", "uk"}, {"mode", "lookup"}});
+        assert(lock["status"] == "found");
+        assert(lock["entries"].size() == 1);
+        assert(lock["entries"][0]["stressed"] == "замо\xCC\x81к");
+        assert(lock["entries"][0]["target_lang"] == "uk");
+        assert(lock["entries"][0]["source_id"] == "s133-uk-uk");
+
+        // Control: unstressed замок preserves monolingual precedence.
+        const auto un = post({{"text", "замок"}, {"source_lang", "uk"}, {"target_lang", "uk"}, {"mode", "lookup"}});
+        assert(un["status"] == "found");
+        assert(un["entries"].size() == 1);
+        assert(un["entries"][0]["target_lang"] == "uk");
+
+        // Control: complete lemma miss вежа still falls back to bilingual uk->en.
+        const auto miss = post({{"text", "вежа"}, {"source_lang", "uk"}, {"target_lang", "uk"}, {"mode", "lookup"}});
+        assert(miss["status"] == "found");
+        assert(miss["entries"][0]["translation"] == "tower");
+        assert(miss["entries"][0]["target_lang"] == "en");
+
+        gw.stop();
+        server.join();
+    }
+
+    // Case 2: Both packs contain exact stressed за́мок -> direct monolingual takes precedence.
+    {
+        TempDir dir("holos_dict_s133_both");
+        {
+            std::ofstream out(dir.path / "01_uk_en.hdict");
+            out << "# id: s133-b-en\n# name: S133 Both EN\n# source_lang: uk\n# target_lang: en\n"
+                << "замок\tза\xCC\x81мок\tіменник\tBilingual castle.\tcastle\n";
+        }
+        {
+            std::ofstream out(dir.path / "02_uk_uk.hdict");
+            out << "# id: s133-b-uk\n# name: S133 Both UK\n# source_lang: uk\n# target_lang: uk\n"
+                << "замок\tза\xCC\x81мок\tіменник\tMonolingual castle.\n";
+        }
+
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        const auto res = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"за́мок","source_lang":"uk","target_lang":"uk","mode":"lookup"})");
+        assert(res.status == 200);
+        const auto j = Json::parse(res.body);
+        assert(j["status"] == "found");
+        assert(j["entries"].size() == 1);
+        assert(j["entries"][0]["target_lang"] == "uk");
+        assert(j["entries"][0]["definition"] == "Monolingual castle.");
+
+        gw.stop();
+        server.join();
+    }
+}
+
 void test_s121_bounded_lookup_results_over_http() {
     const std::string tok = "s121-dict-bound-token-0123456789abcdef";
 
@@ -835,6 +935,7 @@ int main(int argc, char** argv) {
     test_s119_translate_modes_capability_and_direction_gate();
     test_s120_unicode_canonical_equivalence_over_http();
     test_s121_bounded_lookup_results_over_http();
+    test_s133_explicit_stress_before_monolingual_fallback();
     std::cout << "dictionary_service_contract: PASS\n";
     return 0;
 }

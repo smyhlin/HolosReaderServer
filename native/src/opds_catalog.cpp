@@ -17,6 +17,7 @@
 #include <cstring>
 #include <ctime>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -188,21 +189,54 @@ std::string format_rfc3339_utc(std::int64_t epoch_sec) {
     return std::string(buf);
 }
 
-std::string xml_escape(std::string_view input) {
+std::string xml_escape_bounded(std::string_view input, std::size_t max_escaped_bytes) {
     std::string out;
-    out.reserve(input.size() + 16);
-    for (unsigned char c : input) {
-        if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') continue;
-        switch (c) {
-            case '&': out += "&amp;"; break;
-            case '<': out += "&lt;"; break;
-            case '>': out += "&gt;"; break;
-            case '"': out += "&quot;"; break;
-            case '\'': out += "&apos;"; break;
-            default: out.push_back(static_cast<char>(c)); break;
+    out.reserve(std::min(input.size() + 16, max_escaped_bytes));
+    std::size_t i = 0;
+    while (i < input.size()) {
+        const unsigned char c = static_cast<unsigned char>(input[i]);
+        if (c < 0x80) {
+            ++i;
+            if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') continue;
+            std::string_view esc;
+            char single = static_cast<char>(c);
+            switch (c) {
+                case '&': esc = "&amp;"; break;
+                case '<': esc = "&lt;"; break;
+                case '>': esc = "&gt;"; break;
+                case '"': esc = "&quot;"; break;
+                case '\'': esc = "&apos;"; break;
+                default: esc = std::string_view(&single, 1); break;
+            }
+            if (out.size() + esc.size() > max_escaped_bytes) break;
+            out.append(esc);
+            continue;
         }
+        std::size_t seq_len = 1;
+        if ((c & 0xE0) == 0xC0) seq_len = 2;
+        else if ((c & 0xF0) == 0xE0) seq_len = 3;
+        else if ((c & 0xF8) == 0xF0) seq_len = 4;
+        if (i + seq_len > input.size()) break;
+        bool valid_cont = true;
+        for (std::size_t k = 1; k < seq_len; ++k) {
+            if ((static_cast<unsigned char>(input[i + k]) & 0xC0) != 0x80) {
+                valid_cont = false;
+                break;
+            }
+        }
+        if (!valid_cont) {
+            ++i;
+            continue;
+        }
+        if (out.size() + seq_len > max_escaped_bytes) break;
+        out.append(input.substr(i, seq_len));
+        i += seq_len;
     }
     return out;
+}
+
+std::string xml_escape(std::string_view input) {
+    return xml_escape_bounded(input, std::numeric_limits<std::size_t>::max());
 }
 void append_utf8(std::string& out, std::uint32_t cp) {
     if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return;
@@ -1090,6 +1124,13 @@ std::string OpdsCatalog::format_feed_xml(const FeedSnapshot& snapshot, std::size
             << "\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n";
     }
 
+    constexpr std::string_view kFeedFooter = "</feed>\n";
+    std::string feed = xml.str();
+    std::size_t remaining_budget =
+        (feed.size() + kFeedFooter.size() < kMaxXmlBytes)
+            ? (kMaxXmlBytes - feed.size() - kFeedFooter.size())
+            : 0;
+
     for (std::size_t idx = start; idx < end; ++idx) {
         const auto& book = *books[idx];
         const auto& meta = book.meta;
@@ -1099,16 +1140,62 @@ std::string OpdsCatalog::format_feed_xml(const FeedSnapshot& snapshot, std::size
         const auto cover = resolve_page_cover(book);
         const bool has_cover = cover.has_value();
         const auto edition = has_cover || digest.empty() ? book.version.token(book.id) : std::string{};
-        xml << "  <entry>\n"
-            << "    <id>urn:holos:opds:book:" << book.id << "</id>\n"
-            << "    <title>" << xml_escape(meta.title) << "</title>\n"
-            << "    <updated>" << format_rfc3339_utc(book.version.mtime_sec) << "</updated>\n";
-        for (const auto& author : meta.authors) {
-            xml << "    <author><name>" << xml_escape(author) << "</name></author>\n";
+
+        std::string entry_prefix =
+            "  <entry>\n"
+            "    <id>urn:holos:opds:book:" + book.id + "</id>\n";
+
+        std::ostringstream tail_ss;
+        tail_ss << "    <updated>" << format_rfc3339_utc(book.version.mtime_sec) << "</updated>\n";
+        if (has_cover) {
+            tail_ss << "    <link rel=\"http://opds-spec.org/image\" href=\"/v1/opds/books/"
+                    << book.id << "/cover?edition=" << edition << "\" type=\"" << xml_escape(cover->mime) << "\"/>\n"
+                    << "    <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"/v1/opds/books/"
+                    << book.id << "/cover?edition=" << edition << "\" type=\"" << xml_escape(cover->mime) << "\"/>\n";
         }
-        if (!meta.language.empty()) xml << "    <dc:language>" << xml_escape(meta.language) << "</dc:language>\n";
-        if (!meta.identifier.empty()) xml << "    <dc:identifier>" << xml_escape(meta.identifier) << "</dc:identifier>\n";
-        if (!meta.series.empty()) xml << "    <dc:isPartOf>" << xml_escape(meta.series) << "</dc:isPartOf>\n";
+        tail_ss << "    <link rel=\"http://opds-spec.org/acquisition\" href=\"/v1/opds/books/"
+                << book.id << "/download"
+                << (digest.empty() ? "?edition=" : "?sha256=") << (digest.empty() ? std::string_view(edition) : digest)
+                << "\" type=\"application/epub+zip\" length=\""
+                << book.version.size << "\"/>\n"
+                << "  </entry>\n";
+        const std::string entry_tail = tail_ss.str();
+
+        const std::size_t entries_left = end - idx;
+        const std::size_t entry_budget = remaining_budget / entries_left;
+        const std::size_t required_overhead = entry_prefix.size() + entry_tail.size();
+        constexpr std::size_t kTitleWrapperBytes = 20; // "    <title></title>\n"
+        const std::size_t avail_for_title_and_opt =
+            (entry_budget > required_overhead) ? (entry_budget - required_overhead) : 0;
+        const std::size_t raw_title_budget =
+            (avail_for_title_and_opt > kTitleWrapperBytes) ? (avail_for_title_and_opt - kTitleWrapperBytes) : 0;
+        const std::size_t max_title_bytes = std::min<std::size_t>(
+            raw_title_budget,
+            std::max<std::size_t>(512, raw_title_budget / 4));
+        const std::string title_line =
+            "    <title>" + xml_escape_bounded(meta.title, max_title_bytes) + "</title>\n";
+
+        std::size_t opt_budget =
+            (avail_for_title_and_opt > title_line.size()) ? (avail_for_title_and_opt - title_line.size()) : 0;
+
+        std::string dc_xml;
+        auto append_tag = [&](std::string& dst, std::string_view open_tag, std::string_view close_tag,
+                              std::string_view raw_val, std::size_t cap_escaped) {
+            const std::size_t wrapper = open_tag.size() + close_tag.size();
+            if (raw_val.empty() || opt_budget <= wrapper) return;
+            const std::size_t max_esc = std::min(opt_budget - wrapper, cap_escaped);
+            const std::string esc = xml_escape_bounded(raw_val, max_esc);
+            if (esc.empty()) return;
+            dst.append(open_tag);
+            dst.append(esc);
+            dst.append(close_tag);
+            opt_budget -= (wrapper + esc.size());
+        };
+
+        append_tag(dc_xml, "    <dc:language>", "</dc:language>\n", meta.language, 128);
+        append_tag(dc_xml, "    <dc:identifier>", "</dc:identifier>\n", meta.identifier, 512);
+        append_tag(dc_xml, "    <dc:isPartOf>", "</dc:isPartOf>\n", meta.series, 512);
+
         std::string summary = meta.summary;
         if (duplicate_title) {
             const std::string edition_tag = !meta.identifier.empty()
@@ -1116,22 +1203,32 @@ std::string OpdsCatalog::format_feed_xml(const FeedSnapshot& snapshot, std::size
                 : ("File: " + book.relative.generic_string());
             summary = summary.empty() ? edition_tag : (edition_tag + " - " + summary);
         }
-        if (!summary.empty()) xml << "    <summary>" << xml_escape(summary) << "</summary>\n";
-        if (has_cover) {
-            xml << "    <link rel=\"http://opds-spec.org/image\" href=\"/v1/opds/books/"
-                << book.id << "/cover?edition=" << edition << "\" type=\"" << xml_escape(cover->mime) << "\"/>\n"
-                << "    <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"/v1/opds/books/"
-                << book.id << "/cover?edition=" << edition << "\" type=\"" << xml_escape(cover->mime) << "\"/>\n";
+        append_tag(dc_xml, "    <summary>", "</summary>\n", summary, 2048);
+
+        std::string authors_xml;
+        for (const auto& author : meta.authors) {
+            constexpr std::string_view kOpen = "    <author><name>";
+            constexpr std::string_view kClose = "</name></author>\n";
+            if (opt_budget <= kOpen.size() + kClose.size()) break;
+            append_tag(authors_xml, kOpen, kClose, author, opt_budget - (kOpen.size() + kClose.size()));
         }
-        xml << "    <link rel=\"http://opds-spec.org/acquisition\" href=\"/v1/opds/books/"
-            << book.id << "/download"
-            << (digest.empty() ? "?edition=" : "?sha256=") << (digest.empty() ? std::string_view(edition) : digest)
-            << "\" type=\"application/epub+zip\" length=\""
-            << book.version.size << "\"/>\n"
-            << "  </entry>\n";
+
+        // Preserve original element order: id, title, updated, authors, dc:*, summary, links.
+        const auto updated_end = entry_tail.find('\n') + 1;
+        std::string entry;
+        entry.reserve(entry_prefix.size() + title_line.size() + entry_tail.size() + authors_xml.size() + dc_xml.size());
+        entry.append(entry_prefix);
+        entry.append(title_line);
+        entry.append(entry_tail.substr(0, updated_end));
+        entry.append(authors_xml);
+        entry.append(dc_xml);
+        entry.append(entry_tail.substr(updated_end));
+
+        remaining_budget = (remaining_budget > entry.size()) ? (remaining_budget - entry.size()) : 0;
+        feed.append(entry);
     }
-    xml << "</feed>\n";
-    return xml.str();
+    feed.append(kFeedFooter);
+    return feed;
 }
 
 std::optional<OpdsDownloadInfo> OpdsCatalog::resolve_download(std::string_view book_id, std::string_view edition) const {

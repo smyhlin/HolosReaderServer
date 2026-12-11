@@ -52,6 +52,7 @@ struct AnnotationExportOptions {
     std::string book_id;
     std::string edition_id;
     std::vector<std::string> annotation_ids;
+    bool has_annotation_id_filter = false;
     bool include_unresolved = true;
     bool include_deleted = false;
     bool obsidian_frontmatter = true;
@@ -73,6 +74,8 @@ struct AnnotationExportResult {
 bool parse_export_format(std::string_view raw, AnnotationExportFormat& out) noexcept;
 std::string_view export_format_name(AnnotationExportFormat fmt) noexcept;
 bool valid_annotation_id(std::string_view id) noexcept;
+bool has_valid_annotation_position(const AnnotationLocator& loc) noexcept;
+std::string effective_annotation_anchor_status(const AnnotationLocator& loc);
 
 // Filters and deterministically renders owner-scoped annotations to Markdown (Obsidian-friendly),
 // JSON, plain text, or HTML. Never requires third-party accounts or mutates input records.

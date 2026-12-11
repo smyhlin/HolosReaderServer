@@ -1,5 +1,6 @@
 #include "holos/library_search.hpp"
 #include "holos/runtime.hpp"
+#include "holos/sync_store.hpp"
 
 #include "json.hpp"
 
@@ -47,13 +48,17 @@ std::string sha256_prefix_32(std::string_view input) {
     return out;
 }
 
-std::string now_utc_iso8601() {
-    const std::time_t now = std::time(nullptr);
+std::string format_epoch_ms_iso8601(std::int64_t epoch_ms) {
+    const std::time_t tt = static_cast<std::time_t>(epoch_ms > 0 ? epoch_ms / 1000 : 0);
     std::tm utc{};
-    gmtime_r(&now, &utc);
+    gmtime_r(&tt, &utc);
     char buf[32];
     std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utc);
     return buf;
+}
+
+std::string now_utc_iso8601() {
+    return format_epoch_ms_iso8601(static_cast<std::int64_t>(std::time(nullptr)) * 1000);
 }
 
 bool is_apostrophe_cp(UChar32 cp) noexcept {
@@ -179,34 +184,64 @@ std::vector<TokenSpan> extract_token_spans(const icu::UnicodeString& text) {
     return spans;
 }
 
-std::string build_snippet_utf8(
+struct SnippetResult {
+    std::string text;
+    std::int32_t match_offset_utf16 = 0;
+    std::int32_t match_length_utf16 = 0;
+    bool match_truncated = false;
+};
+
+SnippetResult build_snippet_utf8(
     const icu::UnicodeString& full_text,
     std::int32_t match_start_u16,
     std::int32_t match_len_u16,
     std::int32_t max_window_u16 = 160) {
+    SnippetResult res;
     const std::int32_t total = full_text.length();
-    if (total == 0) return {};
+    if (total == 0) return res;
 
-    std::int32_t start = std::max<std::int32_t>(0, match_start_u16 - max_window_u16 / 3);
-    std::int32_t end = std::min<std::int32_t>(total, start + max_window_u16);
-    if (match_start_u16 + match_len_u16 > end) {
-        end = std::min<std::int32_t>(total, match_start_u16 + match_len_u16 + 24);
-        start = std::max<std::int32_t>(0, end - max_window_u16);
+    const std::int32_t clamped_start = std::clamp<std::int32_t>(match_start_u16, 0, total);
+    const std::int32_t clamped_end = std::clamp<std::int32_t>(clamped_start + match_len_u16, clamped_start, total);
+    const std::int32_t actual_len = clamped_end - clamped_start;
+
+    std::int32_t start = 0;
+    std::int32_t end = 0;
+    if (actual_len <= max_window_u16) {
+        start = std::max<std::int32_t>(0, clamped_start - max_window_u16 / 3);
+        end = std::min<std::int32_t>(total, start + max_window_u16);
+        if (clamped_end > end) {
+            end = std::min<std::int32_t>(total, clamped_end + 24);
+            start = std::min<std::int32_t>(clamped_start, std::max<std::int32_t>(0, end - max_window_u16));
+        }
+    } else {
+        // Long phrase exceeding the context window: keep the opening match visible.
+        start = std::max<std::int32_t>(0, clamped_start - 24);
+        end = std::min<std::int32_t>(total, start + max_window_u16);
     }
 
     if (start > 0 && U16_IS_TRAIL(full_text.charAt(start))) --start;
-    if (end < total && U16_IS_TRAIL(full_text.charAt(end))) ++end;
+    if (end < total && U16_IS_TRAIL(full_text.charAt(end))) {
+        if (end > start + 1 && end - 1 > clamped_start) --end;
+        else ++end;
+    }
 
-    std::string out;
-    if (start > 0) out += "...";
+    const std::int32_t prefix_u16 = (start > 0) ? 3 : 0;
+    const std::int32_t vis_start = std::max(start, clamped_start);
+    const std::int32_t vis_end = std::min(end, clamped_end);
+
+    if (start > 0) res.text += "...";
     std::string middle;
     full_text.tempSubStringBetween(start, end).toUTF8String(middle);
     for (char& c : middle) {
         if (c == '\r' || c == '\n' || c == '\t') c = ' ';
     }
-    out += middle;
-    if (end < total) out += "...";
-    return out;
+    res.text += middle;
+    if (end < total) res.text += "...";
+
+    res.match_offset_utf16 = prefix_u16 + (vis_start - start);
+    res.match_length_utf16 = std::max<std::int32_t>(0, vis_end - vis_start);
+    res.match_truncated = (vis_start > clamped_start) || (vis_end < clamped_end);
+    return res;
 }
 
 void ensure_dir_0700(const std::filesystem::path& dir) {
@@ -323,24 +358,30 @@ Json locator_to_json(const AnnotationLocator& loc) {
         {"utf16End", loc.utf16_end},
         {"cfi", loc.cfi},
         {"progression", loc.progression},
-        {"anchorStatus", loc.anchor_status == "unresolved" ? "unresolved" : "working"},
+        {"anchorStatus", effective_annotation_anchor_status(loc)},
     };
 }
 
 AnnotationLocator locator_from_json(const Json& j) {
     AnnotationLocator loc;
-    if (!j.is_object()) return loc;
+    loc.chapter_index = -1;
+    loc.block_id = -1;
+    if (!j.is_object()) {
+        loc.anchor_status = "unresolved";
+        return loc;
+    }
     loc.chapter_href = j.value("chapterHref", std::string{});
-    loc.chapter_index = j.value("chapterIndex", 0);
+    loc.chapter_index = j.value("chapterIndex", -1);
     loc.chapter_id = j.value("chapterId", std::string{});
     loc.chapter_title = j.value("chapterTitle", std::string{});
-    loc.block_id = j.value("blockId", 0);
+    loc.block_id = j.value("blockId", -1);
     loc.utf16_start = j.value("utf16Start", 0);
     loc.utf16_end = j.value("utf16End", 0);
     loc.cfi = j.value("cfi", std::string{});
     loc.progression = j.value("progression", 0.0);
     loc.anchor_status = j.value("anchorStatus", std::string{"working"}) == "unresolved"
         ? "unresolved" : "working";
+    loc.anchor_status = effective_annotation_anchor_status(loc);
     return loc;
 }
 
@@ -375,7 +416,13 @@ AnnotationRecord annotation_from_json(const Json& j) {
         }
     }
     rec.book_language = j.value("bookLanguage", std::string{});
-    if (j.contains("locator")) rec.locator = locator_from_json(j["locator"]);
+    if (j.contains("locator")) {
+        rec.locator = locator_from_json(j["locator"]);
+    } else {
+        rec.locator.chapter_index = -1;
+        rec.locator.block_id = -1;
+        rec.locator.anchor_status = "unresolved";
+    }
     rec.quote = j.value("quote", std::string{});
     rec.note = j.value("note", std::string{});
     rec.color = j.value("color", std::string{});
@@ -577,6 +624,8 @@ struct OwnerPartition {
     bool loaded = false;
     bool has_initial_index = false;
     std::uint64_t generation = 0;
+    std::uint64_t synced_seq = 0;
+    std::uint64_t checked_sync_seq = 0;
     std::uint64_t next_doc_id = 1;
     std::map<std::string, SearchBookRecord> books;
     std::map<std::string, AnnotationRecord> annotations;
@@ -806,20 +855,27 @@ struct LibrarySearchStore::Impl {
             throw RuntimeError("invalid_search_owner_id");
         }
         const std::string key(owner_id);
-        auto& part = owners[key];
-        if (part.loaded) return part;
-
-        const auto dir = owner_domain_dir(owner_id);
-        if (const auto gen_raw = read_file_nofollow(dir / ".generation")) {
-            try {
-                part.generation = std::stoull(*gen_raw);
-            } catch (...) {
-                part.generation = 0;
-            }
+        if (const auto existing = owners.find(key); existing != owners.end() && existing->second.loaded) {
+            return existing->second;
         }
+
+        OwnerPartition part;
+        const auto dir = owner_domain_dir(owner_id);
+        std::uint64_t marker_gen = 0;
+        try {
+            if (const auto gen_raw = read_file_nofollow(dir / ".generation")) {
+                marker_gen = std::stoull(*gen_raw);
+            }
+        } catch (...) {
+            marker_gen = 0;
+        }
+        std::uint64_t books_gen = 0;
         if (const auto books_raw = read_file_nofollow(dir / "books.json")) {
             try {
                 const Json root = Json::parse(*books_raw);
+                if (root.is_object()) {
+                    books_gen = root.value("generation", std::uint64_t{0});
+                }
                 if (root.is_object() && root.contains("books") && root["books"].is_array()) {
                     const auto t0 = clock_type::now();
                     for (const auto& bj : root["books"]) {
@@ -838,14 +894,21 @@ struct LibrarySearchStore::Impl {
                 throw RuntimeError("search_store_corrupt_books");
             }
         }
+        std::uint64_t ann_gen = 0;
         if (const auto ann_raw = read_file_nofollow(dir / "annotations.json")) {
             try {
                 const Json root = Json::parse(*ann_raw);
+                if (root.is_object()) {
+                    ann_gen = root.value("generation", std::uint64_t{0});
+                    part.synced_seq = root.value("syncedSeq", std::uint64_t{0});
+                    part.checked_sync_seq = part.synced_seq;
+                }
                 if (root.is_object() && root.contains("annotations") && root["annotations"].is_array()) {
                     for (const auto& aj : root["annotations"]) {
                         AnnotationRecord rec = annotation_from_json(aj);
                         if (!valid_annotation_id(rec.id)) continue;
                         if (rec.edition_id.empty()) rec.edition_id = rec.book_id;
+                        rec.locator.anchor_status = effective_annotation_anchor_status(rec.locator);
                         if (annotation_indexing_enabled && !rec.deleted) {
                             part.index_annotation(rec);
                         }
@@ -856,40 +919,77 @@ struct LibrarySearchStore::Impl {
                 throw RuntimeError("search_store_corrupt_annotations");
             }
         }
+        part.generation = std::max({marker_gen, books_gen, ann_gen});
         part.loaded = true;
-        return part;
+        auto [it, _] = owners.insert_or_assign(key, std::move(part));
+        return it->second;
     }
 
-    void persist_books_locked(std::string_view owner_id, OwnerPartition& part) const {
+    void write_generation_marker_best_effort(const std::filesystem::path& dir, std::uint64_t gen) const noexcept {
+        try {
+            write_file_atomic_0600(dir, ".generation", std::to_string(gen) + "\n");
+        } catch (...) {
+        }
+    }
+
+    void persist_books_stage_locked(
+        std::string_view owner_id,
+        const std::map<std::string, SearchBookRecord>& current_books,
+        std::uint64_t next_gen,
+        const std::map<std::string, SearchBookRecord>& upserts,
+        std::string_view removed_id = {}) const {
         const auto dir = owner_domain_dir(owner_id);
         Json arr = Json::array();
-        for (const auto& [id, book] : part.books) {
-            arr.push_back(book_to_json(book));
+        for (const auto& [id, book] : current_books) {
+            if (!removed_id.empty() && id == removed_id) continue;
+            if (const auto ov = upserts.find(id); ov != upserts.end()) {
+                arr.push_back(book_to_json(ov->second));
+            } else {
+                arr.push_back(book_to_json(book));
+            }
+        }
+        for (const auto& [id, book] : upserts) {
+            if (!current_books.contains(id) && (removed_id.empty() || id != removed_id)) {
+                arr.push_back(book_to_json(book));
+            }
         }
         Json root{
             {"version", 1},
             {"ownerId", std::string(owner_id)},
-            {"generation", part.generation},
+            {"generation", next_gen},
             {"books", std::move(arr)},
         };
         write_file_atomic_0600(dir, "books.json", root.dump(2) + "\n");
-        write_file_atomic_0600(dir, ".generation", std::to_string(part.generation) + "\n");
     }
 
-    void persist_annotations_locked(std::string_view owner_id, OwnerPartition& part) const {
+    void persist_annotations_stage_locked(
+        std::string_view owner_id,
+        const std::map<std::string, AnnotationRecord>& current_annotations,
+        std::uint64_t next_gen,
+        std::uint64_t next_synced_seq,
+        const std::map<std::string, AnnotationRecord>& upserts) const {
         const auto dir = owner_domain_dir(owner_id);
         Json arr = Json::array();
-        for (const auto& [id, rec] : part.annotations) {
-            arr.push_back(annotation_to_json(rec));
+        for (const auto& [id, rec] : current_annotations) {
+            if (const auto ov = upserts.find(id); ov != upserts.end()) {
+                arr.push_back(annotation_to_json(ov->second));
+            } else {
+                arr.push_back(annotation_to_json(rec));
+            }
+        }
+        for (const auto& [id, rec] : upserts) {
+            if (!current_annotations.contains(id)) {
+                arr.push_back(annotation_to_json(rec));
+            }
         }
         Json root{
             {"version", 1},
             {"ownerId", std::string(owner_id)},
-            {"generation", part.generation},
+            {"generation", next_gen},
+            {"syncedSeq", next_synced_seq},
             {"annotations", std::move(arr)},
         };
         write_file_atomic_0600(dir, "annotations.json", root.dump(2) + "\n");
-        write_file_atomic_0600(dir, ".generation", std::to_string(part.generation) + "\n");
     }
 };
 
@@ -929,10 +1029,15 @@ IndexMutationResult LibrarySearchStore::upsert_book(
     if (normalized.edition_id.empty()) normalized.edition_id = normalized.book_id;
     if (normalized.updated_at.empty()) normalized.updated_at = now_utc_iso8601();
 
+    const std::uint64_t next_gen = part.generation + 1;
+    std::map<std::string, SearchBookRecord> upserts;
+    upserts.emplace(normalized.book_id, normalized);
+    impl_->persist_books_stage_locked(owner_id, part.books, next_gen, upserts);
+
     const std::size_t blocks = part.index_book(normalized);
     part.books[normalized.book_id] = normalized;
-    part.generation += 1;
-    impl_->persist_books_locked(owner_id, part);
+    part.generation = next_gen;
+    impl_->write_generation_marker_best_effort(impl_->owner_domain_dir(owner_id), next_gen);
 
     const double ms = elapsed_ms(t0);
     if (is_initial) {
@@ -971,20 +1076,27 @@ IndexMutationResult LibrarySearchStore::upsert_books_batch(
     const auto t0 = clock_type::now();
 
     const bool is_initial = !part.has_initial_index && part.books.empty();
-    std::size_t total_blocks = 0;
+    std::map<std::string, SearchBookRecord> upserts;
     std::string last_id;
     std::string last_edition;
     for (const auto& book : books) {
         SearchBookRecord normalized = book;
         if (normalized.edition_id.empty()) normalized.edition_id = normalized.book_id;
         if (normalized.updated_at.empty()) normalized.updated_at = now_utc_iso8601();
-        total_blocks += part.index_book(normalized);
         last_id = normalized.book_id;
         last_edition = normalized.edition_id;
-        part.books[normalized.book_id] = std::move(normalized);
+        upserts.insert_or_assign(normalized.book_id, std::move(normalized));
     }
-    part.generation += 1;
-    impl_->persist_books_locked(owner_id, part);
+    const std::uint64_t next_gen = part.generation + 1;
+    impl_->persist_books_stage_locked(owner_id, part.books, next_gen, upserts);
+
+    std::size_t total_blocks = 0;
+    for (auto& [id, normalized] : upserts) {
+        total_blocks += part.index_book(normalized);
+        part.books.insert_or_assign(id, std::move(normalized));
+    }
+    part.generation = next_gen;
+    impl_->write_generation_marker_best_effort(impl_->owner_domain_dir(owner_id), next_gen);
 
     const double ms = elapsed_ms(t0);
     if (is_initial && !part.books.empty()) {
@@ -1024,10 +1136,14 @@ std::optional<IndexMutationResult> LibrarySearchStore::remove_book(
     if (it == part.books.end()) return std::nullopt;
 
     const std::string edition_id = it->second.edition_id;
+    const std::uint64_t next_gen = part.generation + 1;
+    const std::map<std::string, SearchBookRecord> empty_upserts;
+    impl_->persist_books_stage_locked(owner_id, part.books, next_gen, empty_upserts, key);
+
     part.remove_book_from_index(key);
     part.books.erase(it);
-    part.generation += 1;
-    impl_->persist_books_locked(owner_id, part);
+    part.generation = next_gen;
+    impl_->write_generation_marker_best_effort(impl_->owner_domain_dir(owner_id), next_gen);
 
     const double ms = elapsed_ms(t0);
     part.last_incremental_update_ms = ms;
@@ -1085,16 +1201,21 @@ IndexMutationResult LibrarySearchStore::upsert_annotation(
     if (normalized.edition_id.empty()) normalized.edition_id = normalized.book_id;
     if (normalized.created_at.empty()) normalized.created_at = now_utc_iso8601();
     if (normalized.updated_at.empty()) normalized.updated_at = normalized.created_at;
-    normalized.locator.anchor_status =
-        (normalized.locator.anchor_status == "unresolved") ? "unresolved" : "working";
+    normalized.locator.anchor_status = effective_annotation_anchor_status(normalized.locator);
 
     const bool existed = part.annotations.contains(normalized.id);
+    const std::uint64_t next_gen = part.generation + 1;
+    std::map<std::string, AnnotationRecord> upserts;
+    upserts.emplace(normalized.id, normalized);
+    impl_->persist_annotations_stage_locked(owner_id, part.annotations, next_gen, part.synced_seq, upserts);
+
     part.annotations[normalized.id] = normalized;
     if (impl_->annotation_indexing_enabled) {
-        part.index_annotation(normalized);
+        if (normalized.deleted) part.remove_annotation_from_index(normalized.id);
+        else part.index_annotation(normalized);
     }
-    part.generation += 1;
-    impl_->persist_annotations_locked(owner_id, part);
+    part.generation = next_gen;
+    impl_->write_generation_marker_best_effort(impl_->owner_domain_dir(owner_id), next_gen);
 
     const double ms = elapsed_ms(t0);
     part.last_incremental_update_ms = ms;
@@ -1128,13 +1249,20 @@ std::optional<IndexMutationResult> LibrarySearchStore::delete_annotation(
     const auto it = part.annotations.find(key);
     if (it == part.annotations.end()) return std::nullopt;
 
-    it->second.deleted = true;
-    it->second.updated_at = now_utc_iso8601();
+    AnnotationRecord deleted_rec = it->second;
+    deleted_rec.deleted = true;
+    deleted_rec.updated_at = now_utc_iso8601();
+    const std::uint64_t next_gen = part.generation + 1;
+    std::map<std::string, AnnotationRecord> upserts;
+    upserts.emplace(key, deleted_rec);
+    impl_->persist_annotations_stage_locked(owner_id, part.annotations, next_gen, part.synced_seq, upserts);
+
+    it->second = std::move(deleted_rec);
     if (impl_->annotation_indexing_enabled) {
         part.remove_annotation_from_index(key);
     }
-    part.generation += 1;
-    impl_->persist_annotations_locked(owner_id, part);
+    part.generation = next_gen;
+    impl_->write_generation_marker_best_effort(impl_->owner_domain_dir(owner_id), next_gen);
 
     const double ms = elapsed_ms(t0);
     part.last_incremental_update_ms = ms;
@@ -1153,6 +1281,196 @@ std::optional<IndexMutationResult> LibrarySearchStore::delete_annotation(
     res.generation = part.generation;
     res.removed = true;
     return res;
+}
+
+std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id, SyncStore& sync_store) {
+    auto parse_edition_group = [](std::string_view eg, std::string& title_out, std::string& author_out) {
+        if (eg.size() > 17 && eg[eg.size() - 17] == '#') {
+            bool hex = true;
+            for (std::size_t i = eg.size() - 16; i < eg.size(); ++i) {
+                const char c = eg[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                    hex = false;
+                    break;
+                }
+            }
+            if (hex) eg.remove_suffix(17);
+        }
+        if (eg.starts_with("work2:")) {
+            std::string_view rest = eg.substr(6);
+            const auto colon1 = rest.find(':');
+            if (colon1 != std::string_view::npos && colon1 > 0) {
+                std::size_t tlen = 0;
+                bool ok = true;
+                for (char c : rest.substr(0, colon1)) {
+                    if (c < '0' || c > '9') { ok = false; break; }
+                    tlen = tlen * 10 + static_cast<std::size_t>(c - '0');
+                }
+                rest.remove_prefix(colon1 + 1);
+                if (ok && tlen <= rest.size()) {
+                    title_out.assign(rest.substr(0, tlen));
+                    rest.remove_prefix(tlen);
+                    if (!rest.empty() && rest.front() == '|') {
+                        rest.remove_prefix(1);
+                        const auto colon2 = rest.find(':');
+                        if (colon2 != std::string_view::npos && colon2 > 0) {
+                            rest.remove_prefix(colon2 + 1);
+                            author_out.assign(rest);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        if (eg.starts_with("work:")) {
+            const auto rest = eg.substr(5);
+            const auto bar = rest.find('|');
+            if (bar != std::string_view::npos) {
+                title_out.assign(rest.substr(0, bar));
+                author_out.assign(rest.substr(bar + 1));
+                return;
+            }
+            title_out.assign(rest);
+        }
+    };
+
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    auto& part = impl_->ensure_loaded_locked(owner_id);
+    const auto delta = sync_store.snapshot_annotations_since(owner_id, part.checked_sync_seq);
+    if (delta.items.empty()) {
+        part.checked_sync_seq = std::max(part.checked_sync_seq, delta.latest_seq);
+        return 0;
+    }
+
+    std::map<std::string, AnnotationRecord> upserts;
+    for (const auto& item : delta.items) {
+        const std::string ann_id = valid_annotation_id(item.sync_id)
+            ? item.sync_id
+            : ("sync-" + sha256_prefix_32(item.sync_id));
+
+        AnnotationRecord rec;
+        if (const auto existing = part.annotations.find(ann_id); existing != part.annotations.end()) {
+            rec = existing->second;
+        }
+        rec.id = ann_id;
+        rec.deleted = item.deleted;
+        const std::int64_t ts_ms = item.client_updated_at_ms > 0
+            ? item.client_updated_at_ms : item.server_received_at_ms;
+        const std::string ts_iso = ts_ms > 0 ? format_epoch_ms_iso8601(ts_ms) : now_utc_iso8601();
+        if (rec.created_at.empty()) rec.created_at = ts_iso;
+        rec.updated_at = ts_iso;
+
+        Json payload = Json::parse(item.payload_json, nullptr, false);
+        if (!payload.is_object()) payload = Json::object();
+
+        std::string pub_id;
+        std::string loc_sha;
+        std::string loc_href;
+        std::string loc_frag;
+        std::string loc_quote;
+        if (payload.contains("locatorJson") && payload["locatorJson"].is_string()) {
+            const Json lj = Json::parse(payload["locatorJson"].get<std::string>(), nullptr, false);
+            if (lj.is_object()) {
+                pub_id = lj.value("pub", std::string{});
+                loc_sha = lj.value("sha", std::string{});
+                loc_href = lj.value("href", std::string{});
+                loc_frag = lj.value("frag", std::string{});
+                loc_quote = lj.value("q", std::string{});
+            }
+        }
+
+        if (!item.deleted || rec.book_id.empty()) {
+            const SearchBookRecord* matched_book = nullptr;
+            if (!item.book_sha256.empty()) {
+                for (const auto& [_, b] : part.books) {
+                    if (b.edition_id == item.book_sha256 || b.book_id == item.book_sha256) {
+                        matched_book = &b;
+                        break;
+                    }
+                }
+            }
+            if (!matched_book && !pub_id.empty()) {
+                if (const auto bit = part.books.find(pub_id); bit != part.books.end()) {
+                    matched_book = &bit->second;
+                }
+            }
+            if (!matched_book && !item.edition_group_id.empty()) {
+                if (const auto bit = part.books.find(item.edition_group_id); bit != part.books.end()) {
+                    matched_book = &bit->second;
+                }
+            }
+
+            if (matched_book) {
+                rec.book_id = matched_book->book_id;
+                rec.edition_id = !item.book_sha256.empty()
+                    ? item.book_sha256
+                    : (!loc_sha.empty() ? loc_sha : matched_book->edition_id);
+                rec.book_title = matched_book->title;
+                rec.book_authors = matched_book->authors;
+                rec.book_language = matched_book->language;
+            } else {
+                if (!pub_id.empty() && valid_search_book_id(pub_id)) {
+                    rec.book_id = pub_id;
+                } else if (!item.book_sha256.empty() && valid_search_book_id(item.book_sha256)) {
+                    rec.book_id = item.book_sha256;
+                } else if (!item.edition_group_id.empty() && valid_search_book_id(item.edition_group_id)) {
+                    rec.book_id = item.edition_group_id;
+                } else {
+                    const std::string seed = !item.edition_group_id.empty() ? item.edition_group_id : ann_id;
+                    rec.book_id = "sync-work-" + sha256_prefix_32(seed);
+                }
+                rec.edition_id = !item.book_sha256.empty()
+                    ? item.book_sha256
+                    : (!loc_sha.empty() ? loc_sha : rec.book_id);
+                std::string parsed_title;
+                std::string parsed_author;
+                parse_edition_group(item.edition_group_id, parsed_title, parsed_author);
+                if (!parsed_title.empty()) rec.book_title = parsed_title;
+                else if (rec.book_title.empty() && !item.edition_group_id.empty()) rec.book_title = item.edition_group_id;
+                if (!parsed_author.empty()) rec.book_authors = {parsed_author};
+            }
+        }
+
+        if (!item.deleted) {
+            rec.quote = payload.value("quote", std::string{});
+            if (rec.quote.empty() && !loc_quote.empty()) rec.quote = loc_quote;
+            rec.note = payload.value("noteText", std::string{});
+            rec.color = payload.value("colorHex", std::string{});
+
+            AnnotationLocator loc;
+            loc.chapter_href = loc_href;
+            loc.chapter_id = loc_frag;
+            loc.chapter_index = payload.contains("spineIndex") && payload["spineIndex"].is_number_integer()
+                ? payload["spineIndex"].get<std::int32_t>() : -1;
+            loc.block_id = payload.contains("blockIndex") && payload["blockIndex"].is_number_integer()
+                ? payload["blockIndex"].get<std::int32_t>() : -1;
+            loc.utf16_start = payload.contains("startOffset") && payload["startOffset"].is_number_integer()
+                ? payload["startOffset"].get<std::int32_t>() : 0;
+            loc.utf16_end = payload.contains("endOffset") && payload["endOffset"].is_number_integer()
+                ? payload["endOffset"].get<std::int32_t>() : 0;
+            loc.anchor_status = effective_annotation_anchor_status(loc);
+            rec.locator = std::move(loc);
+        }
+
+        upserts.insert_or_assign(ann_id, std::move(rec));
+    }
+
+    const std::uint64_t next_gen = part.generation + 1;
+    const std::uint64_t next_synced_seq = std::max(part.synced_seq, delta.latest_seq);
+    impl_->persist_annotations_stage_locked(owner_id, part.annotations, next_gen, next_synced_seq, upserts);
+
+    for (auto& [id, rec] : upserts) {
+        if (impl_->annotation_indexing_enabled) {
+            if (rec.deleted) part.remove_annotation_from_index(id);
+            else part.index_annotation(rec);
+        }
+        part.annotations.insert_or_assign(id, std::move(rec));
+    }
+    part.generation = next_gen;
+    part.synced_seq = next_synced_seq;
+    part.checked_sync_seq = next_synced_seq;
+    impl_->write_generation_marker_best_effort(impl_->owner_domain_dir(owner_id), next_gen);
+    return upserts.size();
 }
 
 std::vector<AnnotationRecord> LibrarySearchStore::list_annotations(
@@ -1301,7 +1619,11 @@ SearchQueryResponse LibrarySearchStore::search(
                     hit.match_length_utf16 = match.utf16_length;
                     hit.cfi = doc.cfi;
                     hit.progression = doc.progression;
-                    hit.snippet = build_snippet_utf8(doc_ustr, match.utf16_start, match.utf16_length);
+                    const auto snip = build_snippet_utf8(doc_ustr, match.utf16_start, match.utf16_length);
+                    hit.snippet = snip.text;
+                    hit.snippet_match_offset_utf16 = snip.match_offset_utf16;
+                    hit.snippet_match_length_utf16 = snip.match_length_utf16;
+                    hit.snippet_match_truncated = snip.match_truncated;
                     hit.score = score;
                     all_hits.push_back(std::move(hit));
                 }
@@ -1377,7 +1699,11 @@ SearchQueryResponse LibrarySearchStore::search(
                     hit.cfi = doc.locator.cfi;
                     hit.progression = doc.locator.progression;
                     hit.anchor_status = doc.locator.anchor_status;
-                    hit.snippet = build_snippet_utf8(doc_ustr, match.utf16_start, match.utf16_length);
+                    const auto snip = build_snippet_utf8(doc_ustr, match.utf16_start, match.utf16_length);
+                    hit.snippet = snip.text;
+                    hit.snippet_match_offset_utf16 = snip.match_offset_utf16;
+                    hit.snippet_match_length_utf16 = snip.match_length_utf16;
+                    hit.snippet_match_truncated = snip.match_truncated;
                     hit.score = score;
                     all_hits.push_back(std::move(hit));
                 }

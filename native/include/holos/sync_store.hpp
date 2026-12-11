@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace holos {
 
@@ -30,6 +31,22 @@ struct SyncResponse {
     int status = 200;
     std::string body_json;
     std::string error_code;
+};
+
+struct SyncAnnotationSnapshotItem {
+    std::string sync_id;
+    std::string book_sha256;
+    std::string edition_group_id;
+    bool deleted = false;
+    std::int64_t client_updated_at_ms = 0;
+    std::int64_t server_received_at_ms = 0;
+    std::uint64_t last_server_seq = 0;
+    std::string payload_json;
+};
+
+struct SyncAnnotationDelta {
+    std::uint64_t latest_seq = 0;
+    std::vector<SyncAnnotationSnapshotItem> items;
 };
 
 // Owner-partitioned durable metadata sync store (#27).
@@ -56,6 +73,7 @@ public:
         std::uint64_t since_seq,
         std::size_t limit = 100,
         std::size_t max_response_bytes = sync_max_pull_response_bytes);
+    SyncAnnotationDelta snapshot_annotations_since(std::string_view owner_id, std::uint64_t since_seq);
 
 private:
     struct OwnerLog;

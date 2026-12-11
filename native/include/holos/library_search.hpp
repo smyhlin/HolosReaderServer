@@ -13,6 +13,8 @@
 
 namespace holos {
 
+class SyncStore;
+
 inline constexpr std::string_view default_search_owner_id = "deployment-owner-v1";
 inline constexpr std::size_t max_search_query_code_points = 512;
 inline constexpr std::size_t default_search_limit = 20;
@@ -86,6 +88,9 @@ struct SearchHit {
     std::int32_t utf16_end = 0;
     std::int32_t match_offset_utf16 = 0;
     std::int32_t match_length_utf16 = 0;
+    std::int32_t snippet_match_offset_utf16 = 0;
+    std::int32_t snippet_match_length_utf16 = 0;
+    bool snippet_match_truncated = false;
     std::string cfi;
     double progression = 0.0;
     std::string anchor_status;
@@ -172,6 +177,7 @@ public:
     // Annotation persistence, indexing, and export (#25 + #29).
     IndexMutationResult upsert_annotation(std::string_view owner_id, const AnnotationRecord& annotation);
     std::optional<IndexMutationResult> delete_annotation(std::string_view owner_id, std::string_view annotation_id);
+    std::size_t sync_annotations_from(std::string_view owner_id, SyncStore& sync_store);
     std::vector<AnnotationRecord> list_annotations(
         std::string_view owner_id,
         std::string_view book_id = {},

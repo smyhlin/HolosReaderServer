@@ -760,8 +760,16 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
 
     collect_from_packs(matching_packs);
 
-    // S88: When a monolingual pack misses in lookup mode, fall back to bilingual packs with the same source_lang.
-    if (matched.empty() && mode == "lookup" && src == tgt) {
+    const bool explicit_stress = has_combining_acute(raw_query);
+    const std::string stressed_input = explicit_stress ? lowercase_preserving_stress(raw_query) : std::string{};
+    const bool has_exact_primary_stress = explicit_stress && std::any_of(
+        matched.begin(), matched.end(), [&](const DictionaryEntry& entry) {
+            return lowercase_preserving_stress(entry.stressed) == stressed_input;
+        });
+
+    // S88 / S133: In same-language lookup mode, consult same-source bilingual packs when the
+    // primary monolingual pack has no lemma match OR lacks the explicitly requested stressed sense.
+    if (mode == "lookup" && src == tgt && (matched.empty() || (explicit_stress && !has_exact_primary_stress))) {
         std::vector<const Pack*> bilingual_fallback;
         for (const auto& pack : packs_) {
             if (pack.info.source_lang == src && pack.info.target_lang != tgt) {
@@ -773,9 +781,7 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
         }
     }
 
-    const bool explicit_stress = has_combining_acute(raw_query);
     if (explicit_stress) {
-        const std::string stressed_input = lowercase_preserving_stress(raw_query);
         // S111: Resolve exact stress matches before filtering for translations so an explicitly
         // stressed sense without a translation never silently falls back to a different homograph.
         if (mode == "translate") {

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <iomanip>
@@ -106,7 +107,7 @@ std::string format_locator_inline(const AnnotationLocator& loc) {
     os << "; block=" << loc.block_id
        << "; range=" << loc.utf16_start << "-" << loc.utf16_end;
     if (!loc.cfi.empty()) os << "; cfi=" << loc.cfi;
-    os << "; anchor=" << normalize_anchor_status(loc.anchor_status);
+    os << "; anchor=" << effective_annotation_anchor_status(loc);
     return os.str();
 }
 
@@ -216,7 +217,7 @@ std::string render_markdown(
             out += "## " + chapter_label + "\n\n";
         }
 
-        const std::string anchor_status = normalize_anchor_status(item.locator.anchor_status);
+        const std::string anchor_status = effective_annotation_anchor_status(item.locator);
         out += "### Annotation `" + item.id + "`";
         if (anchor_status == "unresolved") {
             out += " [UNRESOLVED ANCHOR]";
@@ -286,7 +287,7 @@ std::string render_json(
                 {"utf16End", item.locator.utf16_end},
                 {"cfi", item.locator.cfi},
                 {"progression", item.locator.progression},
-                {"anchorStatus", normalize_anchor_status(item.locator.anchor_status)},
+                {"anchorStatus", effective_annotation_anchor_status(item.locator)},
             }},
             {"quote", item.quote},
             {"note", item.note},
@@ -364,7 +365,7 @@ std::string render_html(
         out += "<p>No matching annotations.</p>\n";
     } else {
         for (const auto& item : items) {
-            const std::string status = normalize_anchor_status(item.locator.anchor_status);
+            const std::string status = effective_annotation_anchor_status(item.locator);
             out += "<article data-annotation-id=\"" + html_escape(item.id)
                 + "\" data-book-id=\"" + html_escape(item.book_id)
                 + "\" data-anchor-status=\"" + status + "\">\n";
@@ -429,11 +430,29 @@ bool valid_annotation_id(std::string_view id) noexcept {
     return true;
 }
 
+bool has_valid_annotation_position(const AnnotationLocator& loc) noexcept {
+    if (loc.chapter_index < 0 || loc.block_id < 0) return false;
+    if (loc.utf16_start < 0 || loc.utf16_end < loc.utf16_start) return false;
+    const bool has_positive_progression = std::isfinite(loc.progression) && loc.progression > 0.0;
+    const bool has_range = loc.utf16_end > loc.utf16_start;
+    return has_range || loc.utf16_start > 0 || has_positive_progression ||
+           !loc.cfi.empty() || !loc.chapter_href.empty() ||
+           !loc.chapter_id.empty() || !loc.chapter_title.empty();
+}
+
+std::string effective_annotation_anchor_status(const AnnotationLocator& loc) {
+    if (loc.anchor_status == "unresolved" || !has_valid_annotation_position(loc)) {
+        return "unresolved";
+    }
+    return "working";
+}
+
 AnnotationExportResult render_annotations_export(
     const std::vector<AnnotationRecord>& records,
     const AnnotationExportOptions& options) {
     std::unordered_set<std::string> id_filter(
         options.annotation_ids.begin(), options.annotation_ids.end());
+    const bool apply_id_filter = options.has_annotation_id_filter || !options.annotation_ids.empty();
 
     std::vector<AnnotationRecord> filtered;
     filtered.reserve(records.size());
@@ -444,8 +463,8 @@ AnnotationExportResult render_annotations_export(
             const std::string eff = rec.edition_id.empty() ? rec.book_id : rec.edition_id;
             if (eff != options.edition_id) continue;
         }
-        if (!id_filter.empty() && id_filter.find(rec.id) == id_filter.end()) continue;
-        const std::string status = normalize_anchor_status(rec.locator.anchor_status);
+        if (apply_id_filter && id_filter.find(rec.id) == id_filter.end()) continue;
+        const std::string status = effective_annotation_anchor_status(rec.locator);
         if (status == "unresolved" && !options.include_unresolved) continue;
         filtered.push_back(rec);
     }
@@ -471,7 +490,7 @@ AnnotationExportResult render_annotations_export(
     std::size_t working = 0;
     std::size_t unresolved = 0;
     for (const auto& rec : filtered) {
-        if (normalize_anchor_status(rec.locator.anchor_status) == "unresolved") {
+        if (effective_annotation_anchor_status(rec.locator) == "unresolved") {
             ++unresolved;
         } else {
             ++working;

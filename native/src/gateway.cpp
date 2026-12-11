@@ -465,6 +465,8 @@ bool parse_book_record_json(const nlohmann::json& j, SearchBookRecord& out) {
 
 bool parse_annotation_record_json(const nlohmann::json& j, AnnotationRecord& out) {
     if (!j.is_object()) return false;
+    out.locator.chapter_index = -1;
+    out.locator.block_id = -1;
     if (j.contains("id")) {
         if (!j["id"].is_string()) return false;
         out.id = j["id"].get<std::string>();
@@ -567,6 +569,7 @@ bool parse_annotation_record_json(const nlohmann::json& j, AnnotationRecord& out
         if (!j["deleted"].is_boolean()) return false;
         out.deleted = j["deleted"].get<bool>();
     }
+    out.locator.anchor_status = effective_annotation_anchor_status(out.locator);
     return true;
 }
 
@@ -1337,6 +1340,22 @@ struct GatewayState {
         }.dump());
     }
 
+    void sync_search_annotations(std::string_view owner_id, bool ignore_errors = false) {
+        if (!addons.sync_store || !addons.search_store) return;
+        if (ignore_errors) {
+            try {
+                (void)addons.search_store->sync_annotations_from(owner_id, *addons.sync_store);
+            } catch (...) {
+            }
+        } else {
+            (void)addons.search_store->sync_annotations_from(owner_id, *addons.sync_store);
+        }
+    }
+
+    static bool is_search_storage_error(std::string_view code) noexcept {
+        return code.starts_with("search_store_") || code.starts_with("sync_store_");
+    }
+
     void search_request(const Request& request, const Connection& wire, const std::string& owner_id) {
         if (!addons.search_store) return wire.error(404, "not_found");
         using Json = nlohmann::json;
@@ -1344,51 +1363,65 @@ struct GatewayState {
         const auto path = (qpos == std::string_view::npos) ? request.path : request.path.substr(0, qpos);
         const auto query = (qpos == std::string_view::npos) ? std::string_view{} : request.path.substr(qpos + 1);
 
+        try {
+            sync_search_annotations(owner_id, false);
+        } catch (const RuntimeError& e) {
+            return wire.error(is_search_storage_error(e.what()) ? 503 : 400, e.what());
+        }
+
         if (path == "/v1/search/stats" && request.method == "GET") {
-            const auto st = addons.search_store->stats(owner_id);
-            return wire.json(200, Json{
-                {"ownerId", st.owner_id},
-                {"annotationIndexingEnabled", st.annotation_indexing_enabled},
-                {"bookCount", st.book_count},
-                {"blockCount", st.block_count},
-                {"annotationCount", st.annotation_count},
-                {"activeAnnotationCount", st.active_annotation_count},
-                {"bookTerms", st.book_terms},
-                {"annotationTerms", st.annotation_terms},
-                {"indexMemoryBytes", st.index_memory_bytes},
-                {"generation", st.generation},
-                {"lastInitialIndexMs", st.last_initial_index_ms},
-                {"lastIncrementalUpdateMs", st.last_incremental_update_ms},
-            }.dump());
+            try {
+                const auto st = addons.search_store->stats(owner_id);
+                return wire.json(200, Json{
+                    {"ownerId", st.owner_id},
+                    {"annotationIndexingEnabled", st.annotation_indexing_enabled},
+                    {"bookCount", st.book_count},
+                    {"blockCount", st.block_count},
+                    {"annotationCount", st.annotation_count},
+                    {"activeAnnotationCount", st.active_annotation_count},
+                    {"bookTerms", st.book_terms},
+                    {"annotationTerms", st.annotation_terms},
+                    {"indexMemoryBytes", st.index_memory_bytes},
+                    {"generation", st.generation},
+                    {"lastInitialIndexMs", st.last_initial_index_ms},
+                    {"lastIncrementalUpdateMs", st.last_incremental_update_ms},
+                }.dump());
+            } catch (const RuntimeError& e) {
+                return wire.error(is_search_storage_error(e.what()) ? 503 : 400, e.what());
+            }
         }
 
         if (path == "/v1/search/books" && request.method == "GET") {
-            const auto books = addons.search_store->list_books(owner_id);
-            Json arr = Json::array();
-            for (const auto& b : books) {
-                arr.push_back(Json{
-                    {"bookId", b.book_id},
-                    {"editionId", b.edition_id},
-                    {"title", b.title},
-                    {"authors", b.authors},
-                    {"language", b.language},
-                    {"chapterCount", b.chapter_count},
-                    {"blockCount", b.block_count},
-                    {"updatedAt", b.updated_at},
-                });
+            try {
+                const auto books = addons.search_store->list_books(owner_id);
+                Json arr = Json::array();
+                for (const auto& b : books) {
+                    arr.push_back(Json{
+                        {"bookId", b.book_id},
+                        {"editionId", b.edition_id},
+                        {"title", b.title},
+                        {"authors", b.authors},
+                        {"language", b.language},
+                        {"chapterCount", b.chapter_count},
+                        {"blockCount", b.block_count},
+                        {"updatedAt", b.updated_at},
+                    });
+                }
+                return wire.json(200, Json{{"ownerId", owner_id}, {"books", std::move(arr)}}.dump());
+            } catch (const RuntimeError& e) {
+                return wire.error(is_search_storage_error(e.what()) ? 503 : 400, e.what());
             }
-            return wire.json(200, Json{{"ownerId", owner_id}, {"books", std::move(arr)}}.dump());
         }
 
         if (path == "/v1/search/books/batch" && request.method == "POST") {
             const auto body = read_body(request, wire, 8 * 1024 * 1024);
             if (!body) return;
+            std::vector<SearchBookRecord> recs;
             try {
                 const Json root = Json::parse(*body);
                 if (!root.is_object() || !root.contains("books") || !root["books"].is_array()) {
                     return wire.error(400, "invalid_search_books_batch");
                 }
-                std::vector<SearchBookRecord> recs;
                 recs.reserve(root["books"].size());
                 for (const auto& bj : root["books"]) {
                     SearchBookRecord rec;
@@ -1397,10 +1430,14 @@ struct GatewayState {
                     }
                     recs.push_back(std::move(rec));
                 }
-                const auto res = addons.search_store->upsert_books_batch(owner_id, recs);
-                return wire.json(200, mutation_result_to_json(res).dump());
             } catch (...) {
                 return wire.error(400, "invalid_search_books_batch");
+            }
+            try {
+                const auto res = addons.search_store->upsert_books_batch(owner_id, recs);
+                return wire.json(200, mutation_result_to_json(res).dump());
+            } catch (const RuntimeError& e) {
+                return wire.error(is_search_storage_error(e.what()) ? 503 : 400, e.what());
             }
         }
 
@@ -1413,22 +1450,30 @@ struct GatewayState {
             if (request.method == "PUT") {
                 const auto body = read_body(request, wire, 8 * 1024 * 1024);
                 if (!body) return;
+                SearchBookRecord rec;
                 try {
                     const Json root = Json::parse(*body);
-                    SearchBookRecord rec;
                     if (!parse_book_record_json(root, rec)) return wire.error(400, "invalid_search_book");
                     if (rec.book_id.empty()) rec.book_id = std::string(book_id);
                     else if (rec.book_id != book_id) return wire.error(400, "book_id_mismatch");
-                    const auto res = addons.search_store->upsert_book(owner_id, rec);
-                    return wire.json(200, mutation_result_to_json(res).dump());
                 } catch (...) {
                     return wire.error(400, "invalid_search_book");
                 }
+                try {
+                    const auto res = addons.search_store->upsert_book(owner_id, rec);
+                    return wire.json(200, mutation_result_to_json(res).dump());
+                } catch (const RuntimeError& e) {
+                    return wire.error(is_search_storage_error(e.what()) ? 503 : 400, e.what());
+                }
             }
             if (request.method == "DELETE") {
-                const auto res = addons.search_store->remove_book(owner_id, book_id);
-                if (!res) return wire.error(404, "not_found");
-                return wire.json(200, mutation_result_to_json(*res).dump());
+                try {
+                    const auto res = addons.search_store->remove_book(owner_id, book_id);
+                    if (!res) return wire.error(404, "not_found");
+                    return wire.json(200, mutation_result_to_json(*res).dump());
+                } catch (const RuntimeError& e) {
+                    return wire.error(is_search_storage_error(e.what()) ? 503 : 400, e.what());
+                }
             }
             return wire.error(405, "method_not_allowed");
         }
@@ -1524,6 +1569,9 @@ struct GatewayState {
                         {"utf16End", h.utf16_end},
                         {"matchOffsetUtf16", h.match_offset_utf16},
                         {"matchLengthUtf16", h.match_length_utf16},
+                        {"snippetMatchOffsetUtf16", h.snippet_match_offset_utf16},
+                        {"snippetMatchLengthUtf16", h.snippet_match_length_utf16},
+                        {"snippetMatchTruncated", h.snippet_match_truncated},
                         {"cfi", h.cfi},
                         {"progression", h.progression},
                         {"snippet", h.snippet},
@@ -1547,7 +1595,7 @@ struct GatewayState {
                     {"hits", std::move(hits)},
                 }.dump());
             } catch (const RuntimeError& e) {
-                return wire.error(400, e.what());
+                return wire.error(is_search_storage_error(e.what()) ? 503 : 400, e.what());
             }
         }
         return wire.error(404, "not_found");
@@ -1559,6 +1607,12 @@ struct GatewayState {
         const auto qpos = request.path.find('?');
         const auto path = (qpos == std::string_view::npos) ? request.path : request.path.substr(0, qpos);
         const auto query = (qpos == std::string_view::npos) ? std::string_view{} : request.path.substr(qpos + 1);
+
+        try {
+            sync_search_annotations(owner_id, false);
+        } catch (const RuntimeError& e) {
+            return wire.error(is_search_storage_error(e.what()) ? 503 : 400, e.what());
+        }
 
         if (path == "/v1/annotations" && request.method == "GET") {
             std::string book_id, edition_id;
@@ -1582,10 +1636,14 @@ struct GatewayState {
                 if (amp == std::string_view::npos) break;
                 pos = amp + 1;
             }
-            const auto anns = addons.search_store->list_annotations(owner_id, book_id, edition_id, include_deleted);
-            Json arr = Json::array();
-            for (const auto& a : anns) arr.push_back(annotation_record_to_json(a));
-            return wire.json(200, Json{{"ownerId", owner_id}, {"annotations", std::move(arr)}}.dump());
+            try {
+                const auto anns = addons.search_store->list_annotations(owner_id, book_id, edition_id, include_deleted);
+                Json arr = Json::array();
+                for (const auto& a : anns) arr.push_back(annotation_record_to_json(a));
+                return wire.json(200, Json{{"ownerId", owner_id}, {"annotations", std::move(arr)}}.dump());
+            } catch (const RuntimeError& e) {
+                return wire.error(is_search_storage_error(e.what()) ? 503 : 400, e.what());
+            }
         }
 
         if (path == "/v1/annotations/export" && (request.method == "POST" || request.method == "GET")) {
@@ -1612,6 +1670,7 @@ struct GatewayState {
                     }
                     if (root.contains("annotationIds")) {
                         if (!root["annotationIds"].is_array()) return wire.error(400, "invalid_export_request");
+                        opts.has_annotation_id_filter = true;
                         for (const auto& id : root["annotationIds"]) {
                             if (!id.is_string()) return wire.error(400, "invalid_export_request");
                             opts.annotation_ids.push_back(id.get<std::string>());
@@ -1664,7 +1723,12 @@ struct GatewayState {
                 }
             }
 
-            const auto exported = addons.search_store->export_annotations(owner_id, opts);
+            AnnotationExportResult exported;
+            try {
+                exported = addons.search_store->export_annotations(owner_id, opts);
+            } catch (const RuntimeError& e) {
+                return wire.error(is_search_storage_error(e.what()) ? 503 : 400, e.what());
+            }
             std::string header = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
                                  "Content-Type: " + exported.content_type + "\r\n"
                                  "Content-Disposition: attachment; filename=\"annotations" + exported.suggested_extension + "\"\r\n"
@@ -1687,23 +1751,31 @@ struct GatewayState {
             if (request.method == "PUT") {
                 const auto body = read_body(request, wire, 512 * 1024);
                 if (!body) return;
+                AnnotationRecord rec;
                 try {
                     const Json root = Json::parse(*body);
-                    AnnotationRecord rec;
                     if (!parse_annotation_record_json(root, rec)) return wire.error(400, "invalid_annotation");
                     if (rec.id.empty()) rec.id = std::string(ann_id);
                     else if (rec.id != ann_id) return wire.error(400, "annotation_id_mismatch");
                     if (!valid_search_book_id(rec.book_id)) return wire.error(400, "invalid_book_id");
-                    const auto res = addons.search_store->upsert_annotation(owner_id, rec);
-                    return wire.json(200, mutation_result_to_json(res).dump());
                 } catch (...) {
                     return wire.error(400, "invalid_annotation");
                 }
+                try {
+                    const auto res = addons.search_store->upsert_annotation(owner_id, rec);
+                    return wire.json(200, mutation_result_to_json(res).dump());
+                } catch (const RuntimeError& e) {
+                    return wire.error(is_search_storage_error(e.what()) ? 503 : 400, e.what());
+                }
             }
             if (request.method == "DELETE") {
-                const auto res = addons.search_store->delete_annotation(owner_id, ann_id);
-                if (!res) return wire.error(404, "not_found");
-                return wire.json(200, mutation_result_to_json(*res).dump());
+                try {
+                    const auto res = addons.search_store->delete_annotation(owner_id, ann_id);
+                    if (!res) return wire.error(404, "not_found");
+                    return wire.json(200, mutation_result_to_json(*res).dump());
+                } catch (const RuntimeError& e) {
+                    return wire.error(is_search_storage_error(e.what()) ? 503 : 400, e.what());
+                }
             }
             return wire.error(405, "method_not_allowed");
         }
@@ -1874,6 +1946,9 @@ struct GatewayState {
             if (!body) return;
             const auto res = addons.sync_store->push_events(owner_id, *body);
             if (res.status != 200) return wire.error(res.status, res.error_code);
+            // #128: Propagate committed annotation upserts/deletes to owner search/export without
+            // failing an already-committed sync push on transient indexing/storage faults.
+            sync_search_annotations(owner_id, /*ignore_errors=*/true);
             return wire.json(200, res.body_json);
         }
         return wire.error(404, "not_found");

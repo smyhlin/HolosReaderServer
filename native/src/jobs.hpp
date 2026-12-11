@@ -32,7 +32,6 @@ inline constexpr std::array<std::string_view,3> artifact_names{
 inline constexpr std::array<std::string_view,3> opus_artifact_names{
     "chapter.ogg", "chapter.wav.idx", "chapter.wav.ready"
 };
-inline constexpr std::string_view timing_sidecar_name = "chapter.wav.timing.v1.json";
 inline constexpr const std::array<std::string_view,3>& artifact_names_for(bool ogg_opus) noexcept {
     return ogg_opus ? opus_artifact_names : artifact_names;
 }
@@ -55,47 +54,7 @@ inline std::string sha256_hex_string(std::string_view input) {
     unsigned size = 0;
     if (EVP_DigestFinal_ex(hash.get(), digest.data(), &size) != 1 || size != 32)
         throw std::runtime_error("artifact_hash");
-    constexpr std::string_view hex = "0123456789abcdef";
-    std::string out;
-    out.reserve(64);
-    for (unsigned i = 0; i < size; ++i) {
-        out.push_back(hex[digest[i] >> 4]);
-        out.push_back(hex[digest[i] & 15]);
-    }
-    return out;
-}
-
-inline std::string hex_digest(std::span<const unsigned char> bytes) {
-    constexpr std::string_view hex="0123456789abcdef";
-    std::string result;
-    result.reserve(2*bytes.size());
-    for (auto x:bytes) { result.push_back(hex[x >> 4]); result.push_back(hex[x & 15]); }
-    return result;
-}
-
-struct Artifact {
-    uint64_t bytes = 0;
-    std::string sha256;
-};
-
-inline Artifact measure_artifact(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(EVP_MD_CTX_new(),EVP_MD_CTX_free);
-    if (!file || !hash || EVP_DigestInit_ex(hash.get(),EVP_sha256(),nullptr)!=1)
-        throw std::runtime_error("artifact_hash");
-    std::array<char,64*1024> buffer;
-    Artifact artifact;
-    while (file.read(buffer.data(),buffer.size()) || file.gcount()) {
-        auto count=static_cast<size_t>(file.gcount());
-        if (EVP_DigestUpdate(hash.get(),buffer.data(),count)!=1) throw std::runtime_error("artifact_hash");
-        artifact.bytes+=count;
-    }
-    std::array<unsigned char,EVP_MAX_MD_SIZE> digest;
-    unsigned size=0;
-    if (file.bad() || !file.eof() || EVP_DigestFinal_ex(hash.get(),digest.data(),&size)!=1 || size!=32)
-        throw std::runtime_error("artifact_hash");
-    artifact.sha256=hex_digest(std::span(digest).first(size));
-    return artifact;
+    return hex_digest(std::span(digest).first(size));
 }
 
 struct Chapter {
@@ -426,13 +385,10 @@ private:
                 }
                 if (rendered == chapter.blocks.size() && !job->cancel) {
                     failure = "artifact_publish_failed";
-                    writer.publish();
+                    timing_artifact = writer.publish();
                     const auto& names = artifact_names_for(job->ogg_opus);
                     for (size_t i=0;i<names.size();++i)
                         artifacts[i]=measure_artifact(path / names[i]);
-                    if (std::filesystem::exists(path / timing_sidecar_name)) {
-                        timing_artifact = measure_artifact(path / timing_sidecar_name);
-                    }
                     ok=true;
                 }
             } catch (const ChapterLimitError&) {

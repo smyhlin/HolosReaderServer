@@ -38,6 +38,11 @@ inline constexpr std::uint8_t kLiveFrameAudio = 0x01;
 inline constexpr std::uint8_t kLiveFrameTimingSpan = 0x02;
 inline constexpr std::uint8_t kLiveFrameTimingEnd = 0x03;
 
+// Shared offline timing sidecar envelope (#124): bounded to match Reader's 2 MiB download cap
+// and stay safely below Reader's BoundedJson 200,000-value structural budget.
+inline constexpr std::size_t kOfflineTimingMaxSidecarBytes = 2u * 1024u * 1024u;
+inline constexpr std::size_t kOfflineTimingMaxJsonValues = 190000;
+
 struct TimingCapability {
     int version = 1;
     TimingGranularity granularity = TimingGranularity::block;
@@ -45,6 +50,8 @@ struct TimingCapability {
     std::string text_units = "utf16_original";
     std::string sidecar_artifact; // non-empty for offline Save Audio descriptors
     std::string wire_format;      // non-empty for live Play framed timing descriptors
+    std::size_t max_sidecar_bytes = 0;
+    std::size_t max_sidecar_json_values = 0;
 };
 
 inline nlohmann::json to_json(const TimingCapability& cap) {
@@ -56,6 +63,12 @@ inline nlohmann::json to_json(const TimingCapability& cap) {
     };
     if (!cap.sidecar_artifact.empty()) {
         out["sidecar"] = cap.sidecar_artifact;
+        if (cap.max_sidecar_bytes > 0) {
+            out["maxSidecarBytes"] = cap.max_sidecar_bytes;
+        }
+        if (cap.max_sidecar_json_values > 0) {
+            out["maxSidecarJsonValues"] = cap.max_sidecar_json_values;
+        }
     }
     if (!cap.wire_format.empty()) {
         out["wireFormat"] = cap.wire_format;
@@ -74,6 +87,8 @@ inline TimingCapability default_timing_capability(
     cap.granularity = (is_live && live_wire_format.empty()) ? TimingGranularity::block : granularity;
     if (!is_live) {
         cap.sidecar_artifact = "chapter.wav.timing.v1.json";
+        cap.max_sidecar_bytes = kOfflineTimingMaxSidecarBytes;
+        cap.max_sidecar_json_values = kOfflineTimingMaxJsonValues;
     } else if (!live_wire_format.empty()) {
         cap.wire_format = std::string(live_wire_format);
     }
@@ -142,25 +157,29 @@ struct ChapterTimingSidecar {
     std::vector<BlockTiming> blocks;
 };
 
+inline nlohmann::json block_timing_to_json(const BlockTiming& blk) {
+    nlohmann::json spans = nlohmann::json::array();
+    for (const auto& sp : blk.spans) {
+        spans.push_back({
+            {"utf16Start", sp.utf16_start},
+            {"utf16End", sp.utf16_end},
+            {"startFrame", sp.start_frame},
+            {"endFrame", sp.end_frame},
+        });
+    }
+    return nlohmann::json{
+        {"blockId", blk.block_id},
+        {"granularity", to_string(blk.granularity)},
+        {"startFrame", blk.start_frame},
+        {"speechFrames", blk.speech_frames},
+        {"spans", std::move(spans)},
+    };
+}
+
 inline nlohmann::json to_json(const ChapterTimingSidecar& sidecar) {
     nlohmann::json blocks = nlohmann::json::array();
     for (const auto& blk : sidecar.blocks) {
-        nlohmann::json spans = nlohmann::json::array();
-        for (const auto& sp : blk.spans) {
-            spans.push_back({
-                {"utf16Start", sp.utf16_start},
-                {"utf16End", sp.utf16_end},
-                {"startFrame", sp.start_frame},
-                {"endFrame", sp.end_frame},
-            });
-        }
-        blocks.push_back({
-            {"blockId", blk.block_id},
-            {"granularity", to_string(blk.granularity)},
-            {"startFrame", blk.start_frame},
-            {"speechFrames", blk.speech_frames},
-            {"spans", std::move(spans)},
-        });
+        blocks.push_back(block_timing_to_json(blk));
     }
     nlohmann::json out{
         {"version", sidecar.version},
@@ -171,6 +190,72 @@ inline nlohmann::json to_json(const ChapterTimingSidecar& sidecar) {
         {"textUnits", sidecar.text_units.empty() ? "utf16_original" : sidecar.text_units},
         {"blocks", std::move(blocks)},
     };
+    return out;
+}
+
+inline std::size_t count_chapter_timing_json_values(const ChapterTimingSidecar& sidecar) noexcept {
+    std::size_t values = 8;
+    for (const auto& blk : sidecar.blocks) {
+        values += 6 + blk.spans.size() * 5;
+    }
+    return values;
+}
+
+// Serializes a ChapterTimingSidecar strictly within max_bytes and max_values (#124).
+// If the full sentence-level payload exceeds either limit, preserves verified sentence spans
+// for leading blocks within budget and downgrades remaining blocks to explicit block-level
+// fallback (granularity="block", spans=[]). Returns std::nullopt if even block-level headers
+// exceed the budget.
+inline std::optional<std::string> serialize_bounded_chapter_timing_json(
+    const ChapterTimingSidecar& sidecar,
+    std::size_t max_bytes = kOfflineTimingMaxSidecarBytes,
+    std::size_t max_values = kOfflineTimingMaxJsonValues) {
+    std::string full = to_json(sidecar).dump();
+    if (full.size() <= max_bytes && count_chapter_timing_json_values(sidecar) <= max_values) {
+        return full;
+    }
+
+    ChapterTimingSidecar compacted;
+    compacted.version = sidecar.version;
+    compacted.generation = sidecar.generation;
+    compacted.sample_rate = sidecar.sample_rate;
+    compacted.data_bytes = sidecar.data_bytes;
+    compacted.block_count = sidecar.block_count;
+    compacted.text_units = sidecar.text_units;
+    compacted.blocks.reserve(sidecar.blocks.size());
+    for (const auto& blk : sidecar.blocks) {
+        BlockTiming fallback;
+        fallback.block_id = blk.block_id;
+        fallback.granularity = TimingGranularity::block;
+        fallback.start_frame = blk.start_frame;
+        fallback.speech_frames = blk.speech_frames;
+        compacted.blocks.push_back(std::move(fallback));
+    }
+
+    std::size_t cur_bytes = to_json(compacted).dump().size();
+    std::size_t cur_values = count_chapter_timing_json_values(compacted);
+    if (cur_bytes > max_bytes || cur_values > max_values) {
+        return std::nullopt;
+    }
+
+    for (std::size_t i = 0; i < sidecar.blocks.size(); ++i) {
+        const auto& src = sidecar.blocks[i];
+        if (src.granularity == TimingGranularity::block || src.spans.empty()) continue;
+        const std::size_t base_blk_bytes = block_timing_to_json(compacted.blocks[i]).dump().size();
+        const std::size_t full_blk_bytes = block_timing_to_json(src).dump().size();
+        const std::size_t delta_bytes = full_blk_bytes > base_blk_bytes ? (full_blk_bytes - base_blk_bytes) : 0;
+        const std::size_t delta_values = src.spans.size() * 5;
+        if (cur_bytes + delta_bytes <= max_bytes && cur_values + delta_values <= max_values) {
+            compacted.blocks[i] = src;
+            cur_bytes += delta_bytes;
+            cur_values += delta_values;
+        }
+    }
+
+    std::string out = to_json(compacted).dump();
+    if (out.size() > max_bytes || count_chapter_timing_json_values(compacted) > max_values) {
+        return std::nullopt;
+    }
     return out;
 }
 

@@ -163,6 +163,8 @@ int main() {
         const auto sent_cap = to_json(default_timing_capability(false, TimingGranularity::sentence));
         assert(sent_cap.at("granularity") == "sentence");
         assert(sent_cap.at("sidecar") == "chapter.wav.timing.v1.json");
+        assert(sent_cap.at("maxSidecarBytes") == kOfflineTimingMaxSidecarBytes);
+        assert(sent_cap.at("maxSidecarJsonValues") == kOfflineTimingMaxJsonValues);
         const auto live_cap_still_block = to_json(default_timing_capability(true, TimingGranularity::sentence));
         assert(live_cap_still_block.at("granularity") == "block");
         assert(!live_cap_still_block.contains("sidecar"));
@@ -195,6 +197,50 @@ int main() {
         const auto val = validate_chapter_timing(*reparsed, out.generation, 48000, 240000, exp);
         assert(val.has_value());
         assert(val->blocks[0].granularity == TimingGranularity::sentence);
+    }
+
+    // 8. Bounded sidecar serialization within 2 MiB and 190k JSON values (#124)
+    {
+        ChapterTimingSidecar dense;
+        dense.version = 1;
+        dense.generation = "0123456789abcdef0123456789abcdef01234567";
+        dense.sample_rate = 24000;
+        dense.block_count = 1024;
+        dense.text_units = "utf16_prepared";
+        std::vector<ExpectedBlockTiming> exp;
+        exp.reserve(1024);
+        std::uint64_t cursor = 0;
+        for (int b = 0; b < 1024; ++b) {
+            BlockTiming blk;
+            blk.block_id = b + 1;
+            blk.granularity = TimingGranularity::sentence;
+            blk.start_frame = cursor;
+            blk.speech_frames = 36 * 10;
+            for (int s = 0; s < 36; ++s) {
+                const std::size_t u0 = static_cast<std::size_t>(s) * 10;
+                const std::uint64_t f0 = static_cast<std::uint64_t>(s) * 10;
+                blk.spans.push_back(TimedSpan{u0, u0 + 8, f0, f0 + 10});
+            }
+            dense.blocks.push_back(std::move(blk));
+            exp.push_back({b + 1, cursor, 36 * 10, 400});
+            cursor += 36 * 10 + 6240;
+        }
+        dense.data_bytes = cursor * 2;
+        const auto uncompacted = to_json(dense).dump();
+        assert(uncompacted.size() > kOfflineTimingMaxSidecarBytes);
+
+        const auto bounded = serialize_bounded_chapter_timing_json(dense);
+        assert(bounded.has_value());
+        assert(bounded->size() <= kOfflineTimingMaxSidecarBytes);
+        const auto parsed = parse_chapter_timing_json(*bounded);
+        assert(parsed.has_value());
+        assert(count_chapter_timing_json_values(*parsed) <= kOfflineTimingMaxJsonValues);
+        const auto validated = validate_chapter_timing(*parsed, dense.generation, 24000, dense.data_bytes, exp);
+        assert(validated.has_value());
+        assert(validated->blocks.front().granularity == TimingGranularity::sentence);
+        assert(validated->blocks.front().spans.size() == 36);
+        assert(validated->blocks.back().granularity == TimingGranularity::block);
+        assert(validated->blocks.back().spans.empty());
     }
 
     std::cout << "timing_contract_test passed\n";

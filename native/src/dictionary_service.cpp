@@ -1,8 +1,11 @@
 #include "holos/dictionary_service.hpp"
 #include "holos/runtime.hpp"
 
+#include "json.hpp"
+
 #include <openssl/sha.h>
 #include <unicode/locid.h>
+#include <unicode/normalizer2.h>
 #include <unicode/uchar.h>
 #include <unicode/unistr.h>
 
@@ -75,8 +78,16 @@ icu::UnicodeString utf8_to_unicode(std::string_view sv) {
     return icu::UnicodeString::fromUTF8(icu::StringPiece(sv.data(), static_cast<int32_t>(sv.size())));
 }
 
+icu::UnicodeString compose_nfc(const icu::UnicodeString& input) {
+    UErrorCode err = U_ZERO_ERROR;
+    const icu::Normalizer2* nfc = icu::Normalizer2::getNFCInstance(err);
+    if (U_FAILURE(err) || !nfc) return input;
+    icu::UnicodeString out = nfc->normalize(input, err);
+    return U_SUCCESS(err) ? out : input;
+}
+
 bool has_combining_acute(std::string_view s) {
-    const icu::UnicodeString us = utf8_to_unicode(s);
+    const icu::UnicodeString us = compose_nfc(utf8_to_unicode(s));
     for (int32_t i = 0; i < us.length();) {
         const UChar32 cp = us.char32At(i);
         if (cp == static_cast<UChar32>(kCombiningAcute)) return true;
@@ -86,10 +97,11 @@ bool has_combining_acute(std::string_view s) {
 }
 
 std::string lowercase_preserving_stress(std::string_view raw) {
-    // S99: Strip surrounding quotes/punctuation while preserving explicit combining acute stress (U+0301).
+    // S99/S120: Compose canonical Unicode and strip surrounding punctuation while preserving combining acute stress (U+0301).
     std::string norm_apos = DictionaryService::normalize_apostrophes(trim_ascii(raw));
-    icu::UnicodeString us = utf8_to_unicode(norm_apos);
+    icu::UnicodeString us = compose_nfc(utf8_to_unicode(norm_apos));
     us.toLower(icu::Locale::getRoot());
+    us = compose_nfc(us);
     int32_t start = 0;
     while (start < us.length()) {
         const UChar32 cp = us.char32At(start);
@@ -100,7 +112,7 @@ std::string lowercase_preserving_stress(std::string_view raw) {
     while (end > start) {
         const UChar32 cp = us.char32At(end - 1);
         const int32_t cp_len = U16_LENGTH(cp);
-        if (u_isalpha(cp) || cp == static_cast<UChar32>(kCombiningAcute)) break;
+        if (u_isalpha(cp) || u_charType(cp) == U_NON_SPACING_MARK) break;
         end -= cp_len;
     }
     icu::UnicodeString trimmed;
@@ -382,9 +394,19 @@ std::string DictionaryService::strip_stress_marks(std::string_view raw) {
 }
 
 std::string DictionaryService::normalize_for_lookup(std::string_view raw) {
-    const std::string stripped = strip_stress_marks(normalize_apostrophes(raw));
-    icu::UnicodeString us = utf8_to_unicode(stripped);
-    us.toLower(icu::Locale::getRoot());
+    // S120: Compose canonical Unicode first so decomposed sequences like і+U+0308 (-> ї),
+    // и+U+0306 (-> й), and o+U+0308 (-> ö) match precomposed pack keys and preserve
+    // lexical diacritics while stripping combining acute stress marks (U+0301).
+    const std::string norm_apos = normalize_apostrophes(raw);
+    icu::UnicodeString composed = compose_nfc(utf8_to_unicode(norm_apos));
+    icu::UnicodeString unstressed;
+    for (int32_t i = 0; i < composed.length();) {
+        const UChar32 cp = composed.char32At(i);
+        if (cp != static_cast<UChar32>(kCombiningAcute)) unstressed.append(cp);
+        i += U16_LENGTH(cp);
+    }
+    unstressed.toLower(icu::Locale::getRoot());
+    icu::UnicodeString us = compose_nfc(unstressed);
 
     std::vector<UChar32> cps;
     for (int32_t i = 0; i < us.length();) {
@@ -578,10 +600,8 @@ void DictionaryService::load_pack_file(const std::filesystem::path& file_path, s
     pack.info.attribution = headers.count("attribution") ? headers["attribution"] : "";
     pack.info.version = headers.count("version") && !headers["version"].empty() ? headers["version"] : "1.0";
     pack.info.local_only = true;
-    pack.info.modes = (pack.info.source_lang != pack.info.target_lang)
-        ? std::vector<std::string>{"lookup", "translate"}
-        : std::vector<std::string>{"lookup"};
 
+    bool has_translations = false;
     for (const auto& cols : rows) {
         const std::string raw_headword = trim_ascii(cols[0]);
         const std::string stressed = (cols.size() > 1 && !trim_ascii(cols[1]).empty())
@@ -592,6 +612,8 @@ void DictionaryService::load_pack_file(const std::filesystem::path& file_path, s
         const std::string ex = cols.size() > 5 ? trim_ascii(cols[5]) : "";
         const std::string norm_lemma = normalize_for_lookup(raw_headword);
         if (norm_lemma.empty()) continue;
+
+        if (!trans.empty()) has_translations = true;
 
         DictionaryEntry entry;
         entry.headword = raw_headword;
@@ -611,16 +633,22 @@ void DictionaryService::load_pack_file(const std::filesystem::path& file_path, s
         ++pack.info.entry_count;
     }
 
+    pack.info.modes = (pack.info.source_lang != pack.info.target_lang && has_translations)
+        ? std::vector<std::string>{"lookup", "translate"}
+        : std::vector<std::string>{"lookup"};
+
     if (pack.info.entry_count > 0) {
         packs_.push_back(std::move(pack));
     }
 }
 
 void DictionaryService::rebuild_metadata(const std::string& digest_input) {
+    modes_.clear();
     sources_.clear();
     language_pairs_.clear();
     source_id_.clear();
 
+    bool any_translate = false;
     std::map<std::pair<std::string, std::string>, std::set<std::string>> pair_modes;
     for (std::size_t i = 0; i < packs_.size(); ++i) {
         const auto& info = packs_[i].info;
@@ -629,13 +657,18 @@ void DictionaryService::rebuild_metadata(const std::string& digest_input) {
         source_id_ += info.id;
 
         auto& direct = pair_modes[{info.source_lang, info.target_lang}];
-        direct.insert("lookup");
+        for (const auto& m : info.modes) {
+            direct.insert(m);
+            if (m == "translate") any_translate = true;
+        }
         if (info.source_lang != info.target_lang) {
-            direct.insert("translate");
             // Same-source packs also support monolingual lookup (e.g. uk -> uk).
             pair_modes[{info.source_lang, info.source_lang}].insert("lookup");
         }
     }
+
+    modes_.push_back("lookup");
+    if (any_translate) modes_.push_back("translate");
 
     for (const auto& [pair, modes] : pair_modes) {
         language_pairs_.push_back({
@@ -675,10 +708,13 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
     resp.context_used = false;
 
     // Select matching packs for (src, tgt, mode)
+    auto pack_supports_mode = [](const DictionarySourceInfo& info, std::string_view m) {
+        return std::find(info.modes.begin(), info.modes.end(), m) != info.modes.end();
+    };
     std::vector<const Pack*> matching_packs;
     for (const auto& pack : packs_) {
         if (pack.info.source_lang == src && pack.info.target_lang == tgt) {
-            if (mode == "translate" && src == tgt) continue;
+            if (mode == "translate" && (src == tgt || !pack_supports_mode(pack.info, "translate"))) continue;
             matching_packs.push_back(&pack);
         }
     }
@@ -801,7 +837,65 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
         resp.status = (matched.size() > 1 || distinct_lemmas.size() > 1) ? "ambiguous" : "found";
     }
 
-    resp.entries = std::move(matched);
+    resp.total_matches = matched.size();
+
+    // S121: Bound returned entries and serialized payload size to stay safely within
+    // Reader's BoundedJson structural limit and wire byte budget while preserving ranking.
+    using Json = nlohmann::json;
+    const std::size_t entry_limit = request.limit
+        ? std::min(*request.limit, max_dictionary_result_entries)
+        : max_dictionary_result_entries;
+    const std::size_t start_idx = std::min(request.offset, matched.size());
+
+    // Measure serialized envelope overhead (plus generous headroom for gateway owner_scope).
+    const std::size_t envelope_bytes = Json{
+        {"mode", resp.mode},
+        {"status", resp.status},
+        {"query", resp.query},
+        {"normalized_query", resp.normalized_query},
+        {"source_lang", resp.source_lang},
+        {"target_lang", resp.target_lang},
+        {"source_id", resp.source_id},
+        {"source_version", resp.source_version},
+        {"external_transfer", resp.external_transfer},
+        {"privacy_policy", resp.privacy_policy},
+        {"context_used", resp.context_used},
+        {"owner_scope", std::string(128, 'x')},
+        {"translation", resp.translation},
+        {"total_matches", resp.total_matches},
+        {"returned_matches", resp.total_matches},
+        {"truncated", true},
+        {"entries", Json::array()},
+    }.dump().size();
+
+    std::size_t used_bytes = envelope_bytes;
+    std::vector<DictionaryEntry> bounded;
+    for (std::size_t idx = start_idx; idx < matched.size() && bounded.size() < entry_limit; ++idx) {
+        const auto& e = matched[idx];
+        const std::size_t entry_bytes = Json{
+            {"headword", e.headword},
+            {"stressed", e.stressed},
+            {"lemma", e.lemma},
+            {"pos", e.pos},
+            {"definition", e.definition},
+            {"translation", e.translation},
+            {"example", e.example},
+            {"source_lang", e.source_lang},
+            {"target_lang", e.target_lang},
+            {"source_id", e.source_id},
+            {"source_name", e.source_name},
+            {"license", e.license},
+        }.dump().size() + (bounded.empty() ? 0 : 1);
+        if (!bounded.empty() && used_bytes + entry_bytes > max_dictionary_response_bytes) {
+            break;
+        }
+        used_bytes += entry_bytes;
+        bounded.push_back(std::move(matched[idx]));
+    }
+
+    resp.returned_matches = bounded.size();
+    resp.truncated = bounded.size() < resp.total_matches;
+    resp.entries = std::move(bounded);
     return resp;
 }
 

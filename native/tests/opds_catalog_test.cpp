@@ -824,7 +824,166 @@ int main() {
                     "cold and warm cover requests read only the target ZIP metadata and artwork");
         }
     }
+
+    // #125: Cold first-page render skips off-page cover payloads, handles oversized/corrupt covers,
+    // and preserves EPUB 2 cover selection and stale-edition rejection.
+    {
+        const auto covers_budget = temp_root / "cover-read-budget";
+        std::string large_cover = png_bytes;
+        large_cover.resize(787508, 'C');
+        std::string first_digest;
+        for (int i = 1; i <= 64; ++i) {
+            char fname[32];
+            char title[32];
+            std::snprintf(fname, sizeof(fname), "b%02d.epub", i);
+            std::snprintf(title, sizeof(title), "Cover Book %02d", i);
+            auto epub = make_epub(title, "", "", std::string("cov:") + std::to_string(i),
+                "art.png", "image/png", large_cover, (i % 2 == 1), 0);
+            write_bytes(covers_budget / fname, epub);
+            if (i == 1) first_digest = sha256_hex(epub);
+        }
+
+        const holos::OpdsCatalog cold_covers(covers_budget);
+        const auto before = logical_bytes_read();
+        const auto page1 = cold_covers.render_feed(1, 1);
+        const auto read = logical_bytes_read() - before;
+        // 64 off-page 787 KB covers would exceed 50 MB if read; cold 1-entry page must stay tiny.
+        require(read < 4 * 1024 * 1024, "#125 cold 1-entry page skips off-page cover payloads");
+        require(extract_between(page1, "/download?sha256=", "\"") == first_digest,
+                "#125 visible entry keeps exact acquisition digest");
+        const auto id1 = extract_between(page1, "urn:holos:opds:book:", "</id>");
+        const auto ed1 = extract_between(page1, "/cover?edition=", "\"");
+        require(holos::OpdsCatalog::valid_sha256_hex(ed1), "#125 visible entry advertises edition-pinned cover");
+        const auto cov1 = cold_covers.read_cover(id1, ed1);
+        require(cov1 && cov1->bytes == large_cover, "#125 visible entry fetches exact cover");
+
+        // EPUB 2 fallback, oversized cover exclusion, and corrupt cover handling.
+        const auto edge_covers = temp_root / "cover-edge-cases";
+        const std::string epub2_ok = make_epub("Epub2 Cover", "", "", "e2", "c2.png", "image/png", png_bytes, false);
+        write_bytes(edge_covers / "e2.epub", epub2_ok);
+
+        std::string oversized_cover = png_bytes;
+        oversized_cover.resize(holos::OpdsCatalog::kMaxCoverBytes + 1, 'X');
+        const std::string epub_oversized = make_epub("Oversized Cover", "", "", "e_big",
+            "big.png", "image/png", oversized_cover, true);
+        write_bytes(edge_covers / "big.epub", epub_oversized);
+
+        // Build an EPUB whose cover entry has valid ZIP central directory bounds but corrupt deflate bytes.
+        const std::string container =
+            "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+            "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+        const std::string opf =
+            "<?xml version=\"1.0\"?><package version=\"3.0\" xmlns=\"http://www.idpf.org/2007/opf\">"
+            "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Corrupt Cover</dc:title></metadata>"
+            "<manifest><item id=\"cov\" href=\"bad.png\" media-type=\"image/png\" properties=\"cover-image\"/></manifest>"
+            "<spine/></package>";
+        std::string corrupt_epub = make_zip({
+            {"mimetype", "application/epub+zip", false},
+            {"META-INF/container.xml", container, true},
+            {"OEBPS/content.opf", opf, true},
+            {"OEBPS/bad.png", "not-actually-deflate-payload-1234567890", true},
+        });
+        // Corrupt the stored payload bytes inside bad.png while keeping Central Directory intact.
+        const auto bad_pos = corrupt_epub.find("OEBPS/bad.png");
+        require(bad_pos != std::string::npos, "locate corrupt cover entry");
+        const auto payload_pos = bad_pos + std::string("OEBPS/bad.png").size();
+        corrupt_epub[payload_pos] ^= '\xff';
+        corrupt_epub[payload_pos + 1] ^= '\xff';
+        write_bytes(edge_covers / "corrupt.epub", corrupt_epub);
+
+        const holos::OpdsCatalog edge_cat(edge_covers);
+        const auto edge_feed = edge_cat.render_feed(1, 10);
+        require(edge_feed.find("Epub2 Cover") != std::string::npos, "EPUB 2 book listed");
+        const auto e2_pos = edge_feed.find("Epub2 Cover");
+        require(edge_feed.find("/cover?edition=", e2_pos) < edge_feed.find("</entry>", e2_pos),
+                "EPUB 2 cover link advertised");
+        const auto big_pos = edge_feed.find("Oversized Cover");
+        require(edge_feed.find("rel=\"http://opds-spec.org/image\"", big_pos) > edge_feed.find("</entry>", big_pos),
+                "oversized cover omitted from feed");
+        const auto cor_pos = edge_feed.find("Corrupt Cover");
+        require(edge_feed.find("rel=\"http://opds-spec.org/image\"", cor_pos) > edge_feed.find("</entry>", cor_pos),
+                "corrupt cover omitted from feed");
+        const auto cor_entry = edge_feed.rfind("<entry>", cor_pos);
+        require(cor_entry != std::string::npos, "locate corrupt entry start");
+        const auto cor_id = extract_between(edge_feed, "urn:holos:opds:book:", "</id>", cor_entry);
+        require(!edge_cat.read_cover(cor_id).has_value(), "corrupt cover route returns nullopt");
+    }
 #endif
+
+    // #127: Unchanged unpinned visits reuse the active revision slot so concurrent or repeated
+    // browses do not prematurely expire active pagination links, while real edits publish new revisions.
+    {
+        const auto rev_dir = temp_root / "revision-reuse";
+        for (int i = 1; i <= 21; ++i) {
+            char fname[32];
+            char title[32];
+            std::snprintf(fname, sizeof(fname), "book_%02d.epub", i);
+            std::snprintf(title, sizeof(title), "Rev Book %02d", i);
+            write_bytes(rev_dir / fname, make_epub(title, "", "", std::string("rev:") + std::to_string(i), "", "", ""));
+        }
+
+        holos::OpdsCatalog catalog(rev_dir);
+        const auto first = catalog.render_feed(1, 20);
+        const auto rev1 = extract_between(first, "&amp;rev=", "\"", first.find("rel=\"next\""));
+        require(rev1.size() == 16, "#127 initial rev present");
+
+        // 20 sequential unpinned visits without edits must all reuse rev1.
+        for (int i = 0; i < 20; ++i) {
+            const auto again = catalog.render_feed(1, 20);
+            const auto next_rev = extract_between(again, "&amp;rev=", "\"", again.find("rel=\"next\""));
+            require(next_rev == rev1, "#127 repeated unpinned visit reuses rev1");
+        }
+        // Concurrent first-page fetches must also share rev1.
+        std::vector<std::string> concurrent_revs(8);
+        std::vector<std::thread> workers;
+        for (std::size_t t = 0; t < concurrent_revs.size(); ++t) {
+            workers.emplace_back([&, t] {
+                const auto xml = catalog.render_feed(1, 20);
+                concurrent_revs[t] = extract_between(xml, "&amp;rev=", "\"", xml.find("rel=\"next\""));
+            });
+        }
+        for (auto& w : workers) w.join();
+        for (const auto& r : concurrent_revs) {
+            require(r == rev1, "#127 concurrent unpinned visits share rev1");
+        }
+
+        const auto p2_still_live = catalog.render_feed_revision(2, 20, rev1);
+        require(p2_still_live && p2_still_live->find("Rev Book 21") != std::string::npos,
+                "#127 original Next link stays live after >16 unchanged visits");
+
+        // Real catalog membership change must publish a distinct revision while preserving rev1's order.
+        write_bytes(rev_dir / "book_00.epub", make_epub("Rev Book 00", "", "", "rev:0", "", "", ""));
+        const auto after_add = catalog.render_feed(1, 20);
+        const auto rev2 = extract_between(after_add, "&amp;rev=", "\"", after_add.find("rel=\"next\""));
+        require(rev2 != rev1 && after_add.find("Rev Book 00") != std::string::npos,
+                "#127 real membership edit publishes a distinct rev2");
+        const auto p2_old = catalog.render_feed_revision(2, 20, rev1);
+        const auto p2_new = catalog.render_feed_revision(2, 20, rev2);
+        require(p2_old && p2_old->find("Rev Book 21") != std::string::npos &&
+                p2_old->find("Rev Book 20") == std::string::npos,
+                "#127 old rev1 keeps original page 2 membership");
+        require(p2_new && p2_new->find("Rev Book 20") != std::string::npos &&
+                p2_new->find("Rev Book 21") != std::string::npos,
+                "#127 new rev2 reflects shifted page 2 membership");
+
+        // Real in-place edition replacement also publishes a distinct revision.
+        write_bytes(rev_dir / ".book_01.tmp", make_epub("Rev Book 01 Updated", "", "", "rev:1b", "", "", ""));
+        std::filesystem::rename(rev_dir / ".book_01.tmp", rev_dir / "book_01.epub");
+        const auto after_edit = catalog.render_feed(1, 20);
+        const auto rev3 = extract_between(after_edit, "&amp;rev=", "\"", after_edit.find("rel=\"next\""));
+        require(rev3 != rev2 && rev3 != rev1 && after_edit.find("Rev Book 01 Updated") != std::string::npos,
+                "#127 real edition edit publishes rev3");
+
+        // Restart still invalidates prior revisions.
+        holos::OpdsCatalog restarted(rev_dir);
+        const auto post_restart = restarted.render_feed(1, 20);
+        const auto rev_restart = extract_between(post_restart, "&amp;rev=", "\"", post_restart.find("rel=\"next\""));
+        require(rev_restart != rev1 && rev_restart != rev2 && rev_restart != rev3,
+                "#127 restart mints a fresh revision");
+        require(!restarted.render_feed_revision(2, 20, rev1).has_value() &&
+                !restarted.render_feed_revision(2, 20, rev3).has_value(),
+                "#127 pre-restart revisions expire after restart");
+    }
 
     std::cout << "opds_catalog_contract: PASS\n";
     return 0;

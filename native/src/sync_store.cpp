@@ -4,6 +4,7 @@
 #include "holos/runtime.hpp"
 
 #include <nlohmann/json.hpp>
+#include <openssl/sha.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -140,6 +141,40 @@ std::optional<std::string> read_file_nofollow(
     return out;
 }
 
+Json read_segment_events(const std::filesystem::path& path, std::size_t max_bytes) {
+    const auto raw = read_file_nofollow(path, max_bytes);
+    if (!raw) throw RuntimeError("sync_store_corrupt_snapshot");
+    auto segment = Json::parse(*raw, nullptr, false);
+    if (!segment.is_object() || !segment.contains("events") || !segment["events"].is_array()) {
+        throw RuntimeError("sync_store_corrupt_snapshot");
+    }
+    return std::move(segment["events"]);
+}
+
+std::string event_sha256(const Json& event) {
+    const auto bytes = event.dump();
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), digest);
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string result(2 * SHA256_DIGEST_LENGTH, '\0');
+    for (std::size_t i = 0; i < SHA256_DIGEST_LENGTH; ++i) {
+        result[2 * i] = hex[digest[i] >> 4];
+        result[2 * i + 1] = hex[digest[i] & 0x0f];
+    }
+    return result;
+}
+
+std::uint64_t event_seq(const Json& event) {
+    return event.value("serverSeq", std::uint64_t{0});
+}
+
+template<class Events>
+const Json* find_event(const Events& events, std::uint64_t seq) {
+    const auto it = std::lower_bound(events.begin(), events.end(), seq,
+        [](const Json& event, std::uint64_t needle) { return event_seq(event) < needle; });
+    return it != events.end() && event_seq(*it) == seq ? &*it : nullptr;
+}
+
 bool valid_segment_filename(std::string_view name) noexcept {
     if (!name.starts_with("seg-") || !name.ends_with(".json")) return false;
     const auto inner = name.substr(4, name.size() - 9);
@@ -185,6 +220,8 @@ struct SyncStore::OwnerLog {
     std::unordered_map<std::string, Json> archived_applied_events;
     // Ordered immutable cold history segments under segments/
     std::vector<SegmentMeta> segments;
+    // Memoizes a checkpoint from the immutable committed events, not the best-effort generation marker.
+    SyncAnnotationCheckpoint annotation_checkpoint;
 };
 
 SyncStore::SyncStore(
@@ -519,13 +556,7 @@ SyncResponse SyncStore::pull_events(
             const auto seg_dir = owner_sync_dir(owner_id) / "segments";
             for (const auto& seg : log.segments) {
                 if (seg.last_seq <= since_seq) continue;
-                const auto seg_raw = read_file_nofollow(seg_dir / seg.file, max_snapshot_bytes_);
-                if (!seg_raw) throw RuntimeError("sync_store_corrupt_snapshot");
-                const auto seg_doc = Json::parse(*seg_raw, nullptr, false);
-                if (!seg_doc.is_object() || !seg_doc.contains("events") || !seg_doc["events"].is_array()) {
-                    throw RuntimeError("sync_store_corrupt_snapshot");
-                }
-                if (!append_events(seg_doc["events"])) break;
+                if (!append_events(read_segment_events(seg_dir / seg.file, max_snapshot_bytes_))) break;
             }
         }
         if (!has_more) {
@@ -747,17 +778,59 @@ SyncResponse SyncStore::push_events(std::string_view owner_id_sv, std::string_vi
     }
 }
 
-SyncAnnotationDelta SyncStore::snapshot_annotations_since(std::string_view owner_id_sv, std::uint64_t since_seq) {
+SyncAnnotationDelta SyncStore::snapshot_annotations_since(
+    std::string_view owner_id_sv,
+    const std::optional<SyncAnnotationCheckpoint>& checkpoint) {
     if (!valid_sync_owner_id(owner_id_sv)) {
         throw RuntimeError("invalid_owner_id");
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto& log = load_owner_locked(std::string(owner_id_sv));
+    const std::string owner_id(owner_id_sv);
+    auto& log = load_owner_locked(owner_id);
+    const auto hash_at = [&](std::uint64_t seq) -> std::string {
+        const auto seg = std::lower_bound(log.segments.begin(), log.segments.end(), seq,
+            [](const OwnerLog::SegmentMeta& segment, std::uint64_t needle) {
+                return segment.last_seq < needle;
+            });
+        if (seg != log.segments.end() && seq >= seg->first_seq) {
+            const auto events = read_segment_events(
+                owner_sync_dir(owner_id) / "segments" / seg->file, max_snapshot_bytes_);
+            if (const auto* event = find_event(events, seq)) return event_sha256(*event);
+        } else if (const auto* event = find_event(log.events, seq)) {
+            return event_sha256(*event);
+        }
+        return {};
+    };
+
     SyncAnnotationDelta delta;
-    delta.latest_seq = log.latest_seq;
-    if (log.latest_seq <= since_seq) {
-        return delta;
+    // Derive the anchor from committed history, including stores written before projections had anchors.
+    // Keep it cached while the owner log is open so normal reads don't reparse old segments.
+    if (log.annotation_checkpoint.seq != log.latest_seq) {
+        auto latest_hash = hash_at(log.latest_seq);
+        if (latest_hash.empty()) throw RuntimeError("sync_store_corrupt_snapshot");
+        // Verify the old cursor below before replacing a cached predecessor.
+        delta.checkpoint = {log.latest_seq, std::move(latest_hash)};
+    } else {
+        delta.checkpoint = log.annotation_checkpoint;
     }
+    delta.rebuild = !checkpoint || checkpoint->seq > log.latest_seq;
+    if (!delta.rebuild && checkpoint->seq != 0) {
+        const auto seq = checkpoint->seq;
+        if (seq == delta.checkpoint.seq) {
+            delta.rebuild = checkpoint->event_sha256 != delta.checkpoint.event_sha256;
+        } else if (seq == log.annotation_checkpoint.seq) {
+            delta.rebuild = checkpoint->event_sha256 != log.annotation_checkpoint.event_sha256;
+        } else {
+            const auto prior_hash = hash_at(seq);
+            delta.rebuild = prior_hash.empty() || checkpoint->event_sha256 != prior_hash;
+        }
+    }
+    if (log.annotation_checkpoint.seq != delta.checkpoint.seq) {
+        log.annotation_checkpoint = delta.checkpoint;
+    }
+
+    const auto since_seq = delta.rebuild ? std::uint64_t{0} : checkpoint->seq;
+    if (log.latest_seq == since_seq) return delta;
     for (const auto& [_, ent] : log.entities) {
         if (ent.value("entityType", std::string{}) != "annotation") continue;
         const auto last_seq = ent.value("lastServerSeq", std::uint64_t{0});

@@ -44,8 +44,14 @@ struct SyncAnnotationSnapshotItem {
     std::string payload_json;
 };
 
+struct SyncAnnotationCheckpoint {
+    std::uint64_t seq = 0;
+    std::string event_sha256;
+};
+
 struct SyncAnnotationDelta {
-    std::uint64_t latest_seq = 0;
+    SyncAnnotationCheckpoint checkpoint;
+    bool rebuild = false;
     std::vector<SyncAnnotationSnapshotItem> items;
 };
 
@@ -73,7 +79,10 @@ public:
         std::uint64_t since_seq,
         std::size_t limit = 100,
         std::size_t max_response_bytes = sync_max_pull_response_bytes);
-    SyncAnnotationDelta snapshot_annotations_since(std::string_view owner_id, std::uint64_t since_seq);
+    // Check continuity and take the corresponding incremental or full snapshot under the same lock.
+    SyncAnnotationDelta snapshot_annotations_since(
+        std::string_view owner_id,
+        const std::optional<SyncAnnotationCheckpoint>& checkpoint);
 
 private:
     struct OwnerLog;

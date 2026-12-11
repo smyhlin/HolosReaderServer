@@ -3,6 +3,7 @@
 #include "holos/narration_controls.hpp"
 #include "holos/owner_store.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -127,6 +128,8 @@ struct AudioAddonEngines {
     double warmup_ms = 0.0;
     std::uint64_t memory_budget_bytes = 0;
     std::function<MemorySnapshot()> memory_reader;
+    // Optional test clock override for Jobs retention/retry tests.
+    std::function<std::chrono::steady_clock::time_point()> jobs_clock;
 };
 
 class Gateway {

@@ -12,11 +12,13 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -626,6 +628,240 @@ void test_single_owner_compatibility_and_migration() {
     std::cout << "[PASS] single_owner_compatibility_and_migration\n";
 }
 
+void test_s132_capabilities_private_voice_snapshot_race() {
+    TempDir voice_dir;
+    TempDir cfg_dir;
+    const auto owners_file = cfg_dir.path / "owners.json";
+    Json doc{
+        {"version", 1},
+        {"owners", Json::array({
+            {{"id", "owner-a"}, {"displayName", "Alice"}, {"role", "owner"}, {"tokens", {token_a}}, {"maxPrivateVoices", 4}, {"maxActiveJobs", 3}},
+            {{"id", "owner-b"}, {"displayName", "Bob"}, {"role", "owner"}, {"tokens", {token_b}}, {"maxPrivateVoices", 4}, {"maxActiveJobs", 3}}
+        })}
+    };
+    write_file(owners_file, doc.dump(2));
+
+    auto live = std::make_shared<TaggedEngine>("holos-uk", "holos-fp32-speaker84-r4", 10);
+    auto alt_live = std::make_shared<TaggedEngine>("holos-uk-speaker43", "holos-fp32-speaker43-r4", 20);
+    auto off = std::make_shared<TaggedEngine>("holos-uk", "holos-fp32-speaker84-r4", 10);
+    auto alt_off = std::make_shared<TaggedEngine>("holos-uk-speaker43", "holos-fp32-speaker43-r4", 20);
+    holos::AdaptiveEngines adaptive;
+    adaptive.live.push_back(alt_live);
+    adaptive.offline.push_back(alt_off);
+
+    std::mutex barrier_mu;
+    std::condition_variable barrier_cv;
+    bool arm_barrier = false;
+    bool paused_in_factory = false;
+    bool release_barrier = false;
+    std::string barrier_voice_id;
+
+    holos::AudioAddonEngines addons;
+    addons.owners = holos::OwnerRegistry::from_file(owners_file);
+    addons.voice_enrollment = std::make_shared<holos::VoiceEnrollment>(voice_dir.path, synthetic_extractor);
+    addons.private_voice = [&](const holos::PrivateVoice& pv, bool offline, bool flash) -> std::shared_ptr<holos::Engine> {
+        if (flash) return {};
+        {
+            std::unique_lock lk(barrier_mu);
+            if (arm_barrier && !offline && (barrier_voice_id.empty() || pv.id == barrier_voice_id)) {
+                paused_in_factory = true;
+                arm_barrier = false;
+                barrier_cv.notify_all();
+                barrier_cv.wait(lk, [&] { return release_barrier; });
+            }
+        }
+        return std::make_shared<TaggedEngine>(pv.id, pv.recipe + "-fp32-r4", 210);
+    };
+
+    holos::Gateway gw("127.0.0.1", 0, "", live, off, std::move(adaptive), std::move(addons));
+    std::thread srv([&] { gw.serve(); });
+    const auto port = gw.port();
+    auto stop_srv = [&] {
+        {
+            std::lock_guard lk(barrier_mu);
+            release_barrier = true;
+            barrier_cv.notify_all();
+        }
+        gw.stop();
+        srv.join();
+    };
+
+    try {
+        auto has_voice = [](const Json& list, std::string_view id) {
+            for (const auto& entry : list) {
+                if (entry.at("voice") == id) return true;
+            }
+            return false;
+        };
+
+        const auto en_a1 = http_request(port, "PUT", "/v1/voice-enrollments/10101010101010101010101010101010",
+                                        token_a, make_synthetic_wav(0x11), "audio/wav");
+        require(en_a1.status == 200, "s132 enroll a1 200");
+        const auto vid_a1 = Json::parse(en_a1.body).at("id").get<std::string>();
+        const auto en_b1 = http_request(port, "PUT", "/v1/voice-enrollments/20202020202020202020202020202020",
+                                        token_b, make_synthetic_wav(0x22), "audio/wav");
+        require(en_b1.status == 200, "s132 enroll b1 200");
+        const auto vid_b1 = Json::parse(en_b1.body).at("id").get<std::string>();
+
+        const auto caps_before = Json::parse(
+            http_request(port, "GET", "/v1/capabilities", token_a, "", "application/json",
+                         "X-Holos-Voice-Enrollment: 1\r\n").body);
+        require(caps_before.at("voiceEnrollment").at("catalogGeneration") == 1, "s132 initial gen 1");
+        require(has_voice(caps_before.at("adaptiveVoices").at("live"), vid_a1) &&
+                has_voice(caps_before.at("adaptiveVoices").at("offline"), vid_a1),
+                "s132 initial live/offline contain vid_a1");
+
+        // 1. Deletion overlapping capabilities refresh.
+        {
+            std::lock_guard lk(barrier_mu);
+            arm_barrier = true;
+            paused_in_factory = false;
+            release_barrier = false;
+            barrier_voice_id = vid_a1;
+        }
+        HttpResponse overlapping_resp;
+        std::thread req_t([&] {
+            overlapping_resp = http_request(
+                port, "GET", "/v1/capabilities", token_a, "", "application/json",
+                "X-Holos-Voice-Enrollment: 1\r\n");
+        });
+        {
+            std::unique_lock lk(barrier_mu);
+            require(barrier_cv.wait_for(lk, std::chrono::seconds(5), [&] { return paused_in_factory; }),
+                    "s132 capabilities entered private_voice barrier");
+        }
+        const auto del_resp = http_request(port, "DELETE", "/v1/private-voices/" + vid_a1, token_a);
+        require(del_resp.status == 200, "s132 delete a1 during overlap 200");
+        {
+            std::lock_guard lk(barrier_mu);
+            release_barrier = true;
+            barrier_cv.notify_all();
+        }
+        req_t.join();
+        require(overlapping_resp.status == 200, "s132 overlapping capabilities 200");
+        const auto overlap_j = Json::parse(overlapping_resp.body);
+        require(overlap_j.at("voiceEnrollment").at("catalogGeneration") == 1,
+                "s132 overlapping deletion keeps generation 1 matching snapshot");
+        require(has_voice(overlap_j.at("adaptiveVoices").at("live"), vid_a1) &&
+                has_voice(overlap_j.at("adaptiveVoices").at("offline"), vid_a1),
+                "s132 overlapping deletion snapshot still includes vid_a1 consistently");
+
+        const auto caps_after_del = Json::parse(
+            http_request(port, "GET", "/v1/capabilities", token_a, "", "application/json",
+                         "X-Holos-Voice-Enrollment: 1\r\n").body);
+        require(caps_after_del.at("voiceEnrollment").at("catalogGeneration") == 2, "s132 post-delete gen 2");
+        require(!has_voice(caps_after_del.at("adaptiveVoices").at("live"), vid_a1) &&
+                !has_voice(caps_after_del.at("adaptiveVoices").at("offline"), vid_a1),
+                "s132 post-delete catalogs omit vid_a1");
+
+        const auto caps_b = Json::parse(
+            http_request(port, "GET", "/v1/capabilities", token_b, "", "application/json",
+                         "X-Holos-Voice-Enrollment: 1\r\n").body);
+        require(caps_b.at("voiceEnrollment").at("catalogGeneration") == 1 &&
+                has_voice(caps_b.at("adaptiveVoices").at("live"), vid_b1),
+                "s132 owner-b isolated");
+
+        // 2. Inverse case: enrollment overlapping capabilities refresh.
+        const auto en_a2 = http_request(port, "PUT", "/v1/voice-enrollments/30303030303030303030303030303030",
+                                        token_a, make_synthetic_wav(0x33), "audio/wav");
+        require(en_a2.status == 200, "s132 enroll a2 200");
+        const auto vid_a2 = Json::parse(en_a2.body).at("id").get<std::string>();
+        std::string recipe_a2;
+        {
+            const auto c2 = Json::parse(
+                http_request(port, "GET", "/v1/capabilities", token_a, "", "application/json",
+                             "X-Holos-Voice-Enrollment: 1\r\n").body);
+            for (const auto& entry : c2.at("adaptiveVoices").at("offline")) {
+                if (entry.at("voice") == vid_a2) recipe_a2 = entry.at("recipe").get<std::string>();
+            }
+            require(!recipe_a2.empty(), "s132 found vid_a2 offline recipe");
+        }
+        {
+            std::lock_guard lk(barrier_mu);
+            arm_barrier = true;
+            paused_in_factory = false;
+            release_barrier = false;
+            barrier_voice_id = vid_a2;
+        }
+        HttpResponse overlap_enroll_resp;
+        std::thread req_en_t([&] {
+            overlap_enroll_resp = http_request(
+                port, "GET", "/v1/capabilities", token_a, "", "application/json",
+                "X-Holos-Voice-Enrollment: 1\r\n");
+        });
+        {
+            std::unique_lock lk(barrier_mu);
+            require(barrier_cv.wait_for(lk, std::chrono::seconds(5), [&] { return paused_in_factory; }),
+                    "s132 capabilities entered barrier before concurrent enroll");
+        }
+        const auto en_a3 = http_request(port, "PUT", "/v1/voice-enrollments/40404040404040404040404040404040",
+                                        token_a, make_synthetic_wav(0x44), "audio/wav");
+        require(en_a3.status == 200, "s132 enroll a3 during overlap 200");
+        const auto vid_a3 = Json::parse(en_a3.body).at("id").get<std::string>();
+        {
+            std::lock_guard lk(barrier_mu);
+            release_barrier = true;
+            barrier_cv.notify_all();
+        }
+        req_en_t.join();
+        require(overlap_enroll_resp.status == 200, "s132 overlap enroll capabilities 200");
+        const auto ov_en_j = Json::parse(overlap_enroll_resp.body);
+        require(ov_en_j.at("voiceEnrollment").at("catalogGeneration") == 3,
+                "s132 overlapping enroll keeps gen 3 matching snapshot without vid_a3");
+        require(has_voice(ov_en_j.at("adaptiveVoices").at("live"), vid_a2) &&
+                !has_voice(ov_en_j.at("adaptiveVoices").at("live"), vid_a3) &&
+                has_voice(ov_en_j.at("adaptiveVoices").at("offline"), vid_a2) &&
+                !has_voice(ov_en_j.at("adaptiveVoices").at("offline"), vid_a3),
+                "s132 overlapping enroll snapshot omits vid_a3 in both live and offline");
+
+        const auto caps_after_en = Json::parse(
+            http_request(port, "GET", "/v1/capabilities", token_a, "", "application/json",
+                         "X-Holos-Voice-Enrollment: 1\r\n").body);
+        require(caps_after_en.at("voiceEnrollment").at("catalogGeneration") == 4, "s132 post-enroll gen 4");
+        require(has_voice(caps_after_en.at("adaptiveVoices").at("live"), vid_a3) &&
+                has_voice(caps_after_en.at("adaptiveVoices").at("offline"), vid_a3),
+                "s132 post-enroll catalogs include vid_a3");
+
+        // 3. Admitted job before deletion still completes while post-delete Play rejects with 422.
+        const auto offline_cat_recipe = caps_after_en.at("adaptiveVoices").at("offlineRecipe").get<std::string>();
+        const std::string job_key = "55555555555555555555555555555555";
+        const std::string job_body = Json{
+            {"config", {{"recipe", offline_cat_recipe}, {"speed", 1.0}, {"textMode", "reader-prepared-v1"}, {"adaptiveVoiceVersion", 1}}},
+            {"chapters", Json::array({{
+                {"id", 1},
+                {"blocks", Json::array({{
+                    {"id", 1},
+                    {"segments", Json::array({{{"text", "Привіт"}, {"voice", vid_a2}, {"recipe", recipe_a2}}})}
+                }})}
+            }})}
+        }.dump();
+        require(http_request(port, "PUT", "/v1/jobs/" + job_key, token_a, job_body).status == 202,
+                "s132 submit pre-delete job 202");
+        require(http_request(port, "DELETE", "/v1/private-voices/" + vid_a2, token_a).status == 200,
+                "s132 delete a2 after job admission");
+        std::string job_state;
+        for (int i = 0; i < 100; ++i) {
+            const auto st = Json::parse(http_request(port, "GET", "/v1/jobs/" + job_key, token_a).body);
+            job_state = st.at("state").get<std::string>();
+            if (job_state == "ready" || job_state == "failed") break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        require(job_state == "ready", "s132 job admitted before deletion still finishes ready");
+        const auto post_del_play = http_request(
+            port, "POST", "/v1/synthesize", token_a,
+            Json{{"text", "Привіт"}, {"textMode", "reader-prepared-v1"}, {"adaptiveVoiceVersion", 1},
+                 {"voice", vid_a2}, {"recipe", recipe_a2}}.dump());
+        require(post_del_play.status == 422 &&
+                post_del_play.body.find("private_voice_unavailable") != std::string::npos,
+                "s132 post-delete Play rejects unavailable voice");
+        std::cout << "[PASS] s132_capabilities_private_voice_snapshot_race\n";
+    } catch (...) {
+        stop_srv();
+        throw;
+    }
+    stop_srv();
+}
+
 } // namespace
 
 
@@ -699,6 +935,7 @@ int main() {
         test_redaction_helper();
         test_multi_owner_isolation_and_lifecycle();
         test_single_owner_compatibility_and_migration();
+        test_s132_capabilities_private_voice_snapshot_race();
         std::cout << "All owner_isolation_contract checks passed.\n";
         return 0;
     } catch (const std::exception& e) {

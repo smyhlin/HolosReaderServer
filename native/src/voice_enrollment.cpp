@@ -303,15 +303,7 @@ VoiceEnrollment::VoiceEnrollment(const std::filesystem::path& directory, Extract
 VoiceEnrollment::~VoiceEnrollment() = default;
 
 std::vector<PrivateVoice> VoiceEnrollment::list(std::string_view owner_id) const {
-    if (!valid_owner_id(owner_id)) return {};
-    std::lock_guard lock(state_->mutex);
-    const auto it = state_->owners.find(owner_id);
-    if (it == state_->owners.end()) return {};
-    std::vector<PrivateVoice> result;
-    for (const auto& [key, record] : it->second.records) {
-        if (record.voice.speaker) result.push_back(record.voice);
-    }
-    return result;
+    return snapshot(owner_id).voices;
 }
 
 std::uint64_t VoiceEnrollment::catalog_generation(std::string_view owner_id) const {
@@ -319,6 +311,19 @@ std::uint64_t VoiceEnrollment::catalog_generation(std::string_view owner_id) con
     std::lock_guard lock(state_->mutex);
     const auto it = state_->owners.find(owner_id);
     return it == state_->owners.end() ? 0 : it->second.generation;
+}
+
+PrivateVoiceCatalogSnapshot VoiceEnrollment::snapshot(std::string_view owner_id) const {
+    if (!valid_owner_id(owner_id)) return {};
+    std::lock_guard lock(state_->mutex);
+    const auto it = state_->owners.find(owner_id);
+    if (it == state_->owners.end()) return {};
+    PrivateVoiceCatalogSnapshot out;
+    out.catalog_generation = it->second.generation;
+    for (const auto& [key, record] : it->second.records) {
+        if (record.voice.speaker) out.voices.push_back(record.voice);
+    }
+    return out;
 }
 
 PrivateVoice VoiceEnrollment::enroll(std::string_view key, std::string_view fingerprint, std::string_view wav,

@@ -2430,21 +2430,22 @@ struct GatewayState {
             lock.unlock();
             return wire.error(404,"not_found");
         }
+        if (downloads.fetch_add(1) >= 2) {
+            downloads.fetch_sub(1);
+            lock.unlock();
+            if (timings) timings->record_download_rejected();
+            return wire.error(503, "downloads_busy", "Retry-After: 1\r\n");
+        }
+        struct ReleaseDownload {
+            std::atomic_size_t& counter;
+            ~ReleaseDownload() { counter.fetch_sub(1); }
+        } release{downloads};
         auto lease = jobs->admit_download(job);
         auto dir = lease.job()->dir / std::to_string(lease.job()->chapters[index].id);
         auto receipt = is_timing_sidecar
             ? *lease.job()->chapters[index].timing_artifact
             : lease.job()->chapters[index].artifacts[artifact - names.begin()];
         lock.unlock();
-        if (downloads.fetch_add(1)>=2) {
-            downloads.fetch_sub(1);
-            if (timings) timings->record_download_rejected();
-            return wire.error(503,"downloads_busy","Retry-After: 1\r\n");
-        }
-        struct ReleaseDownload {
-            std::atomic_size_t& counter;
-            ~ReleaseDownload() { counter.fetch_sub(1); }
-        } release{downloads};
         auto path = dir / name;
         std::ifstream file(path,std::ios::binary);
         if (!file) return wire.error(500,"artifact_unavailable");
@@ -3159,14 +3160,14 @@ struct GatewayState {
 #endif
             const auto [voice_opt_count,voice_opt]=request.header("x-holos-voice-enrollment");
             const bool enrollment=owners && addons.voice_enrollment && voice_opt_count==1 && voice_opt=="1";
-            const auto voices=enrollment ? enrolled_voices(caller.id) : std::vector<PrivateVoice>{};
-            const auto private_live=private_profiles(voices,false);
-            const auto private_offline=private_profiles(voices,true);
+            const auto voice_snapshot=enrollment ? addons.voice_enrollment->snapshot(caller.id) : PrivateVoiceCatalogSnapshot{};
+            const auto private_live=private_profiles(voice_snapshot.voices,false);
+            const auto private_offline=private_profiles(voice_snapshot.voices,true);
             if (enrollment) {
                 Json enrollment_doc{
                     {"version",1},
                     {"ownerScope", owners->multi_owner() ? "multi-owner-v1" : "deployment-owner-v1"},
-                    {"catalogGeneration", addons.voice_enrollment->catalog_generation(caller.id)},
+                    {"catalogGeneration", voice_snapshot.catalog_generation},
                     {"mediaType","audio/wav"},
                     {"encoding","pcm_s16le"},{"channels",1},{"maxBytes",voice_reference_max_bytes},
                     {"minSeconds",voice_reference_min_seconds},{"maxSeconds",voice_reference_max_seconds},
@@ -3793,7 +3794,7 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
                   default_owner_max_active_jobs,
                   state_->owners->owner_count() * default_owner_max_active_jobs))
             : default_owner_max_active_jobs;
-        state_->jobs = std::make_unique<Jobs>(std::move(offline), state_->timings, Jobs::ClockFn{}, max_total_jobs);
+        state_->jobs = std::make_unique<Jobs>(std::move(offline), state_->timings, std::move(state_->addons.jobs_clock), max_total_jobs);
     }
     Fd fd(::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     if (fd.get() < 0) throw std::system_error(errno, std::generic_category(), "socket setup failed");

@@ -182,6 +182,8 @@ if(BUILD_TESTING)
       --migraphx-enabled "$<BOOL:${HOLOS_ENABLE_MIGRAPHX}>")
     add_test(NAME gpu_qualification_placement_contract COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_qualification_placement_test.py")
+    add_test(NAME gpu_qualification_audio_parity_contract COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_qualification_audio_parity_test.py")
   endif()
 endif()
 # Optional, intentionally excluded from the gateway production build. Point at

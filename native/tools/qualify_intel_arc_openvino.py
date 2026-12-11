@@ -7,7 +7,7 @@ Captures:
 - Graph placement evidence & CPU-fallback node counts across all 4 HolosTTS stages
 - Model SHA-256 hashes (encoder, prosody, source, decoder_window, speaker-84)
 - Same-host CPU (ort-cpu) vs Intel Arc (ort-openvino-gpu) A/B cold/warm latency, RTF, Peak RSS
-- Output sanity & parity gate (samples, RMS, peak, clipping, bitwise determinism, delta_samples, rel_rms_diff)
+- Per-request audio parity against matched CPU runs (length, RMS, peak, maximum error), separate from bitwise determinism
 - Negative fail-fast controls (CPU/AUTO/HETERO device rejection -> rc=2)
 
 Never claims physical Intel Arc qualification without real GPU execution evidence.
@@ -26,7 +26,7 @@ from gpu_qualification_common import (
     benchmark_server_backend,
     clean_holos_env,
     collect_host_metadata,
-    compare_pcm16,
+    compare_pcm16_runs,
     evaluate_stage_placement_gate,
     probe_ort_graph_placement,
     run_cmd,
@@ -110,6 +110,8 @@ def main() -> int:
     parser.add_argument("--corpus-file", type=Path, default=None, help="Optional UTF-8 Ukrainian corpus file")
     parser.add_argument("--out", type=Path, required=True, help="Output JSON qualification report path")
     args = parser.parse_args()
+    if args.warm_runs < 0:
+        parser.error("--warm-runs must be nonnegative")
 
     corpus = args.corpus_file.read_text(encoding="utf-8").strip() if args.corpus_file else DEFAULT_UK_CORPUS
     host_meta = collect_host_metadata(args.server, args.ort_library, args.assets)
@@ -122,17 +124,17 @@ def main() -> int:
         {"device_type": args.openvino_device, "enable_dynamic_shapes": True},
     )
 
-    cpu_res, cpu_pcm = benchmark_server_backend(
+    cpu_res, cpu_pcm_runs = benchmark_server_backend(
         args.server, args.assets, args.ort_library,
         ["--backend", "ort-cpu"], corpus, threads=args.threads, warm_runs=args.warm_runs,
     )
-    gpu_res, gpu_pcm = benchmark_server_backend(
+    gpu_res, gpu_pcm_runs = benchmark_server_backend(
         args.server, args.assets, args.ort_library,
         ["--backend", "openvino-gpu", "--openvino-device", args.openvino_device],
         corpus, threads=args.threads, warm_runs=args.warm_runs,
     )
 
-    parity = compare_pcm16(cpu_pcm, gpu_pcm) if (cpu_pcm and gpu_pcm) else None
+    parity = compare_pcm16_runs(cpu_pcm_runs, gpu_pcm_runs, warm_runs=args.warm_runs)
     speedup = None
     if (
         cpu_res.get("status") == "PASS"
@@ -145,7 +147,7 @@ def main() -> int:
     placement_gate = evaluate_stage_placement_gate(graph_placement)
     all_stages_placed = placement_gate["all_stages_placed"]
     gpu_ok = gpu_res.get("status") == "PASS"
-    parity_ok = bool(parity and parity.get("parity_gate_pass"))
+    parity_ok = parity["parity_gate_pass"]
     neg_ok = all(c["pass"] for c in neg_controls)
 
     if gpu_ok and parity_ok and neg_ok and all_stages_placed:
@@ -156,7 +158,7 @@ def main() -> int:
         verdict = "HARDWARE_BLOCKED"
 
     report = {
-        "schema_version": 1,
+        "schema_version": 2,
         "vendor": "intel_arc",
         "provider": "ort-openvino-gpu",
         "target_device": args.openvino_device,

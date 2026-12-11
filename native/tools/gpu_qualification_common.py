@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -129,7 +130,25 @@ def pcm16_stats(pcm: bytes, sample_rate: int = 24000) -> dict[str, Any]:
     }
 
 
-def compare_pcm16(ref_pcm: bytes, cand_pcm: bytes) -> dict[str, Any]:
+def _pcm16_format_error(pcm: bytes | None) -> str | None:
+    if pcm is None:
+        return "missing_pcm"
+    if not pcm:
+        return "empty_pcm"
+    if len(pcm) % 2:
+        return "unaligned_pcm"
+    return None
+
+
+def compare_pcm16(ref_pcm: bytes | None, cand_pcm: bytes | None) -> dict[str, Any]:
+    errors = {
+        f"{backend}_pcm_error": error
+        for backend, pcm in (("cpu", ref_pcm), ("gpu", cand_pcm))
+        if (error := _pcm16_format_error(pcm)) is not None
+    }
+    if errors:
+        return {"parity_gate_pass": False, **errors}
+    assert ref_pcm is not None and cand_pcm is not None
     n_ref = len(ref_pcm) // 2
     n_cand = len(cand_pcm) // 2
     s_ref = struct.unpack(f"<{n_ref}h", ref_pcm)
@@ -143,8 +162,13 @@ def compare_pcm16(ref_pcm: bytes, cand_pcm: bytes) -> dict[str, Any]:
     cand_peak = max(abs(s) for s in s_cand) if n_cand else 0
     peak_delta_pct = round(100.0 * abs(ref_peak - cand_peak) / max(1, ref_peak), 3)
     delta_samples = n_cand - n_ref
+    if not ref_peak:
+        errors["cpu_pcm_error"] = "silent_pcm"
+    if not cand_peak:
+        errors["gpu_pcm_error"] = "silent_pcm"
     parity_pass = (
-        delta_samples == 0
+        not errors
+        and delta_samples == 0
         and rel_rms_diff_pct <= 2.5
         and max_abs_diff <= 1500
         and peak_delta_pct <= 1.5
@@ -153,8 +177,29 @@ def compare_pcm16(ref_pcm: bytes, cand_pcm: bytes) -> dict[str, Any]:
         "delta_samples": delta_samples,
         "peak_delta_pct": peak_delta_pct,
         "rel_rms_diff_pct": rel_rms_diff_pct,
+        **errors,
         "max_abs_diff": max_abs_diff,
         "parity_gate_pass": parity_pass,
+    }
+
+
+def compare_pcm16_runs(
+    cpu_runs: list[bytes | None], gpu_runs: list[bytes | None], *, warm_runs: int
+) -> dict[str, Any]:
+    runs = [
+        {
+            "run": idx,
+            "kind": "cold" if idx == 0 else "warm",
+            **compare_pcm16(
+                cpu_runs[idx] if idx < len(cpu_runs) else None,
+                gpu_runs[idx] if idx < len(gpu_runs) else None,
+            ),
+        }
+        for idx in range(1 + warm_runs)
+    ]
+    return {
+        "parity_gate_pass": all(run["parity_gate_pass"] for run in runs),
+        "runs": runs,
     }
 
 
@@ -359,8 +404,8 @@ def benchmark_server_backend(
     threads: int = 4,
     warm_runs: int = 3,
     memory_budget_mb: int = 4096,
-) -> tuple[dict[str, Any], bytes | None]:
-    """Run --probe + live loopback HTTP cold/warm synthesis + diagnostics for one backend."""
+) -> tuple[dict[str, Any], list[bytes | None]]:
+    """Run the backend probe and benchmark, returning metrics and PCM by request index."""
     probe_cmd = [
         str(server_bin),
         "--assets", str(assets_dir),
@@ -379,7 +424,7 @@ def benchmark_server_backend(
             "rc": probe_proc.returncode,
             "stderr": probe_proc.stderr.strip(),
             "stdout": probe_proc.stdout.strip(),
-        }, None
+        }, []
 
     probe_json = json.loads(probe_proc.stdout.strip())
     token = "holos-gpu-qual-ephemeral-token-0123456789"
@@ -412,7 +457,7 @@ def benchmark_server_backend(
             m = re.search(r"127\.0\.0\.1:(\d+)$", ready)
             if not m:
                 err = proc.stderr.read().strip() if proc.stderr else ""
-                return {"status": "FAILED", "stage": "server_start", "stdout": ready, "stderr": err}, None
+                return {"status": "FAILED", "stage": "server_start", "stdout": ready, "stderr": err}, []
             port = int(m.group(1))
             hdrs = {"Authorization": f"Bearer {token}"}
 
@@ -428,7 +473,7 @@ def benchmark_server_backend(
 
             payload = json.dumps({"text": corpus_text, "speed": 1.0}).encode()
             runs: list[dict[str, Any]] = []
-            first_pcm: bytes | None = None
+            pcm_runs: list[bytes | None] = []
             for idx in range(1 + warm_runs):
                 t0 = time.perf_counter()
                 ttfb_ms: float | None = None
@@ -439,27 +484,34 @@ def benchmark_server_backend(
                     headers={**hdrs, "Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=120) as resp:
-                    while True:
-                        buf = resp.read(4096)
-                        if not buf:
-                            break
-                        if ttfb_ms is None:
-                            ttfb_ms = (time.perf_counter() - t0) * 1000.0
-                        chunks.append(buf)
+                request_error = None
+                try:
+                    with urllib.request.urlopen(req, timeout=120) as resp:
+                        while buf := resp.read(4096):
+                            if ttfb_ms is None:
+                                ttfb_ms = (time.perf_counter() - t0) * 1000.0
+                            chunks.append(buf)
+                except (OSError, HTTPException) as exc:
+                    request_error = str(exc)
                 total_ms = (time.perf_counter() - t0) * 1000.0
-                pcm = b"".join(chunks)
-                if first_pcm is None:
-                    first_pcm = pcm
-                st = pcm16_stats(pcm)
-                runs.append({
+                pcm = b"".join(chunks) if request_error is None else None
+                pcm_runs.append(pcm)
+                run = {
                     "run": idx,
                     "kind": "cold" if idx == 0 else "warm",
                     "ttfb_ms": round(ttfb_ms or 0.0, 2),
                     "total_ms": round(total_ms, 2),
-                    "rtf": round((total_ms / 1000.0) / max(1e-6, st["duration_s"]), 4),
-                    **st,
-                })
+                    "rtf": None,
+                }
+                if error := _pcm16_format_error(pcm):
+                    run["pcm_error"] = error
+                    if request_error is not None:
+                        run["request_error"] = request_error
+                else:
+                    assert pcm is not None
+                    st = pcm16_stats(pcm)
+                    run.update(st, rtf=round((total_ms / 1000.0) / max(1e-6, st["duration_s"]), 4))
+                runs.append(run)
             peak_rss_kb = read_vmhwm_kb(proc.pid)
         finally:
             proc.terminate()
@@ -469,10 +521,10 @@ def benchmark_server_backend(
                 proc.kill()
                 proc.wait(timeout=5)
 
-    warm = runs[1:]
-    hashes = {r["sha256_prefix"] for r in runs}
+    warm = [run for run in runs if run["kind"] == "warm" and run["rtf"] is not None]
+    complete = all("pcm_error" not in run for run in runs)
     return {
-        "status": "PASS",
+        "status": "PASS" if complete else "FAILED",
         "probe": probe_json,
         "healthz": healthz,
         "capabilities_live": {
@@ -496,7 +548,7 @@ def benchmark_server_backend(
         "warm_median_ttfb_ms": round(statistics.median(r["ttfb_ms"] for r in warm), 2) if warm else None,
         "warm_median_total_ms": round(statistics.median(r["total_ms"] for r in warm), 2) if warm else None,
         "warm_median_rtf": round(statistics.median(r["rtf"] for r in warm), 4) if warm else None,
-        "bitwise_deterministic": len(hashes) == 1,
+        "bitwise_deterministic": complete and all(pcm == pcm_runs[0] for pcm in pcm_runs),
         "peak_rss_kb": peak_rss_kb,
         "runs": runs,
-    }, first_pcm
+    }, pcm_runs

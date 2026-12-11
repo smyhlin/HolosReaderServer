@@ -3,6 +3,7 @@
 #include "holos/voice_encoder.hpp"
 #include "holos/assets.hpp"
 #include "frontend.hpp"
+#include "speech_span.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <bit>
@@ -17,7 +18,7 @@
 namespace holos {
 namespace {
 constexpr int SAMPLE_RATE = 24000, STEP = 600, MAX_FRAMES = 1000, MAX_TOKENS = 512;
-constexpr int CHUNK = 40, CONTEXT = 20, MARGIN = SAMPLE_RATE/100, FADE = SAMPLE_RATE/200;
+constexpr int CHUNK = 40, CONTEXT = 20, MARGIN = (SAMPLE_RATE * 3) / 100, FADE = 160, TAIL_FADE = 72;
 static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float)==4);
 std::optional<char32_t> symbol(std::string_view text) {
     if(text.empty()) return std::nullopt;
@@ -48,9 +49,6 @@ I64 alignment(const I64& durations) {
     if(result.empty()) throw RuntimeError("empty_model_duration");
     return result;
 }
-template<typename T> std::vector<T> slice(const std::vector<T>& v,int a,int b) {
-    return {v.begin()+a,v.begin()+b};
-}
 std::vector<Tensor> run(Runtime& r,Stage s,const Inputs& inputs,
                         std::initializer_list<std::string_view> outputs) {
     auto result=r.infer(s,inputs,{outputs.begin(),outputs.size()});
@@ -73,12 +71,12 @@ struct SpeechModel::State {
     bool prepared_phrases=false;
 };
 SpeechModel::SpeechModel(const std::filesystem::path& assets,std::unique_ptr<Runtime> runtime,
-                         bool fixed_width,bool use_stress,bool load_adaptive,bool load_all)
+                         bool fixed_width,bool use_stress,bool load_adaptive,bool load_all,bool int8)
 :state_(std::make_unique<State>()) {
     state_->runtime=std::move(runtime);
     state_->fixed_width=fixed_width;
-    state_->prepared_phrases=load_all;
-    const auto manifest=checked_asset(assets,"holos_onnx.json");
+    state_->prepared_phrases=true;
+    const auto manifest=checked_holos_asset(assets,"holos_onnx.json",int8);
     const auto m=nlohmann::json::parse(manifest,nullptr,false);
     if(m.is_discarded()||m.at("format")!="holos-onnx"||m.at("format_version")!=2
        ||m.at("sample_rate")!=SAMPLE_RATE||m.at("samples_per_frame")!=STEP
@@ -115,19 +113,20 @@ SpeechModel::SpeechModel(const std::filesystem::path& assets,std::unique_ptr<Run
 SpeechModel::~SpeechModel()=default;
 
 void SpeechModel::render(std::string_view text,float speed,const Cancel& stop,const Emit& emit,bool prepared,HolosPreset preset,
-                         const SpeakerEmbedding* speaker) {
+                         const SpeakerEmbedding* speaker,const SpanEmit& span_emit) {
     render_float(text,speed,stop,[&](auto normalized) {
         std::vector<std::int16_t> pcm;
         pcm.reserve(normalized.size());
         for (float sample:normalized)
             pcm.push_back(static_cast<std::int16_t>(std::nearbyint(32767.0f*sample)));
         return emit(pcm);
-    },prepared,preset,speaker);
+    },prepared,preset,speaker,span_emit);
 }
 
 void SpeechModel::render_float(std::string_view text,float speed,const Cancel& stop,const FloatEmit& emit,
-                               bool prepared,HolosPreset preset,const SpeakerEmbedding* speaker) {
-    render_float_impl(text,speed,stop,emit,prepared,preset,true,speaker);
+                               bool prepared,HolosPreset preset,const SpeakerEmbedding* speaker,
+                               const SpanEmit& span_emit) {
+    render_float_impl(text,speed,stop,emit,prepared,preset,true,speaker,span_emit);
 }
 
 void SpeechModel::render_prepared_no_implicit_pause(std::string_view text,float speed,const Cancel& stop,
@@ -138,12 +137,12 @@ void SpeechModel::render_prepared_no_implicit_pause(std::string_view text,float 
         pcm.reserve(normalized.size());
         for(float x:normalized) pcm.push_back(static_cast<std::int16_t>(std::nearbyint(32767.0f*x)));
         return emit(pcm);
-    },true,preset,false,nullptr);
+    },true,preset,false,nullptr,{});
 }
 
 void SpeechModel::render_float_impl(std::string_view text,float speed,const Cancel& stop,const FloatEmit& emit,
                                     bool prepared,HolosPreset preset,bool implicit_pauses,
-                                    const SpeakerEmbedding* speaker) {
+                                    const SpeakerEmbedding* speaker,const SpanEmit& span_emit) {
     if(!std::isfinite(speed) || speed<0.5f || speed>2.5f)
         throw RuntimeError("invalid_speed");
     auto& state=*state_;
@@ -153,28 +152,32 @@ void SpeechModel::render_float_impl(std::string_view text,float speed,const Canc
     if (!speaker && selected==state.voices.end()) throw RuntimeError("voice_not_loaded");
     const auto& voice=speaker ? speaker->tensor_ : selected->second;
     bool emitted=false;
-    const bool long_phrases=prepared && state.prepared_phrases;
+    const bool long_phrases=prepared;
     const auto limit=long_phrases
         ? static_cast<std::size_t>(std::clamp(static_cast<int>(180.f*std::clamp(speed,.6f,1.5f)),90,220))
         : std::size_t{100};
-    auto spans=frontend::speech_spans(prepared ? std::string(text) : frontend::spell_literal_digits(text),limit,long_phrases);
-    struct Phrase { std::string text; bool gap; std::size_t limit; };
+    const std::string planned_input = prepared ? std::string(text) : frontend::spell_literal_digits(text);
+    const bool exact_u16 = prepared || (planned_input == text);
+    auto spans=frontend::plan_speech_spans(planned_input,limit,long_phrases);
+    struct Phrase { std::string text; frontend::SpanBreak brk; std::size_t limit; std::size_t utf16_start; std::size_t utf16_end; };
     std::deque<Phrase> pending;
-    for (auto& [text,gap]:spans) pending.push_back({std::move(text),gap,limit});
+    for (auto& item : spans) pending.push_back({std::move(item.text),item.break_before,limit,item.utf16_start,item.utf16_end});
+    std::uint64_t emitted_frames = 0;
     while (!pending.empty()) {
-        auto [span,gap,bound]=std::move(pending.front());
+        auto [span,brk,bound,u16_start,u16_end]=std::move(pending.front());
         pending.pop_front();
         const auto shorten=[&] {
             if (!long_phrases || bound<=50) return false;
             const auto smaller=std::max(std::size_t{50},bound/2);
-            auto pieces=frontend::speech_spans(span,smaller,true);
-            if (pieces.size()==1) {
-                pending.push_front({std::move(pieces.front().first),gap,smaller});
-            } else {
-                for (auto it=pieces.rbegin();it!=pieces.rend();++it)
-                    pending.push_front({std::move(it->first),it->second||gap,smaller});
+            auto pieces=frontend::plan_speech_spans(span,smaller,true);
+            if (pieces.size()<=1) return false;
+            for (size_t idx = pieces.size(); idx-- > 0;) {
+                const auto piece_brk = (idx == 0) ? brk : pieces[idx].break_before;
+                pending.push_front({std::move(pieces[idx].text), piece_brk, smaller,
+                                    u16_start + pieces[idx].utf16_start,
+                                    u16_start + pieces[idx].utf16_end});
             }
-            return !pieces.empty();
+            return true;
         };
         if(stop()) return;
         if(!frontend::contains_ukrainian(span)) continue;
@@ -198,8 +201,6 @@ void SpeechModel::render_float_impl(std::string_view text,float speed,const Canc
             continue;
         const auto align=alignment(*durations);
         const auto frames=static_cast<int>(align.size());
-        auto skip=std::max(0,static_cast<int>((*durations)[0])*STEP-MARGIN);
-        int faded=skip ? 0 : FADE;
         const auto pros=run(r,Stage::prosody,
              {{"prosodic_tokens",enc[1]},{"frame_to_token",{{frames},align}},{"voice",voice}},
              {"f0","energy"});
@@ -207,43 +208,122 @@ void SpeechModel::render_float_impl(std::string_view text,float speed,const Canc
         const auto& f0=float_data(pros[0],{1,2*frames});
         const auto& energy=float_data(pros[1],{1,2*frames});
         const auto src=run(r,Stage::source,{{"f0",pros[0]}},{"source"});
+        if(stop()) return;
         const auto& source=float_data(src[0],{1,STEP*frames});
-        bool first=true;
-        for(int a=0;a<frames;a+=CHUNK) {
-            if(stop()) return;
-            const int b=std::min(a+CHUNK,frames), padding=CHUNK+2*CONTEXT;
-            int lo=std::max(a-CONTEXT,0), hi=std::min(frames,b+CONTEXT);
-            if(state.fixed_width) {
-                lo=std::min(lo,std::max(0,frames-padding));
-                hi=std::min(frames,lo+padding);
-            }
-            const auto w=hi-lo;
-            const auto dec=run(r,Stage::decoder,
-                {{"acoustic_tokens",enc[0]},{"frame_to_token",{{w},slice(align,lo,hi)}},
-                 {"f0",{{1,w*2},slice(f0,lo*2,hi*2)}},{"energy",{{1,w*2},slice(energy,lo*2,hi*2)}},
-                 {"source",{{1,w*STEP},slice(source,lo*STEP,hi*STEP)}},{"voice",voice}},
-                 {"audio"});
-            if(stop()) return;
-            const auto& audio=float_data(dec[0],{1,w*STEP});
-            auto start=(a-lo)*STEP;
-            const auto end=(b-lo)*STEP, drop=std::min(skip,end-start);
-            skip-=drop;
-            start+=drop;
-            F32 pcm;
-            pcm.reserve(end-start);
-            for(int i=start;i<end;++i) {
-                const float gain = faded<FADE ? static_cast<float>(++faded)/FADE : 1.0f;
-                pcm.push_back(std::clamp(audio[i]*gain,-1.0f,1.0f));
-            }
-            if(pcm.empty()) continue;
-            if(implicit_pauses&&first&&emitted&&gap) {
-                static constexpr float pause[SAMPLE_RATE/10]{};
-                if(!emit(pause)) return;
-            }
-            if(!emit(pcm)) return;
-            first=false;
-            emitted=true;
+        if (!detail::decode_and_emit_speech_span(
+                r, enc[0], *durations, align, f0, energy, source, voice, state.fixed_width,
+                brk, implicit_pauses, emitted, emitted_frames,
+                u16_start, u16_end, exact_u16, stop, emit, span_emit)) {
+            return;
         }
     }
 }
+
+namespace detail {
+bool decode_and_emit_speech_span(
+    Runtime& r,
+    const Tensor& acoustic_tokens,
+    const I64& durations,
+    const I64& align,
+    const F32& f0,
+    const F32& energy,
+    const F32& source,
+    const Tensor& voice,
+    bool fixed_width,
+    frontend::SpanBreak brk,
+    bool implicit_pauses,
+    bool& emitted,
+    std::uint64_t& emitted_frames,
+    std::size_t u16_start,
+    std::size_t u16_end,
+    bool exact_u16,
+    const SpeechModel::Cancel& stop,
+    const SpeechModel::FloatEmit& emit,
+    const SpeechModel::SpanEmit& span_emit) {
+    const auto frames = static_cast<int>(align.size());
+    auto skip = std::max(0, static_cast<int>(durations[0]) * STEP - MARGIN);
+    int faded = skip ? 0 : FADE;
+    const std::uint64_t raw_span_samples = static_cast<std::uint64_t>(frames) * STEP;
+    const std::uint64_t initial_skip = static_cast<std::uint64_t>(skip);
+    const std::uint64_t expected_span_frames =
+        raw_span_samples > initial_skip ? raw_span_samples - initial_skip : 0;
+    bool first = true;
+    struct WindowBounds { int begin, end, lo, width; };
+    const auto window_limit = std::clamp(r.decoder_window_limit(), 1U, 8U);
+    std::vector<WindowBounds> bounds;
+    std::vector<DecoderWindow> windows;
+    bounds.reserve(window_limit);
+    windows.reserve(window_limit);
+    for (int next = 0; next < frames;) {
+        if (stop()) return false;
+        bounds.clear();
+        windows.clear();
+        while (next < frames && windows.size() < window_limit) {
+            const int end = std::min(next + CHUNK, frames), padding = CHUNK + 2 * CONTEXT;
+            int lo = std::max(next - CONTEXT, 0), hi = std::min(frames, end + CONTEXT);
+            if (fixed_width) {
+                lo = std::min(lo, std::max(0, frames - padding));
+                hi = std::min(frames, lo + padding);
+            }
+            const auto width = hi - lo;
+            if (!bounds.empty() && bounds.front().width != width) break;
+            bounds.push_back({next, end, lo, width});
+            windows.push_back({
+                acoustic_tokens, std::span(align).subspan(lo, width),
+                std::span(f0).subspan(lo * 2, width * 2), std::span(energy).subspan(lo * 2, width * 2),
+                std::span(source).subspan(lo * STEP, width * STEP), voice,
+            });
+            next += CHUNK;
+        }
+        auto decoded = r.decode_windows(windows);
+        if (decoded.size() != windows.size()) throw RuntimeError("missing_model_output");
+        for (std::size_t wi = 0; wi < decoded.size(); ++wi) {
+            if (stop()) return false;
+            const auto [a, b, lo, w] = bounds[wi];
+            const auto& audio = float_data(decoded[wi], {1, w * STEP});
+            auto start = (a - lo) * STEP;
+            const auto end = (b - lo) * STEP, drop = std::min(skip, end - start);
+            skip -= drop;
+            start += drop;
+            F32 pcm;
+            pcm.reserve(end - start);
+            for (int i = start; i < end; ++i) {
+                const float gain = faded < FADE ? static_cast<float>(++faded) / FADE : 1.0f;
+                pcm.push_back(std::clamp(audio[i] * gain, -0.98f, 0.98f));
+            }
+            if (pcm.empty()) continue;
+            if (b == frames) {
+                const int tf = std::min<int>(TAIL_FADE, static_cast<int>(pcm.size()));
+                if (tf > 1) {
+                    const int base = static_cast<int>(pcm.size()) - tf;
+                    for (int t = 0; t < tf; ++t) {
+                        pcm[base + t] *= static_cast<float>(tf - 1 - t) / static_cast<float>(tf);
+                    }
+                }
+            }
+            if (first) {
+                if (implicit_pauses && emitted) {
+                    if (brk == frontend::SpanBreak::Sentence) {
+                        static constexpr float pause[SAMPLE_RATE / 10]{};
+                        if (!emit(pause)) return false;
+                        emitted_frames += SAMPLE_RATE / 10;
+                    } else if (brk == frontend::SpanBreak::Clause) {
+                        static constexpr float clause_pause[(SAMPLE_RATE * 35) / 1000]{};
+                        if (!emit(clause_pause)) return false;
+                        emitted_frames += (SAMPLE_RATE * 35) / 1000;
+                    }
+                }
+                if (span_emit && exact_u16 && expected_span_frames > 0 && u16_end > u16_start) {
+                    span_emit(u16_start, u16_end, emitted_frames, emitted_frames + expected_span_frames);
+                }
+            }
+            if (!emit(pcm)) return false;
+            emitted_frames += pcm.size();
+            first = false;
+            emitted = true;
+        }
+    }
+    return true;
+}
+} // namespace detail
 }

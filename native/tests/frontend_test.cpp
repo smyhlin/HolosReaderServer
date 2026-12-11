@@ -86,6 +86,82 @@ int main(int argc, char** argv) {
         const std::unordered_map<char32_t, std::int64_t> ids{{U'z', 12}, {U'ɔ', 77}, {U' ', 25}};
         require(encode_with_boundaries("zɔ 🙂", ids) == std::vector<std::int64_t>{0, 12, 77, 25, 0},
                 "boundaries or unknown token semantics differ");
+        // Outer punctuation parity with Reader UkrainianIpa.kt (#223/#228)
+        require(ipa("(ей),") == "(ei̯),", "parenthesized diphthong failed coda rule");
+        require(ipa("(бі́),") == "(ˈbʲi),", "parenthesized stressed rank misplaced stress");
+        require(ipa("(е́с)") == "(ˈɛs)", "parenthesized rank failed outer punct strip");
+        // Apostrophe variant IPA parity with Reader UkrainianIpa.kt (#228 / Server #37)
+        require(ipa("П'ять м’ятних обʼєктів на подвір'ї.") ==
+                "pjɐtʲ mjɐtnɪx ɔbjektʲiu̯ nɐ pɔdʲʋʲirji.",
+                "typographic apostrophe variants must keep preceding consonant hard");
+        require(ipa(spell_literal_digits("5 9")) == "pjɐtʲ ˈdɛʋjɐtʲ",
+                "spell_literal_digits apostrophes must not palatalize preceding consonant");
+
+        // Clause-aware boundary planner & combining-mark exclusion
+        const std::string long_unstressed =
+            "Коли туман розсіявся довкола нього, він стояв уже на зовсім іншій ділянці мапи, "
+            "де повітря було настільки густим від пилу та диму, що його буквально відчувалося на язику.";
+        const std::string long_stressed =
+            "Коли́ тума́н розсі́явся довко́ла ньо́го, він стоя́в уже́ на зо́всім і́ншій діля́нці ма́пи, "
+            "де пові́тря було́ насті́льки густи́м від пи́лу та ди́му, що його́ буква́льно відчува́лося на язику́.";
+        const auto p180_u = plan_speech_spans(long_unstressed, 180, true);
+        const auto p180_s = plan_speech_spans(long_stressed, 180, true);
+        require(p180_u.size() == 1 && p180_s.size() == 1,
+                "180 soft-point sentence with combining stress must not split");
+        const auto p100_u = plan_speech_spans(long_unstressed, 100, true);
+        const auto p100_s = plan_speech_spans(long_stressed, 100, true);
+        require(p100_u.size() == p100_s.size() && p100_u.size() == 2,
+                "100 soft-point stressed and unstressed must split identically at clause");
+        require(p100_u[1].break_before == SpanBreak::Clause &&
+                p100_u[1].text.find("на язику.") != std::string::npos &&
+                p100_s[1].text.find("на язику́.") != std::string::npos,
+                "clause split must preserve 'на язику.' intact");
+
+        // Forced split without punctuation must not strand preposition 'на'
+        const std::string no_punct =
+            "Слова йдуть без жодного розділового знака дуже довго поки нарешті ми не виходимо на язику";
+        const auto forced = plan_speech_spans(no_punct, 84, true);
+        require(forced.size() == 2 && forced[1].break_before == SpanBreak::Forced &&
+                forced[0].text.rfind(" на") != forced[0].text.size() - 3,
+                "forced split must not strand dangling preposition");
+
+        // Also verify 'під ним:' stays together at 180
+        const std::string fortress =
+            "Попереду на тлі обрію здіймалася велетенська сталева фортеця — її мури наїжачилися "
+            "облоговими машинами, а стяги шалено лопотіли на вітрі, що тхнув попелом і чимось іще "
+            "гіршим під ним: запахом, який обіцяв, що бій уже розпочався.";
+        const auto f180 = plan_speech_spans(fortress, 180, true);
+        require(f180.size() == 2 && f180[1].break_before == SpanBreak::Clause &&
+                f180[1].text.find("під ним:") != std::string::npos,
+                "fortress clause split must not break 'під ним:'");
+
+        // StressDictionary authored grave protection & 4-apostrophe-variant lookup parity (#228 / Server #37)
+        {
+            const auto tmp_dict = std::filesystem::temp_directory_path() / "holos_d12_stress_parity_test.tsv";
+            {
+                std::ofstream out(tmp_dict, std::ios::binary | std::ios::trunc);
+                out << "замок\t-\n"
+                    << "коло\t2\n"
+                    << "п'ять\t3\n"
+                    << "привіт\t5\n"
+                    << "слово\t3\n";
+            }
+            struct Cleanup {
+                std::filesystem::path p;
+                ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+            } cleanup{tmp_dict};
+            StressDictionary mini_dict(tmp_dict);
+            require(mini_dict.apply("коло") == "ко́ло", "dictionary must stress unstressed entry");
+            require(mini_dict.apply("коло̀") == "коло̀", "authored combining grave must stay protected");
+            require(mini_dict.apply("при́віт") == "при́віт", "authored combining acute must stay protected");
+            require(mini_dict.apply("замок") == "замок", "ambiguous '-' entry must remain unstressed");
+            require(mini_dict.apply("п'ять") == "п'я́ть", "ASCII apostrophe lookup failed");
+            require(mini_dict.apply("п’ять") == "п’я́ть", "U+2019 apostrophe lookup must preserve surface char");
+            require(mini_dict.apply("пʼять") == "пʼя́ть", "U+02BC apostrophe lookup must preserve surface char");
+            require(mini_dict.apply("п`ять") == "п`я́ть", "backtick apostrophe lookup must preserve surface char");
+            require(mini_dict.apply("`слово`") == "`сло́во`", "markdown backticks must stay outside word");
+        }
+
         std::cout << tested << " upstream IPA fixtures and segmentation/tokenizer passed\n";
         if (argc == 5) {
             StressDictionary dictionary(argv[2]);

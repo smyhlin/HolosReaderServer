@@ -1,6 +1,6 @@
 # Opt-in server FlashSR profile
 
-This #142 C++ profile is available only when explicitly enabled and successfully probed. It does not alter the existing 24 kHz/44.1 kHz capabilities, default voice, recipes or cache identities. The standalone profile remains **prepared, primary HolosTTS Speaker_84 on FP32 CPU**. An independently advertised same-model [adaptive pair](#adaptive-48-khz-pair) can be enabled. Optional stress, cross-model use and other add-on combinations are not advertised or accepted.
+FlashSR is opt-in and does not replace the default 24 kHz HolosTTS or 44.1 kHz Supertonic descriptors. The standalone FP32 CPU example below covers prepared HolosTTS Speaker 84 and a separately advertised [adaptive pair](#adaptive-48-khz-pair). Deployments can offer additional Holos presets and a mixed 48 kHz Holos/Supertonic catalog; only Holos audio is processed by FlashSR in that catalog. See [operations](operations.md#optional-narration-profiles) and negotiate the exact capability and recipe for each operation. The legacy static stress table is incompatible with FlashSR.
 
 ## Operator setup
 
@@ -8,7 +8,7 @@ Stage the [pinned FlashSR model](https://huggingface.co/YatharthS/FlashSR/blob/3
 
 ## Capability and use
 
-Authenticated `GET /v1/capabilities` optionally adds `audioAddons`:
+Authenticated `GET /v1/capabilities` optionally adds `audioAddons`. Use the returned recipes; the examples below show the default HolosTTS FP32 CPU profiles.
 
 ```json
 {
@@ -17,7 +17,7 @@ Authenticated `GET /v1/capabilities` optionally adds `audioAddons`:
     {
       "addons": ["flashsr"],
       "voice": "holos-uk",
-      "recipe": "holos-fp32-speaker84-flashsr-pcm16-r1",
+      "recipe": "holos-fp32-speaker84-flashsr-pcm16-r3",
       "model": "holos-tts",
       "backend": "ort-cpu",
       "sampleRate": 48000,
@@ -40,7 +40,7 @@ For live, send `POST /v1/synthesize` with the usual prepared `text`, `textMode` 
   "audioAddons": ["flashsr"],
   "textMode": "reader-prepared-v1",
   "voice": "holos-uk",
-  "recipe": "holos-fp32-speaker84-flashsr-pcm16-r1",
+  "recipe": "holos-fp32-speaker84-flashsr-pcm16-r3",
   "text": "Це вже підготовлений фрагмент.",
   "speed": 1.1
 }
@@ -60,12 +60,12 @@ The optional `adaptiveVoices.audioAddons` array adds one object for this combina
 
 | Voice ID | Per-voice FlashSR recipe |
 | --- | --- |
-| `holos-uk` | `holos-fp32-speaker84-flashsr-pcm16-r1` |
-| `holos-uk-speaker43` | `holos-fp32-speaker43-flashsr-pcm16-r1` |
+| `holos-uk` | `holos-fp32-speaker84-flashsr-pcm16-r3` |
+| `holos-uk-speaker43` | `holos-fp32-speaker43-flashsr-pcm16-r3` |
 
 Every combined descriptor requires prepared text and 48,000 Hz mono `pcm_s16le`, with the same HolosTTS FP32 CPU provider. Do not build a pair from a mixture of dry, standalone-FlashSR and combined descriptors. For live, send the explicit FlashSR fields above plus `adaptiveVoiceVersion: 1` and the exact combined `voice`/per-voice `recipe` pair. The same voice, recipe, option, prepared mode and PCM response headers are mandatory. The alternate voice is not available in the standalone FlashSR request shape.
 
-For keyed Save, include `adaptiveVoiceVersion: 1`, `audioAddonVersion: 1`, `audioAddons: ["flashsr"]`, prepared `textMode`, `speed` and the **combined** aggregate `recipe` in `config`. Each block uses ordered `segments: [{"text":"…","voice":"…","recipe":"…"}]`, as in the [adaptive extension](adaptive-voice-parity.md). No dry recipes, unassigned segment strings or mixed rates are accepted. The submission and poll receipts include both version fields, options, `sampleRate: 48000`, the combined recipe, exact request digest, prepared mode and `voicePlanSha256` calculated over effective 48 kHz recipes. Use the combined recipe and plan digest to keep the cache distinct from standalone FlashSR or adaptive dry. Same bytes retry exactly; any changed body conflicts under the original key. For chapter 3 with block 2 in A/B/A order and block 7 with B, using the two table recipes, the canonical plan digest is `caa71b9ccaf0f9edcbd02db0c3052aeeb7e8894eccf9722255662a9a30962bd1`.
+For keyed Save, include `adaptiveVoiceVersion: 1`, `audioAddonVersion: 1`, `audioAddons: ["flashsr"]`, prepared `textMode`, `speed` and the **combined** aggregate `recipe` in `config`. Each block uses ordered `segments: [{"text":"…","voice":"…","recipe":"…"}]`, as in the [adaptive extension](adaptive-voice-parity.md). No dry recipes, unassigned segment strings or mixed rates are accepted. The submission and poll receipts include both version fields, options, `sampleRate: 48000`, the combined recipe, exact request digest, prepared mode and `voicePlanSha256` calculated over effective 48 kHz recipes. Use the combined recipe and plan digest to keep the cache distinct from standalone FlashSR or adaptive dry. Same bytes retry exactly; any changed body conflicts under the original key.
 
 Run the isolated paired assessment with `python3 -B native/tests/adaptive_flashsr_http.py SERVER ASSET_DIR ORT_LIBRARY OUTPUT_DIR`. It exercises the real two-voice model and verifies byte-comparable live/Saved output, exact route identities, wet quality/duration checks for both presets, unchanged dry and primary FlashSR output, retry, incorrect pairings, WAV/index/ready markers and the existing block pause. This checkpoint is not a physical Reader validation or deployment.
 

@@ -1,0 +1,14 @@
+# id: holos-server-en-uk-cc0
+# name: Holos Server Local English-Ukrainian Dictionary (CC0)
+# source_lang: en
+# target_lang: uk
+# license: CC0 1.0 Universal (Public Domain Dedication)
+# attribution: HolosReaderServer Operator Local Lexicon Fixture
+# version: 1.0.0
+# format: lemma\tstressed\tpos\tdefinition_en\ttranslation_uk\texample
+book	book	noun	A written or printed literary work.	книга; книжка	She opened an old book by the window.
+shadow	shadow	noun	A dark area produced by an object blocking light.	тінь	A shadow crossed the courtyard.
+castle	castle	noun	A fortified residence or stronghold.	за́мок; фортеця	The castle stood above the river.
+lock	lock	noun	A mechanism for securing a door or gate.	замо́к	He quietly turned the iron lock.
+family	family	noun	A group of people related by kinship.	сім'я́; родина	The whole family gathered around the table.
+ball	ball	noun	A spherical object used in games.	м'яч	They played with a ball in the yard.

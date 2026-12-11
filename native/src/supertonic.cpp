@@ -1,3 +1,4 @@
+#include <openssl/sha.h>
 #include "holos/supertonic.hpp"
 #include "holos/assets.hpp"
 #include "holos/runtime.hpp"
@@ -11,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <random>
+#include <cctype>
 
 namespace holos {
 void bind_api(const std::filesystem::path&);
@@ -30,7 +32,7 @@ struct Style {
     }
 };
 
-std::string prepare(std::string_view raw) {
+std::string prepare(std::string_view raw, bool ensure_terminal = true) {
     UErrorCode status = U_ZERO_ERROR;
     const auto* normalizer = icu::Normalizer2::getNFKDInstance(status);
     if (U_FAILURE(status)) throw RuntimeError("unicode_setup");
@@ -57,11 +59,51 @@ std::string prepare(std::string_view raw) {
     cleaned.trim();
     if (cleaned.isEmpty()) return {};
     static const auto terminal=icu::UnicodeString::fromUTF8(".!?;:,'\")]}…。」』】〉》›»");
-    if (terminal.indexOf(cleaned.charAt(cleaned.length()-1)) < 0) cleaned.append('.');
+    if (ensure_terminal && terminal.indexOf(cleaned.charAt(cleaned.length()-1)) < 0) cleaned.append('.');
     std::string result;
     cleaned.toUTF8String(result);
     return "<uk>"+result+"</uk>";
 }
+
+std::pair<std::string_view, std::string_view> split_over_budget(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
+    if (text.size() < 2) return {{}, {}};
+    const size_t mid = text.size() / 2;
+    auto best_at = [&](auto pred) -> size_t {
+        size_t best = std::string_view::npos;
+        size_t best_dist = text.size();
+        for (size_t i = 1; i + 1 < text.size(); ++i) {
+            if (!std::isspace(static_cast<unsigned char>(text[i]))) continue;
+            if (!pred(i)) continue;
+            const size_t d = i > mid ? i - mid : mid - i;
+            if (d < best_dist) { best_dist = d; best = i; }
+        }
+        return best;
+    };
+    auto is_sentence_before = [&](size_t i) {
+        char p = text[i - 1];
+        if (p == '.' || p == '!' || p == '?') return true;
+        if (i >= 3 && static_cast<unsigned char>(text[i-3]) == 0xE2 &&
+            static_cast<unsigned char>(text[i-2]) == 0x80 && static_cast<unsigned char>(text[i-1]) == 0xA6) return true;
+        return false;
+    };
+    auto is_clause_before = [&](size_t i) {
+        char p = text[i - 1];
+        return p == ';' || p == ':' || p == ',' || p == '-';
+    };
+    size_t pos = best_at(is_sentence_before);
+    if (pos == std::string_view::npos) pos = best_at(is_clause_before);
+    if (pos == std::string_view::npos) pos = best_at([&](size_t) { return true; });
+    if (pos == std::string_view::npos) return {{}, {}};
+    auto left = text.substr(0, pos);
+    auto right = text.substr(pos);
+    while (!left.empty() && std::isspace(static_cast<unsigned char>(left.back()))) left.remove_suffix(1);
+    while (!right.empty() && std::isspace(static_cast<unsigned char>(right.front()))) right.remove_prefix(1);
+    if (left.empty() || right.empty()) return {{}, {}};
+    return {left, right};
+}
+
 
 class SupertonicModel {
     Ort::Env env_{ORT_LOGGING_LEVEL_FATAL,"supertonic"};
@@ -99,8 +141,9 @@ public:
             graphs_.emplace_back(env_,(root/file).c_str(),options);
         }
     }
-    EngineResult render(std::string_view raw,float speed,PcmSink& sink,Style& duration,Style& voice) {
-        auto tagged=prepare(raw);
+    EngineResult render(std::string_view raw,float speed,PcmSink& sink,Style& duration,Style& voice,
+                        bool ensure_terminal=true,bool allow_split=true,int depth=0) {
+        auto tagged=prepare(raw, ensure_terminal);
         if (tagged.empty()) return EngineResult::failed;
         auto text=icu::UnicodeString::fromUTF8(tagged);
         I64 ids;
@@ -109,7 +152,17 @@ public:
             if (c<index_.size() && index_[c]>=0) ids.push_back(index_[c]);
             else if (u_isUWhiteSpace(c)) ids.push_back(std::max<int64_t>(0,index_[' ']));
         }
-        if (ids.empty() || ids.size()>2048) return EngineResult::failed;
+        if (ids.empty()) return EngineResult::failed;
+        auto split_and_render = [&]() -> EngineResult {
+            if (depth >= 6) return EngineResult::failed;
+            auto [left, right] = split_over_budget(raw);
+            if (left.empty() || right.empty()) return EngineResult::failed;
+            auto r1 = render(left, speed, sink, duration, voice, false, true, depth + 1);
+            if (r1 != EngineResult::completed) return r1;
+            if (sink.cancelled()) return EngineResult::cancelled;
+            return render(right, speed, sink, duration, voice, ensure_terminal, true, depth + 1);
+        };
+        if (ids.size() > 2048) return allow_split ? split_and_render() : EngineResult::failed;
         int64_t n=ids.size();
         F32 mask(n,1.f);
         auto ti=tensor(ids,{1,n}), tm=tensor(mask,{1,1,n});
@@ -118,12 +171,34 @@ public:
         auto prediction=run(0,{"text_ids","style_dp","text_mask"},{ti,dp,tm});
         float seconds=prediction.GetTensorData<float>()[0]/speed;
         if (!std::isfinite(seconds)) return EngineResult::failed;
+        if (allow_split && seconds > 29.0f) return split_and_render();
         int64_t length=std::max<int64_t>(512,std::clamp(seconds,.15f,30.f)*44100);
         int64_t frames=(length+3071)/3072;
         if (sink.cancelled()) return EngineResult::cancelled;
         auto emb=run(1,{"text_ids","style_ttl","text_mask"},{ti,ttl,tm});
         F32 noise(144*frames), ones(frames,1.f), step(1), total{5.f};
-        std::mt19937 rng(std::random_device{}());
+        // S84: Deterministic seed from (raw, speed, style, depth) so post-start Opus retries replay identical PCM/Opus frames.
+        SHA256_CTX seed_ctx;
+        SHA256_Init(&seed_ctx);
+        SHA256_Update(&seed_ctx, raw.data(), raw.size());
+        const auto speed_milli = static_cast<std::int32_t>(std::lround(speed * 1000.0f));
+        SHA256_Update(&seed_ctx, &speed_milli, sizeof(speed_milli));
+        SHA256_Update(&seed_ctx, &depth, sizeof(depth));
+        const std::size_t dp_n = std::min<std::size_t>(duration.values.size(), 16);
+        const std::size_t ttl_n = std::min<std::size_t>(voice.values.size(), 16);
+        if (dp_n) SHA256_Update(&seed_ctx, duration.values.data(), dp_n * sizeof(float));
+        if (ttl_n) SHA256_Update(&seed_ctx, voice.values.data(), ttl_n * sizeof(float));
+        unsigned char seed_digest[SHA256_DIGEST_LENGTH];
+        SHA256_Final(seed_digest, &seed_ctx);
+        std::array<std::uint32_t, 8> seed_words{};
+        for (std::size_t wi = 0; wi < seed_words.size(); ++wi) {
+            seed_words[wi] = (static_cast<std::uint32_t>(seed_digest[wi * 4]) << 24) |
+                             (static_cast<std::uint32_t>(seed_digest[wi * 4 + 1]) << 16) |
+                             (static_cast<std::uint32_t>(seed_digest[wi * 4 + 2]) << 8) |
+                             static_cast<std::uint32_t>(seed_digest[wi * 4 + 3]);
+        }
+        std::seed_seq seed_seq(seed_words.begin(), seed_words.end());
+        std::mt19937 rng(seed_seq);
         std::normal_distribution<float> gaussian;
         for (auto& v:noise) v=gaussian(rng);
         auto latent=tensor(noise,{1,144,frames}), lm=tensor(ones,{1,1,frames});
@@ -162,7 +237,7 @@ class Supertonic final : public Engine {
 public:
     Supertonic(std::shared_ptr<SupertonicModel> model,std::string voice,const Json& style,bool prepared=false)
         : model_(std::move(model)), voice_("supertonic-3-"+voice),
-          recipe_(voice_+(prepared ? "-uk-5step-prepared-r1" : "-uk-5step-r1")),
+          recipe_(voice_+(prepared ? "-uk-5step-prepared-r2" : "-uk-5step-r2")),
           duration_(style.at("style_dp")), style_(style.at("style_ttl")), prepared_(prepared) {}
 
     std::string_view backend() const noexcept override { return "supertonic-3-ort-cpu"; }
@@ -181,10 +256,12 @@ public:
         // Bound graph work while keeping clauses together. A slower speed needs a
         // smaller window to stay within the model's duration and memory budget.
         const auto limit=static_cast<std::size_t>(std::clamp(180.f*speed,90.f,240.f));
+        const auto spans=frontend::plan_speech_spans(text,limit,true);
         bool emitted=false;
-        for (const auto& span:frontend::speech_spans(text,limit,true)) {
+        for (std::size_t i=0; i<spans.size(); ++i) {
             if (sink.cancelled()) return EngineResult::cancelled;
-            const auto result=synthesize(span.first,speed,sink);
+            const bool terminal = (i + 1 == spans.size()) || (spans[i + 1].break_before == frontend::SpanBreak::Sentence);
+            const auto result=model_->render(spans[i].text,speed,sink,duration_,style_,terminal,false);
             if (result!=EngineResult::completed) return result;
             emitted=true;
         }

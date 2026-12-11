@@ -1,8 +1,10 @@
 # Private Holos voice enrollment v1
 
-Enrollment is opt-in and disabled until the server is configured with both `HOLOS_VOICE_ENCODER_ASSETS` and `HOLOS_PRIVATE_VOICE_STORE`. Use CPU Holos with prepared adaptive voices, offline jobs, a bearer-token file, and a loopback listener behind trusted private HTTPS. Private LAN HTTP is ineligible. Use a read-only model mount and an existing writable 0700 state directory owned by the server UID. The state directory must be dedicated to this installation and mounted persistently if it runs in a container.
+Enrollment is opt-in and disabled until the server is configured with both `HOLOS_VOICE_ENCODER_ASSETS` and `HOLOS_PRIVATE_VOICE_STORE`. Use Holos with the CPU or `triton-cuda` backend, prepared adaptive voices, offline jobs, a bearer-token file, and a loopback listener behind trusted private HTTPS. Private LAN HTTP is ineligible. Use a read-only model mount and an existing writable 0700 state directory owned by the server UID. The state directory must be dedicated to this installation and mounted persistently if it runs in a container.
 
-The installation and its shared bearer credential form one owner. All devices sharing that credential can list, use, and delete the same voices. Deploy separate installations and storage for separate owners. An operator credential rotation grants the new bearer credential access to the same installation. Reader resets its verified selection and sample transfer when its saved endpoint or credential changes.
+By default, the installation and its single bearer credential form one owner (`deployment-owner-v1`). All devices sharing that credential can list, use, and delete the same voices. An operator credential rotation grants the new bearer credential access to the same installation. Reader resets its verified selection and sample transfer when its saved endpoint or credential changes.
+
+For shared multi-owner deployments, opt in with `--owners-file` (`HOLOS_OWNERS_FILE`). Each configured owner receives an immutable `id`, role (`owner` or `operator`), independent bearer token(s), and optional quotas (`maxPrivateVoices`, `maxActiveJobs`). Private voice records, catalog generations, live synthesis voice lookup, offline jobs, cached artifacts, and idempotency keys are strictly partitioned by canonical owner ID (never by display name). Operator credentials can read sanitized `/v1/diagnostics/timings` and `/v1/diagnostics/models`, while regular `owner` credentials receive `403 operator_role_required`; operator credentials still cannot access other owners' private voices or jobs. Migrate an existing single-owner voice store into an owner-partitioned directory with `holos-reader-server --migrate-voice-store <dir> --migrate-owner <owner-id>`.
 
 ## Model and audio contract
 
@@ -12,7 +14,7 @@ The graph accepts float `audio[1,samples]` at 24 kHz and returns float `style[1,
 
 ## Wire operations
 
-All routes are authenticated. Request capabilities with `X-Holos-Voice-Enrollment: 1`. A ready profile has `voiceEnrollment.version=1`, `ownerScope=deployment-owner-v1`, the concrete WAV limits, and its enrollment, listing and deletion operations. Private voices appear in the prepared catalogs for eligible Play and Save operations. Older clients keep the preset catalogs.
+All routes are authenticated. Request capabilities with `X-Holos-Voice-Enrollment: 1`. A ready profile has `voiceEnrollment.version=1`, `ownerScope=deployment-owner-v1` (or `multi-owner-v1` with `ownerId` when `--owners-file` is active), per-owner `catalogGeneration`, the concrete WAV limits, and its enrollment, listing and deletion operations. Private voices appear in the prepared catalogs for eligible Play and Save operations for the authenticated owner only. Older clients keep the preset catalogs.
 
 | Method and path | Behavior |
 | --- | --- |

@@ -65,7 +65,7 @@ private:
     std::string format_feed_xml(const FeedSnapshot& snapshot, std::size_t page, std::size_t page_size) const;
     std::string_view acquisition_digest(const BookEdition& book) const;
     std::vector<Book> scan_books() const;
-    Book cached_book(std::string_view book_id) const;
+    Book cached_book(const std::string& book_id) const;
     std::optional<std::filesystem::path> find_book_path(std::string_view book_id) const;
 
     std::filesystem::path root_;

@@ -627,6 +627,7 @@ int main() {
                 "GET /v1/opds/catalog.xml?page=1&page_size=20 HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth109 + "\r\n"));
             require(hf_c.find("200 OK") != std::string::npos && bf_c.find("Zeta Edition C") != std::string::npos, "S109 refreshed feed shows Edition C");
             const std::string acq_c = extract_between(bf_c, "rel=\"http://opds-spec.org/acquisition\" href=\"", "\"", bf_c.find("Zeta Edition C"));
+            require(acq_c.ends_with("?sha256=" + sha256_hex(epub_ed_c)), "refresh advertises replacement EPUB digest");
             const auto [hd_c, bd_c] = split_http(http_exchange(port109,
                 "GET " + acq_c + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth109 + "\r\n"));
             require(hd_c.find("200 OK") != std::string::npos && bd_c == epub_ed_c, "S109 refreshed Edition C downloads cleanly");
@@ -781,13 +782,14 @@ int main() {
     {
         constexpr std::size_t payload_size = 2 * 1024 * 1024;
         const auto budget = temp_root / "read-budget";
-        std::string first_epub;
+        std::string first_digest, second_digest;
         for (int i = 0; i < 8; ++i) {
             const auto volume = std::to_string(i);
             auto epub = make_epub("Volume " + volume, "", "", "volume:" + volume,
                 "art.png", "image/png", png_bytes, true, payload_size);
             write_bytes(budget / (volume + ".epub"), epub);
-            if (i == 0) first_epub = std::move(epub);
+            if (i == 0) first_digest = sha256_hex(epub);
+            if (i == 1) second_digest = sha256_hex(epub);
         }
 
         holos::OpdsCatalog catalog(budget);
@@ -795,18 +797,18 @@ int main() {
         const auto first = catalog.render_feed(1, 1);
         auto read = logical_bytes_read() - before;
         require(read < 3 * 1024 * 1024, "cold first page reads at most one large EPUB body plus metadata");
-        require(extract_between(first, "/download?sha256=", "\"") == sha256_hex(first_epub),
+        require(extract_between(first, "/download?sha256=", "\"") == first_digest,
                 "cold page hashes the EPUB it actually advertises");
         const auto rev = extract_between(first, "&amp;rev=", "\"", first.find("rel=\"next\""));
 
         before = logical_bytes_read();
         const auto warm = catalog.render_feed(1, 1);
         read = logical_bytes_read() - before;
-        require(read < 64 * 1024 && extract_between(warm, "/download?sha256=", "\"") == sha256_hex(first_epub),
+        require(read < 64 * 1024 && extract_between(warm, "/download?sha256=", "\"") == first_digest,
                 "warm first page reuses the content digest");
         const auto later = catalog.render_feed_revision(2, 1, rev);
         require(later && later->find("Volume 1") != std::string::npos &&
-                holos::OpdsCatalog::valid_sha256_hex(extract_between(*later, "/download?sha256=", "\"")),
+                extract_between(*later, "/download?sha256=", "\"") == second_digest,
                 "unchanged later page gets a content digest when requested");
 
         const auto id = extract_between(first, "urn:holos:opds:book:", "</id>");

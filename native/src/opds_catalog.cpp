@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -92,7 +93,7 @@ struct FileVersion {
     bool operator==(const FileVersion&) const = default;
 
     std::string token(std::string_view book_id) const {
-        return hex_prefix_sha256(std::string(book_id) + ":" + std::to_string(dev) + ":" +
+        return hex_prefix_sha256("opds-file-version-v1:" + std::string(book_id) + ":" + std::to_string(dev) + ":" +
             std::to_string(ino) + ":" + std::to_string(size) + ":" + std::to_string(mtime_sec) +
             ":" + std::to_string(mtime_nsec) + ":" + std::to_string(ctime_sec) + ":" +
             std::to_string(ctime_nsec), 64);
@@ -118,13 +119,16 @@ std::optional<FileVersion> book_version(int fd) {
 Fd open_book(const std::filesystem::path& root, const std::filesystem::path& relative) {
     // The scanner canonicalizes aliases. Do not follow newly substituted symlinks when opening
     // any component of that canonical library-relative path.
-    constexpr int dir_flags = O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW;
-    Fd directory(::open(root.c_str(), dir_flags));
-    for (auto part = relative.begin(); directory.get() >= 0 && part != relative.end();) {
-        const auto& name = *part++;
-        if (part == relative.end())
-            return Fd(::openat(directory.get(), name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
-        directory.reset(::openat(directory.get(), name.c_str(), dir_flags));
+    constexpr int dir_flags = O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW;
+    Fd directory(::open(root.root_path().c_str(), dir_flags));
+    for (const auto& part : root.relative_path()) {
+        if (directory.get() < 0) return Fd();
+        directory.reset(::openat(directory.get(), part.c_str(), dir_flags));
+    }
+    for (auto part = relative.begin(); directory.get() >= 0 && part != relative.end(); ++part) {
+        if (std::next(part) == relative.end())
+            return Fd(::openat(directory.get(), part->c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+        directory.reset(::openat(directory.get(), part->c_str(), dir_flags));
     }
     return Fd();
 }
@@ -797,19 +801,18 @@ std::vector<OpdsCatalog::Book> OpdsCatalog::scan_books() const {
     return books;
 }
 
-OpdsCatalog::Book OpdsCatalog::cached_book(std::string_view book_id) const {
-    const std::string key(book_id);
+OpdsCatalog::Book OpdsCatalog::cached_book(const std::string& book_id) const {
     std::lock_guard lock(cache_mutex_);
-    const auto found = meta_cache_.find(key);
+    const auto found = meta_cache_.find(book_id);
     return found == meta_cache_.end() ? nullptr : found->second;
 }
 
 std::optional<std::filesystem::path> OpdsCatalog::find_book_path(std::string_view book_id) const {
     if (!valid_book_id(book_id)) return std::nullopt;
-    const auto cached = cached_book(book_id);
+    const auto cached = cached_book(std::string(book_id));
     // If only a symlink made this path discoverable, require the alias to still be present.
     if (cached && has_epub_extension(cached->relative) &&
-        std::distance(cached->relative.begin(), cached->relative.end()) <= kMaxScanDepth + 1)
+        static_cast<std::size_t>(std::distance(cached->relative.begin(), cached->relative.end())) <= kMaxScanDepth + 1)
         return cached->relative;
 
     std::optional<std::filesystem::path> relative;
@@ -967,8 +970,7 @@ std::optional<OpdsDownloadInfo> OpdsCatalog::resolve_download(std::string_view b
     if (!version || (!edition.empty() && version->token(book_id) != edition)) return std::nullopt;
     auto digest = sha256_fd_hex(fd.get(), version->size);
     if (digest.empty() || book_version(fd.get()) != version) return std::nullopt;
-    auto fd_handle = std::shared_ptr<int>(new int(fd.get()), [](int* p) { ::close(*p); delete p; });
-    fd.release();
+    auto fd_handle = std::shared_ptr<int>(new int(fd.release()), [](int* p) { ::close(*p); delete p; });
     return OpdsDownloadInfo{root_ / *relative, sanitize_filename(relative->filename().string()),
                             version->size, std::move(digest), std::move(fd_handle)};
 }
@@ -980,7 +982,7 @@ std::optional<OpdsCoverData> OpdsCatalog::read_cover(std::string_view book_id, s
     const auto version = book_version(fd.get());
     if (!version || (!edition.empty() && version->token(book_id) != edition)) return std::nullopt;
 
-    auto book = cached_book(book_id);
+    auto book = cached_book(std::string(book_id));
     if (!book || book->version != *version) {
         std::string bytes;
         book = std::make_shared<BookEdition>(std::string(book_id), *relative, *version, fd.get(), &bytes);

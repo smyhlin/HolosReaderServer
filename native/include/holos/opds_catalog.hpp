@@ -39,6 +39,7 @@ public:
     static constexpr std::size_t kMaxCoverBytes = 8 * 1024 * 1024;
 
     explicit OpdsCatalog(std::filesystem::path library_dir);
+    ~OpdsCatalog();
 
     const std::filesystem::path& root() const noexcept { return root_; }
 
@@ -58,12 +59,17 @@ public:
 
 private:
     struct BookEdition;
+    struct CoverCandidate;
     struct FeedSnapshot;
+    struct SnapshotEntry;
     using Book = std::shared_ptr<const BookEdition>;
     using MetadataCache = std::unordered_map<std::string, Book>;
 
     std::string format_feed_xml(const FeedSnapshot& snapshot, std::size_t page, std::size_t page_size) const;
     std::string_view acquisition_digest(const BookEdition& book) const;
+    std::optional<CoverCandidate> resolve_cover_for_edition(
+        const BookEdition& book, int fd, std::string* out_bytes, bool allow_stale_fallback) const;
+    std::optional<CoverCandidate> resolve_page_cover(const BookEdition& book) const;
     std::vector<Book> scan_books() const;
     Book cached_book(const std::string& book_id) const;
     std::optional<std::filesystem::path> find_book_path(std::string_view book_id) const;
@@ -72,7 +78,7 @@ private:
     std::string instance_nonce_;
     mutable std::mutex cache_mutex_;
     mutable MetadataCache meta_cache_;
-    mutable std::deque<std::shared_ptr<const FeedSnapshot>> snapshots_;
+    mutable std::deque<SnapshotEntry> snapshots_;
     mutable std::uint64_t snapshot_seq_ = 0;
 };
 

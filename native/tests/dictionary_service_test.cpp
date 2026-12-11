@@ -487,6 +487,340 @@ void test_changed_source_updates_version() {
     assert(res.source_version == v2);
 }
 
+void test_s119_translate_modes_capability_and_direction_gate() {
+    const std::string tok = "s119-dict-modes-token-0123456789abcdef";
+
+    // 1. Definition-only uk -> en pack: Lookup works, Translate is omitted from capabilities and returns 422.
+    {
+        TempDir dir("holos_dict_s119_defs");
+        {
+            std::ofstream out(dir.path / "uk_en_defs.hdict");
+            out << "# id: defs-only\n# name: Defs Only\n# source_lang: uk\n# target_lang: en\n"
+                << "маяк\tмая́к\tіменник\tНавігаційна споруда\n";
+        }
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        const auto caps = http_request(gw.port(), "GET", "/v1/capabilities", tok);
+        assert(caps.status == 200);
+        const auto dict_cap = Json::parse(caps.body)["dictionary"];
+        assert(dict_cap["modes"] == Json::array({"lookup"}));
+        assert(dict_cap["sources"].size() == 1);
+        assert(dict_cap["sources"][0]["modes"] == Json::array({"lookup"}));
+        bool saw_uk_en = false;
+        bool saw_uk_uk = false;
+        for (const auto& lp : dict_cap["languagePairs"]) {
+            if (lp["source"] == "uk" && lp["target"] == "en") {
+                saw_uk_en = true;
+                assert(lp["modes"] == Json::array({"lookup"}));
+            } else if (lp["source"] == "uk" && lp["target"] == "uk") {
+                saw_uk_uk = true;
+                assert(lp["modes"] == Json::array({"lookup"}));
+            }
+        }
+        assert(saw_uk_en && saw_uk_uk);
+
+        const auto lk = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"маяк","source_lang":"uk","target_lang":"en","mode":"lookup"})");
+        assert(lk.status == 200);
+        const auto lk_j = Json::parse(lk.body);
+        assert(lk_j["status"] == "found");
+        assert(lk_j["entries"][0]["definition"] == "Навігаційна споруда");
+
+        const auto mono = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"маяк","source_lang":"uk","target_lang":"uk","mode":"lookup"})");
+        assert(mono.status == 200);
+        assert(Json::parse(mono.body)["status"] == "found");
+
+        const auto tr = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"маяк","source_lang":"uk","target_lang":"en","mode":"translate"})");
+        assert(tr.status == 422);
+        assert(Json::parse(tr.body)["error"] == "unsupported_language_pair");
+
+        gw.stop();
+        server.join();
+    }
+
+    // 2. Mixed pack (one translated row + one definition-only row): Translate advertised, untranslated word returns 200 not_found.
+    {
+        TempDir dir("holos_dict_s119_mixed");
+        {
+            std::ofstream out(dir.path / "uk_en_mixed.hdict");
+            out << "# id: mixed-pack\n# name: Mixed Pack\n# source_lang: uk\n# target_lang: en\n"
+                << "маяк\tмая́к\tіменник\tНавігаційна споруда\t\n"
+                << "човен\tчо́вен\tіменник\tМале судно\tboat\n";
+        }
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        const auto caps = http_request(gw.port(), "GET", "/v1/capabilities", tok);
+        assert(caps.status == 200);
+        const auto dict_cap = Json::parse(caps.body)["dictionary"];
+        assert(dict_cap["modes"] == Json::array({"lookup", "translate"}));
+        for (const auto& lp : dict_cap["languagePairs"]) {
+            if (lp["source"] == "uk" && lp["target"] == "en") {
+                assert(lp["modes"] == Json::array({"lookup", "translate"}));
+            }
+        }
+
+        const auto tr_ok = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"човен","source_lang":"uk","target_lang":"en","mode":"translate"})");
+        assert(tr_ok.status == 200);
+        assert(Json::parse(tr_ok.body)["status"] == "found");
+        assert(Json::parse(tr_ok.body)["translation"] == "boat");
+
+        const auto tr_miss = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"маяк","source_lang":"uk","target_lang":"en","mode":"translate"})");
+        assert(tr_miss.status == 200);
+        assert(Json::parse(tr_miss.body)["status"] == "not_found");
+
+        gw.stop();
+        server.join();
+    }
+
+    // 3. Two packs for the same direction (one defs-only, one translated): direction aggregates translate support.
+    {
+        TempDir dir("holos_dict_s119_two_packs");
+        {
+            std::ofstream out(dir.path / "01_defs.hdict");
+            out << "# id: pack-defs\n# name: Pack Defs\n# source_lang: uk\n# target_lang: en\n"
+                << "маяк\tмая́к\tіменник\tНавігаційна споруда\n";
+        }
+        {
+            std::ofstream out(dir.path / "02_trans.hdict");
+            out << "# id: pack-trans\n# name: Pack Trans\n# source_lang: uk\n# target_lang: en\n"
+                << "міст\tміст\tіменник\tПерехід через річку\tbridge\n";
+        }
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        const auto caps = http_request(gw.port(), "GET", "/v1/capabilities", tok);
+        assert(caps.status == 200);
+        const auto dict_cap = Json::parse(caps.body)["dictionary"];
+        assert(dict_cap["modes"] == Json::array({"lookup", "translate"}));
+        assert(dict_cap["sources"][0]["modes"] == Json::array({"lookup"}));
+        assert(dict_cap["sources"][1]["modes"] == Json::array({"lookup", "translate"}));
+        for (const auto& lp : dict_cap["languagePairs"]) {
+            if (lp["source"] == "uk" && lp["target"] == "en") {
+                assert(lp["modes"] == Json::array({"lookup", "translate"}));
+            }
+        }
+
+        const auto lk_def = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"маяк","source_lang":"uk","target_lang":"en","mode":"lookup"})");
+        assert(lk_def.status == 200 && Json::parse(lk_def.body)["status"] == "found");
+
+        const auto tr_def = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"маяк","source_lang":"uk","target_lang":"en","mode":"translate"})");
+        assert(tr_def.status == 200 && Json::parse(tr_def.body)["status"] == "not_found");
+
+        const auto tr_ok = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"міст","source_lang":"uk","target_lang":"en","mode":"translate"})");
+        assert(tr_ok.status == 200 && Json::parse(tr_ok.body)["translation"] == "bridge");
+
+        gw.stop();
+        server.join();
+    }
+}
+
+void test_s120_unicode_canonical_equivalence_over_http() {
+    const std::string tok = "s120-dict-nfc-token-0123456789abcdef01";
+
+    auto run_suite = [&](bool decomposed_pack_keys) {
+        TempDir dir("holos_dict_s120");
+        {
+            std::ofstream out(dir.path / "uk_en.hdict");
+            out << "# id: s120-uk-en\n# name: S120 UK-EN\n# source_lang: uk\n# target_lang: en\n";
+            if (decomposed_pack_keys) {
+                out << "по\xD1\x96\xCC\x88зд\tпо\xD1\x96\xCC\x88\xCC\x81зд\tіменник\tЗалізничний транспорт.\ttrain\n"
+                    << "ми\xD0\xB8\xCC\x86\tми\xD0\xB8\xCC\x86\tдієслово\tНаказовий спосіб.\twash\n";
+            } else {
+                out << "поїзд\tпої\xCC\x81зд\tіменник\tЗалізничний транспорт.\ttrain\n"
+                    << "мий\tмий\tдієслово\tНаказовий спосіб.\twash\n";
+            }
+            out << "бік\tбік\tіменник\tСторона.\tside\n"
+                << "мии\tмии\tвигук\tКонтрольний ключ.\tmimic\n"
+                << "замок\tза\xCC\x81мок\tіменник\tУкріплена споруда.\t\n"
+                << "замок\tзамо\xCC\x81к\tіменник\tПристрій для замикання.\tlock\n";
+        }
+        {
+            std::ofstream out(dir.path / "de_uk.hdict");
+            out << "# id: s120-de-uk\n# name: S120 DE-UK\n# source_lang: de\n# target_lang: uk\n";
+            if (decomposed_pack_keys) {
+                out << "scho\xCC\x88n\tscho\xCC\x88n\tприкметник\tЕстетично приємний.\tгарний\n";
+            } else {
+                out << "schön\tschön\tприкметник\tЕстетично приємний.\tгарний\n";
+            }
+            out << "schon\tschon\tприслівник\tЧасова частка.\tвже\n";
+        }
+
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        auto post = [&](const Json& payload) {
+            const auto res = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok, payload.dump());
+            assert(res.status == 200);
+            return Json::parse(res.body);
+        };
+
+        // 1. Ukrainian поїзд (NFC & NFD) in both lookup and translate
+        for (const std::string text : {std::string("поїзд"), std::string("по\xD1\x96\xCC\x88зд"),
+                                       std::string("по\xD1\x96\xCC\x88\xCC\x81зд")}) {
+            for (const char* mode : {"lookup", "translate"}) {
+                const auto j = post({{"text", text}, {"source_lang", "uk"}, {"target_lang", "en"}, {"mode", mode}});
+                assert(j["status"] == "found");
+                assert(j["query"] == text);
+                assert(j["normalized_query"] == "поїзд");
+                assert(j["translation"] == "train");
+            }
+        }
+
+        // 2. German schön (NFC & NFD) vs unaccented control schon
+        for (const std::string text : {std::string("schön"), std::string("scho\xCC\x88n")}) {
+            for (const char* mode : {"lookup", "translate"}) {
+                const auto j = post({{"text", text}, {"source_lang", "de"}, {"target_lang", "uk"}, {"mode", mode}});
+                assert(j["status"] == "found");
+                assert(j["query"] == text);
+                assert(j["normalized_query"] == "schön");
+                assert(j["translation"] == "гарний");
+            }
+        }
+        const auto ctrl_schon = post({{"text", "schon"}, {"source_lang", "de"}, {"target_lang", "uk"}, {"mode", "translate"}});
+        assert(ctrl_schon["status"] == "found");
+        assert(ctrl_schon["translation"] == "вже");
+
+        // 3. Preserve Ukrainian ї/і and й/и distinctions
+        const auto bik_nfd = post({{"text", "б\xD1\x96\xCC\x88к"}, {"source_lang", "uk"}, {"target_lang", "en"}, {"mode", "translate"}});
+        assert(bik_nfd["status"] == "not_found");
+        const auto myj_nfd = post({{"text", "ми\xD0\xB8\xCC\x86"}, {"source_lang", "uk"}, {"target_lang", "en"}, {"mode", "translate"}});
+        assert(myj_nfd["status"] == "found" && myj_nfd["translation"] == "wash");
+        const auto myy_ctrl = post({{"text", "мии"}, {"source_lang", "uk"}, {"target_lang", "en"}, {"mode", "translate"}});
+        assert(myy_ctrl["status"] == "found" && myy_ctrl["translation"] == "mimic");
+
+        // 4. Preserve explicit stress selection for за́мок (untranslated) vs замо́к
+        const auto castle = post({{"text", "за\xCC\x81мок"}, {"source_lang", "uk"}, {"target_lang", "en"}, {"mode", "translate"}});
+        assert(castle["status"] == "not_found");
+        const auto lock = post({{"text", "замо\xCC\x81к"}, {"source_lang", "uk"}, {"target_lang", "en"}, {"mode", "translate"}});
+        assert(lock["status"] == "found" && lock["translation"] == "lock");
+
+        gw.stop();
+        server.join();
+    };
+
+    run_suite(false);
+    run_suite(true);
+}
+
+void test_s121_bounded_lookup_results_over_http() {
+    const std::string tok = "s121-dict-bound-token-0123456789abcdef";
+
+    // 1. Many short rows (1,600 distinct matches) bounded under Reader's 20,000-value BoundedJson limit.
+    {
+        TempDir dir("holos_dict_s121_many");
+        {
+            std::ofstream out(dir.path / "uk_en_many.hdict");
+            out << "# id: s121-many\n# name: S121 Many\n# source_lang: uk\n# target_lang: en\n";
+            out << "ключ\tклю\xCC\x81ч\tіменник\tПерше наголошене значення.\tkey_stressed\n";
+            for (int i = 1; i <= 1599; ++i) {
+                out << "ключ\tключ\tіменник\tВизначення номер " << i << ".\tkey_" << i << "\n";
+            }
+        }
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        const auto caps = http_request(gw.port(), "GET", "/v1/capabilities", tok);
+        assert(caps.status == 200);
+        const auto dict_cap = Json::parse(caps.body)["dictionary"];
+        assert(dict_cap["maxResultEntries"] == holos::max_dictionary_result_entries);
+        assert(dict_cap["maxResponseBytes"] == holos::max_dictionary_response_bytes);
+
+        const auto res = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"ключ","source_lang":"uk","target_lang":"en","mode":"translate"})");
+        assert(res.status == 200);
+        assert(res.body.size() <= holos::max_dictionary_response_bytes);
+        const auto j = Json::parse(res.body);
+        assert(j["status"] == "ambiguous");
+        assert(j["total_matches"] == 1600);
+        assert(j["returned_matches"] == holos::max_dictionary_result_entries);
+        assert(j["truncated"] == true);
+        assert(j["entries"].size() == holos::max_dictionary_result_entries);
+        assert(!j["translation"].get<std::string>().empty());
+
+        // Stress precedence preserved when ranking before truncation.
+        const auto stressed_res = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"клю́ч","source_lang":"uk","target_lang":"en","mode":"translate"})");
+        assert(stressed_res.status == 200);
+        const auto sj = Json::parse(stressed_res.body);
+        assert(sj["status"] == "found");
+        assert(sj["entries"].size() == 1);
+        assert(sj["translation"] == "key_stressed");
+        assert(sj["truncated"] == false);
+
+        // Optional paging window returns bounded slice with truncated=true.
+        const auto paged = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"ключ","source_lang":"uk","target_lang":"en","mode":"translate","offset":100,"limit":25})");
+        assert(paged.status == 200);
+        const auto pj = Json::parse(paged.body);
+        assert(pj["status"] == "ambiguous");
+        assert(pj["total_matches"] == 1600);
+        assert(pj["returned_matches"] == 25);
+        assert(pj["truncated"] == true);
+        assert(pj["entries"].size() == 25);
+        assert(pj["entries"][0]["translation"] != j["entries"][0]["translation"]);
+
+        gw.stop();
+        server.join();
+    }
+
+    // 2. Long fields exercise the serialized byte budget cleanly.
+    {
+        TempDir dir("holos_dict_s121_long");
+        const std::string long_def(10 * 1024, 'd');
+        {
+            std::ofstream out(dir.path / "uk_en_long.hdict");
+            out << "# id: s121-long\n# name: S121 Long\n# source_lang: uk\n# target_lang: en\n";
+            for (int i = 1; i <= 30; ++i) {
+                out << "довгий\tдовгий\tіменник\t" << long_def << "_" << i << "\tlong_" << i << "\n";
+            }
+        }
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        const auto res = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"довгий","source_lang":"uk","target_lang":"en","mode":"lookup"})");
+        assert(res.status == 200);
+        assert(res.body.size() <= holos::max_dictionary_response_bytes);
+        const auto j = Json::parse(res.body);
+        assert(j["status"] == "ambiguous");
+        assert(j["total_matches"] == 30);
+        assert(j["returned_matches"].get<std::size_t>() >= 1);
+        assert(j["returned_matches"].get<std::size_t>() < 30);
+        assert(j["entries"].size() == j["returned_matches"].get<std::size_t>());
+        assert(j["truncated"] == true);
+
+        gw.stop();
+        server.join();
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -498,6 +832,9 @@ int main(int argc, char** argv) {
     test_s77_s88_s96_s99_dictionary_regressions();
     test_s111_stressed_homograph_translation_over_http();
     test_changed_source_updates_version();
+    test_s119_translate_modes_capability_and_direction_gate();
+    test_s120_unicode_canonical_equivalence_over_http();
+    test_s121_bounded_lookup_results_over_http();
     std::cout << "dictionary_service_contract: PASS\n";
     return 0;
 }

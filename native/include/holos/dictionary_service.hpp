@@ -13,6 +13,8 @@ namespace holos {
 inline constexpr std::size_t max_dictionary_text_code_points = 128;
 inline constexpr std::size_t max_dictionary_context_code_points = 256;
 inline constexpr std::size_t max_dictionary_request_bytes = 16 * 1024;
+inline constexpr std::size_t max_dictionary_result_entries = 100;
+inline constexpr std::size_t max_dictionary_response_bytes = 128 * 1024;
 inline constexpr std::string_view dictionary_privacy_policy = "no_retention_local_only";
 
 struct DictionarySourceInfo {
@@ -56,6 +58,8 @@ struct DictionaryLookupRequest {
     std::string mode = "lookup"; // "lookup" or "translate"
     bool allow_external_transfer = false;
     std::optional<std::string> approved_context;
+    std::size_t offset = 0;
+    std::optional<std::size_t> limit;
 };
 
 struct DictionaryLookupResponse {
@@ -72,6 +76,9 @@ struct DictionaryLookupResponse {
     std::string privacy_policy = std::string(dictionary_privacy_policy);
     bool context_used = false;
     std::string translation;
+    std::size_t total_matches = 0;
+    std::size_t returned_matches = 0;
+    bool truncated = false;
     std::vector<DictionaryEntry> entries;
 };
 
@@ -81,6 +88,7 @@ public:
 
     const std::string& source_id() const noexcept { return source_id_; }
     const std::string& source_version() const noexcept { return source_version_; }
+    const std::vector<std::string>& modes() const noexcept { return modes_; }
     const std::vector<DictionarySourceInfo>& sources() const noexcept { return sources_; }
     const std::vector<DictionaryLanguagePair>& language_pairs() const noexcept { return language_pairs_; }
 
@@ -102,6 +110,7 @@ private:
     void rebuild_metadata(const std::string& digest_input);
 
     std::vector<Pack> packs_;
+    std::vector<std::string> modes_;
     std::vector<DictionarySourceInfo> sources_;
     std::vector<DictionaryLanguagePair> language_pairs_;
     std::string source_id_;

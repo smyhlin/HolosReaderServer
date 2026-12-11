@@ -1195,6 +1195,20 @@ struct GatewayState {
                 if (ctx_cps > max_dictionary_context_code_points) return wire.error(413, "context_too_long");
                 if (ctx_cps > 0) dreq.approved_context = std::move(ctx);
             }
+            if (root.contains("offset") && !root["offset"].is_null()) {
+                const auto& ov = root["offset"];
+                if (!ov.is_number_integer()) return wire.error(400, "invalid_dictionary_request");
+                const auto raw_off = ov.get<std::int64_t>();
+                if (raw_off < 0) return wire.error(400, "invalid_dictionary_request");
+                dreq.offset = static_cast<std::size_t>(raw_off);
+            }
+            if (root.contains("limit") && !root["limit"].is_null()) {
+                const auto& lv = root["limit"];
+                if (!lv.is_number_integer()) return wire.error(400, "invalid_dictionary_request");
+                const auto raw_lim = lv.get<std::int64_t>();
+                if (raw_lim <= 0) return wire.error(400, "invalid_dictionary_request");
+                dreq.limit = std::min<std::size_t>(static_cast<std::size_t>(raw_lim), max_dictionary_result_entries);
+            }
         } catch (...) {
             return wire.error(400, "invalid_dictionary_request");
         }
@@ -1244,6 +1258,9 @@ struct GatewayState {
             {"context_used", resp.context_used},
             {"owner_scope", caller.id},
             {"translation", resp.translation},
+            {"total_matches", resp.total_matches},
+            {"returned_matches", resp.returned_matches},
+            {"truncated", resp.truncated},
             {"entries", std::move(entries)},
         }.dump());
     }
@@ -2887,7 +2904,7 @@ struct GatewayState {
                 result["dictionary"] = Json{
                     {"version", 1},
                     {"endpoint", "/v1/dictionary/lookup"},
-                    {"modes", {"lookup", "translate"}},
+                    {"modes", addons.dictionary_service->modes()},
                     {"ownerScope", caller.id},
                     {"sourceId", addons.dictionary_service->source_id()},
                     {"sourceVersion", addons.dictionary_service->source_version()},
@@ -2896,6 +2913,8 @@ struct GatewayState {
                     {"externalTransfer", false},
                     {"maxTextCodePoints", max_dictionary_text_code_points},
                     {"maxContextCodePoints", max_dictionary_context_code_points},
+                    {"maxResultEntries", max_dictionary_result_entries},
+                    {"maxResponseBytes", max_dictionary_response_bytes},
                     {"privacyPolicy", dictionary_privacy_policy},
                 };
             }

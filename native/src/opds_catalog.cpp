@@ -381,6 +381,18 @@ public:
         return true;
     }
 
+    bool entry_within_bounds(std::string_view name, std::size_t max_bytes) const {
+        const auto it = entries_.find(std::string(name));
+        if (it == entries_.end()) return false;
+        const ZipEntry& e = it->second;
+        if (e.uncompressed_size == 0 || e.uncompressed_size > max_bytes ||
+            e.compressed_size > max_bytes + 65536) return false;
+        if (e.method != 0 && e.method != 8) return false;
+        if (e.method == 0 && e.compressed_size == 0) return false;
+        if (static_cast<std::uint64_t>(e.local_header_offset) + 30 > file_size_) return false;
+        return true;
+    }
+
     std::optional<std::string> read_entry(std::string_view name, std::size_t max_bytes) {
         const auto it = entries_.find(std::string(name));
         if (it == entries_.end()) return std::nullopt;
@@ -575,14 +587,19 @@ bool has_token(std::string_view list, std::string_view token) {
     return false;
 }
 
+struct CoverCandidateInfo {
+    std::string zip_path;
+    std::string mime;
+};
+
 struct BookMetadata {
     std::string title;
     std::vector<std::string> authors;
     std::string language, identifier, series, summary;
-    std::string cover_zip_path, cover_mime;
+    std::vector<CoverCandidateInfo> cover_candidates;
 };
 
-void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta, std::string* cover_bytes) {
+void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
     const auto container_xml = zip.read_entry("META-INF/container.xml", OpdsCatalog::kMaxXmlBytes);
     if (!container_xml) return;
     std::string opf_rel;
@@ -640,27 +657,32 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta, std::string* cover
         meta.identifier = identifiers.front().second;
     }
     const std::string opf_dir = parent_zip_dir(*opf_zip_path);
-    auto try_set_cover = [&](const ManifestItem& item) -> bool {
+    auto try_add_cover_candidate = [&](const ManifestItem& item) {
         const auto resolved = normalize_zip_path(opf_dir, item.href);
-        if (!resolved) return false;
+        if (!resolved) return;
         std::string mime = valid_image_mime(item.media_type) ? normalize_image_mime(item.media_type)
                                                              : guess_image_mime_from_path(*resolved);
-        if (mime.empty()) return false;
-        auto bytes = zip.read_entry(*resolved, OpdsCatalog::kMaxCoverBytes);
-        if (!bytes || bytes->empty()) return false;
-        if (cover_bytes) *cover_bytes = std::move(*bytes);
-        meta.cover_zip_path = *resolved;
-        meta.cover_mime = std::move(mime);
-        return true;
+        if (mime.empty()) return;
+        if (!zip.entry_within_bounds(*resolved, OpdsCatalog::kMaxCoverBytes)) return;
+        for (const auto& existing : meta.cover_candidates) {
+            if (existing.zip_path == *resolved) return;
+        }
+        meta.cover_candidates.push_back(CoverCandidateInfo{*resolved, std::move(mime)});
     };
-    for (const auto& item : manifest) if (has_token(item.properties, "cover-image") && try_set_cover(item)) return;
+    for (const auto& item : manifest) {
+        if (has_token(item.properties, "cover-image")) try_add_cover_candidate(item);
+    }
     if (!epub2_cover_id.empty()) {
-        for (const auto& item : manifest) if (item.id == epub2_cover_id && try_set_cover(item)) return;
+        for (const auto& item : manifest) {
+            if (item.id == epub2_cover_id) try_add_cover_candidate(item);
+        }
     }
     for (const auto& item : manifest) {
         const auto lid = to_lower_ascii(item.id);
         if ((lid == "cover" || lid == "cover-image" || lid == "cover_image") &&
-            valid_image_mime(item.media_type) && try_set_cover(item)) return;
+            valid_image_mime(item.media_type)) {
+            try_add_cover_candidate(item);
+        }
     }
 }
 
@@ -703,12 +725,16 @@ void visit_epubs(const std::filesystem::path& root, Visit visit) {
 }
 } // namespace
 
+struct OpdsCatalog::CoverCandidate {
+    std::string zip_path;
+    std::string mime;
+};
+
 struct OpdsCatalog::BookEdition {
-    BookEdition(std::string id, std::filesystem::path relative, FileVersion version, int fd,
-                std::string* cover_bytes = nullptr)
+    BookEdition(std::string id, std::filesystem::path relative, FileVersion version, int fd)
         : id(std::move(id)), relative(std::move(relative)), version(version) {
         BoundedZip zip;
-        if (zip.open(fd, version.size)) parse_epub_metadata(zip, meta, cover_bytes);
+        if (zip.open(fd, version.size)) parse_epub_metadata(zip, meta);
         if (meta.title.empty()) {
             meta.title = trim_ws(this->relative.stem().string());
             if (meta.title.empty()) meta.title = "Untitled";
@@ -722,16 +748,23 @@ struct OpdsCatalog::BookEdition {
     BookMetadata meta;
     std::string folded_title;
 
-    // Only the digest is lazy. Once published it lives as long as any snapshot holds this edition.
+    // Digest and cover payload verification are lazy so off-page books do not read payload bytes.
     mutable std::mutex digest_mutex;
     mutable std::string digest;
+    mutable bool cover_verified = false;
+    mutable std::optional<CoverCandidate> verified_cover;
 };
 
 struct OpdsCatalog::FeedSnapshot {
     std::string rev;
+    std::string state_digest;
     std::vector<Book> books;
-    std::chrono::steady_clock::time_point created_at;
     std::int64_t latest_mtime = 0;
+};
+
+struct OpdsCatalog::SnapshotEntry {
+    std::shared_ptr<const FeedSnapshot> snapshot;
+    std::chrono::steady_clock::time_point last_used_at;
 };
 
 OpdsCatalog::OpdsCatalog(std::filesystem::path library_dir) {
@@ -755,6 +788,8 @@ OpdsCatalog::OpdsCatalog(std::filesystem::path library_dir) {
         std::to_string(r1) + ":" + std::to_string(now_ns) + ":" + std::to_string(seq) + ":" + root_.string(),
         16);
 }
+
+OpdsCatalog::~OpdsCatalog() = default;
 
 bool OpdsCatalog::valid_book_id(std::string_view id) noexcept {
     if (id.size() != 32) return false;
@@ -835,6 +870,98 @@ std::string_view OpdsCatalog::acquisition_digest(const BookEdition& book) const 
     return book.digest;
 }
 
+std::optional<OpdsCatalog::CoverCandidate> OpdsCatalog::resolve_cover_for_edition(
+    const BookEdition& book, int fd, std::string* out_bytes, bool allow_stale_fallback) const {
+    if (book.meta.cover_candidates.empty()) return std::nullopt;
+    const auto fallback = allow_stale_fallback
+        ? std::optional<CoverCandidate>{CoverCandidate{
+              book.meta.cover_candidates.front().zip_path,
+              book.meta.cover_candidates.front().mime,
+          }}
+        : std::nullopt;
+
+    std::optional<CoverCandidate> known;
+    bool already_verified = false;
+    {
+        std::lock_guard lock(book.digest_mutex);
+        if (book.cover_verified) {
+            already_verified = true;
+            known = book.verified_cover;
+        }
+    }
+    if (already_verified) {
+        if (!known || !out_bytes) return known;
+        if (book_version(fd) != book.version) return std::nullopt;
+        BoundedZip zip;
+        if (!zip.open(fd, book.version.size)) return std::nullopt;
+        auto bytes = zip.read_entry(known->zip_path, kMaxCoverBytes);
+        if (!bytes || bytes->empty() || book_version(fd) != book.version) return std::nullopt;
+        *out_bytes = std::move(*bytes);
+        return known;
+    }
+
+    if (book_version(fd) != book.version) return fallback;
+    BoundedZip zip;
+    if (!zip.open(fd, book.version.size)) {
+        if (book_version(fd) == book.version) {
+            std::lock_guard lock(book.digest_mutex);
+            if (!book.cover_verified) {
+                book.cover_verified = true;
+                book.verified_cover = std::nullopt;
+            }
+            return book.verified_cover;
+        }
+        return fallback;
+    }
+
+    for (const auto& cand : book.meta.cover_candidates) {
+        auto bytes = zip.read_entry(cand.zip_path, kMaxCoverBytes);
+        if (bytes && !bytes->empty()) {
+            if (book_version(fd) != book.version) return fallback;
+            std::optional<CoverCandidate> resolved;
+            {
+                std::lock_guard lock(book.digest_mutex);
+                if (!book.cover_verified) {
+                    book.cover_verified = true;
+                    book.verified_cover = CoverCandidate{cand.zip_path, cand.mime};
+                }
+                resolved = book.verified_cover;
+            }
+            if (!resolved) return std::nullopt;
+            if (out_bytes) {
+                if (resolved->zip_path == cand.zip_path) {
+                    *out_bytes = std::move(*bytes);
+                } else {
+                    auto exact = zip.read_entry(resolved->zip_path, kMaxCoverBytes);
+                    if (!exact || exact->empty() || book_version(fd) != book.version) return std::nullopt;
+                    *out_bytes = std::move(*exact);
+                }
+            }
+            return resolved;
+        }
+    }
+
+    if (book_version(fd) == book.version) {
+        std::lock_guard lock(book.digest_mutex);
+        if (!book.cover_verified) {
+            book.cover_verified = true;
+            book.verified_cover = std::nullopt;
+        }
+        return book.verified_cover;
+    }
+    return fallback;
+}
+
+std::optional<OpdsCatalog::CoverCandidate> OpdsCatalog::resolve_page_cover(const BookEdition& book) const {
+    if (book.meta.cover_candidates.empty()) return std::nullopt;
+    {
+        std::lock_guard lock(book.digest_mutex);
+        if (book.cover_verified) return book.verified_cover;
+    }
+    const auto fd = open_book(root_, book.relative);
+    return resolve_cover_for_edition(book, fd.get(), nullptr, /*allow_stale_fallback=*/true);
+}
+
 std::string OpdsCatalog::render_feed(std::size_t page, std::size_t page_size) const {
     return *render_feed_revision(page, page_size, {});
 }
@@ -843,20 +970,46 @@ std::optional<std::string> OpdsCatalog::render_feed_revision(std::size_t page, s
                                                              std::string_view rev) const {
     constexpr auto kSnapshotTtl = std::chrono::minutes(10);
     constexpr std::size_t kMaxSnapshots = 16;
-    const auto prune = [&] {
-        const auto now = std::chrono::steady_clock::now();
-        while (!snapshots_.empty() && (now - snapshots_.front()->created_at) > kSnapshotTtl)
+    const auto prune = [&](std::chrono::steady_clock::time_point now) {
+        while (!snapshots_.empty() && (now - snapshots_.front().last_used_at) > kSnapshotTtl)
             snapshots_.pop_front();
+    };
+    const auto compute_state_digest = [](const std::vector<Book>& books) {
+        std::ostringstream key;
+        key << books.size() << '\n';
+        for (const auto& b : books) {
+            key << b->id << '\0' << b->relative.generic_string() << '\0'
+                << b->version.dev << ':' << b->version.ino << ':' << b->version.size << ':'
+                << b->version.mtime_sec << ':' << b->version.mtime_nsec << ':'
+                << b->version.ctime_sec << ':' << b->version.ctime_nsec << '\n';
+        }
+        return hex_prefix_sha256(key.str(), 64);
+    };
+    const auto same_state = [](const FeedSnapshot& snap, std::string_view state_digest, const std::vector<Book>& books) {
+        if (snap.state_digest != state_digest || snap.books.size() != books.size()) return false;
+        for (std::size_t i = 0; i < books.size(); ++i) {
+            const auto& lhs = *snap.books[i];
+            const auto& rhs = *books[i];
+            if (lhs.id != rhs.id || lhs.relative != rhs.relative || !(lhs.version == rhs.version)) {
+                return false;
+            }
+        }
+        return true;
     };
 
     if (!rev.empty()) {
         std::shared_ptr<const FeedSnapshot> snapshot;
         {
             std::lock_guard lock(cache_mutex_);
-            prune();
-            for (const auto& candidate : snapshots_) {
-                if (candidate->rev == rev) {
-                    snapshot = candidate;
+            const auto now = std::chrono::steady_clock::now();
+            prune(now);
+            for (auto it = snapshots_.begin(); it != snapshots_.end(); ++it) {
+                if (it->snapshot->rev == rev) {
+                    snapshot = it->snapshot;
+                    auto entry = *it;
+                    entry.last_used_at = now;
+                    snapshots_.erase(it);
+                    snapshots_.push_back(std::move(entry));
                     break;
                 }
             }
@@ -865,19 +1018,37 @@ std::optional<std::string> OpdsCatalog::render_feed_revision(std::size_t page, s
         return format_feed_xml(*snapshot, page, page_size);
     }
 
-    auto snapshot = std::make_shared<FeedSnapshot>();
-    snapshot->books = scan_books();
-    for (const auto& book : snapshot->books)
-        snapshot->latest_mtime = std::max(snapshot->latest_mtime, book->version.mtime_sec);
+    auto books = scan_books();
+    const auto state_digest = compute_state_digest(books);
+    std::shared_ptr<const FeedSnapshot> snapshot;
     {
         std::lock_guard lock(cache_mutex_);
-        prune();
-        snapshot->created_at = std::chrono::steady_clock::now();
-        snapshot->rev = hex_prefix_sha256(
-            instance_nonce_ + ":" + std::to_string(++snapshot_seq_) + ":" + std::to_string(snapshot->books.size()),
-            16);
-        if (snapshots_.size() >= kMaxSnapshots) snapshots_.pop_front();
-        snapshots_.push_back(snapshot);
+        const auto now = std::chrono::steady_clock::now();
+        prune(now);
+        for (auto it = snapshots_.rbegin(); it != snapshots_.rend(); ++it) {
+            if (same_state(*it->snapshot, state_digest, books)) {
+                snapshot = it->snapshot;
+                const auto fwd = std::prev(it.base());
+                auto entry = *fwd;
+                entry.last_used_at = now;
+                snapshots_.erase(fwd);
+                snapshots_.push_back(std::move(entry));
+                break;
+            }
+        }
+        if (!snapshot) {
+            auto created = std::make_shared<FeedSnapshot>();
+            created->books = std::move(books);
+            created->state_digest = state_digest;
+            for (const auto& book : created->books)
+                created->latest_mtime = std::max(created->latest_mtime, book->version.mtime_sec);
+            created->rev = hex_prefix_sha256(
+                instance_nonce_ + ":" + std::to_string(++snapshot_seq_) + ":" + std::to_string(created->books.size()),
+                16);
+            if (snapshots_.size() >= kMaxSnapshots) snapshots_.pop_front();
+            snapshots_.push_back(SnapshotEntry{created, now});
+            snapshot = std::move(created);
+        }
     }
     return format_feed_xml(*snapshot, page, page_size);
 }
@@ -925,7 +1096,8 @@ std::string OpdsCatalog::format_feed_xml(const FeedSnapshot& snapshot, std::size
         const bool duplicate_title = (idx > 0 && books[idx - 1]->folded_title == book.folded_title) ||
             (idx + 1 < total && books[idx + 1]->folded_title == book.folded_title);
         const auto digest = acquisition_digest(book);
-        const bool has_cover = !meta.cover_zip_path.empty();
+        const auto cover = resolve_page_cover(book);
+        const bool has_cover = cover.has_value();
         const auto edition = has_cover || digest.empty() ? book.version.token(book.id) : std::string{};
         xml << "  <entry>\n"
             << "    <id>urn:holos:opds:book:" << book.id << "</id>\n"
@@ -947,9 +1119,9 @@ std::string OpdsCatalog::format_feed_xml(const FeedSnapshot& snapshot, std::size
         if (!summary.empty()) xml << "    <summary>" << xml_escape(summary) << "</summary>\n";
         if (has_cover) {
             xml << "    <link rel=\"http://opds-spec.org/image\" href=\"/v1/opds/books/"
-                << book.id << "/cover?edition=" << edition << "\" type=\"" << xml_escape(meta.cover_mime) << "\"/>\n"
+                << book.id << "/cover?edition=" << edition << "\" type=\"" << xml_escape(cover->mime) << "\"/>\n"
                 << "    <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"/v1/opds/books/"
-                << book.id << "/cover?edition=" << edition << "\" type=\"" << xml_escape(meta.cover_mime) << "\"/>\n";
+                << book.id << "/cover?edition=" << edition << "\" type=\"" << xml_escape(cover->mime) << "\"/>\n";
         }
         xml << "    <link rel=\"http://opds-spec.org/acquisition\" href=\"/v1/opds/books/"
             << book.id << "/download"
@@ -984,22 +1156,17 @@ std::optional<OpdsCoverData> OpdsCatalog::read_cover(std::string_view book_id, s
 
     auto book = cached_book(std::string(book_id));
     if (!book || book->version != *version) {
-        std::string bytes;
-        book = std::make_shared<BookEdition>(std::string(book_id), *relative, *version, fd.get(), &bytes);
+        book = std::make_shared<BookEdition>(std::string(book_id), *relative, *version, fd.get());
         if (book_version(fd.get()) != version) return std::nullopt;
         {
             std::lock_guard lock(cache_mutex_);
             if (meta_cache_.size() < kMaxBooks) meta_cache_.insert_or_assign(book->id, book);
         }
-        if (bytes.empty()) return std::nullopt;
-        return OpdsCoverData{book->meta.cover_mime, std::move(bytes)};
     }
-    if (book->meta.cover_zip_path.empty()) return std::nullopt;
-    BoundedZip zip;
-    if (!zip.open(fd.get(), version->size)) return std::nullopt;
-    auto bytes = zip.read_entry(book->meta.cover_zip_path, kMaxCoverBytes);
-    if (!bytes || bytes->empty() || book_version(fd.get()) != version) return std::nullopt;
-    return OpdsCoverData{book->meta.cover_mime, std::move(*bytes)};
+    std::string bytes;
+    const auto resolved = resolve_cover_for_edition(*book, fd.get(), &bytes, /*allow_stale_fallback=*/false);
+    if (!resolved || bytes.empty()) return std::nullopt;
+    return OpdsCoverData{resolved->mime, std::move(bytes)};
 }
 
 } // namespace holos

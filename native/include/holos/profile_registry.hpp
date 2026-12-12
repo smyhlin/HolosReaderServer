@@ -1,6 +1,7 @@
 #pragma once
 
 #include "holos/runtime.hpp"
+#include "holos/warmup.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -43,6 +44,14 @@ inline MemorySnapshot read_process_memory() {
     return snap;
 }
 
+// Opt-in alternate presets only. Gateway adds the generation's default engines.
+struct AdaptiveEngines {
+    std::vector<std::shared_ptr<Engine>> live;
+    std::vector<std::shared_ptr<Engine>> offline;
+};
+
+struct ProfileCatalogs;
+
 struct ProfileGeneration {
     std::uint64_t generation = 0;
     std::string profile_id;
@@ -53,6 +62,12 @@ struct ProfileGeneration {
     double warmup_ms = 0.0;
     std::uint64_t estimated_bytes = 0;
     std::chrono::steady_clock::time_point activated_at{};
+    AdaptiveEngines adaptive;
+    std::shared_ptr<Engine> flash_live, flash_offline;
+    AdaptiveEngines flash_adaptive;
+    // Derived exclusively by Gateway before publishing this generation.
+    std::shared_ptr<const ProfileCatalogs> catalogs;
+    WarmupCoverage warmup{};
 };
 
 struct ProfileBudgetPolicy {
@@ -75,6 +90,7 @@ struct ProfileDiagnosticsSnapshot {
     std::uint64_t peak_rss_bytes = 0;
     std::uint64_t memory_budget_bytes = 0;
     bool within_budget = true;
+    WarmupCoverage warmup{};
 };
 
 class ProfileRegistry {
@@ -98,38 +114,35 @@ public:
     // active generation untouched and increments failed_activations.
     std::shared_ptr<const ProfileGeneration> stage_and_activate(
         std::function<ProfileGeneration()> loader) {
-        if (!loader) {
-            std::lock_guard lock(mutex_);
-            ++failed_activations_;
-            throw RuntimeError("invalid_profile_loader");
-        }
-        ProfileGeneration candidate;
         try {
-            candidate = loader();
+            if (!loader) throw RuntimeError("invalid_profile_loader");
+            auto candidate = loader();
+            if (!candidate.live) throw RuntimeError("invalid_profile_generation");
+            const auto budget = policy_.memory_budget_bytes;
+            if (budget > 0) {
+                const auto rss = policy_.memory_reader().rss_bytes;
+                if (rss > budget || candidate.estimated_bytes > budget - rss)
+                    throw RuntimeError("memory_budget_exceeded");
+            }
+
+            auto next = std::make_shared<ProfileGeneration>(std::move(candidate));
+            // Allocate before publication; release any unpinned engines outside the lock.
+            std::shared_ptr<const ProfileGeneration> previous;
+            {
+                std::lock_guard lock(mutex_);
+                prune_retired_locked();
+                retired_.push_back(active_);
+                next->generation = ++next_generation_;
+                next->activated_at = std::chrono::steady_clock::now();
+                previous = std::move(active_);
+                active_ = next;
+            }
+            return next;
         } catch (...) {
             std::lock_guard lock(mutex_);
             ++failed_activations_;
             throw;
         }
-        if (!candidate.live) {
-            std::lock_guard lock(mutex_);
-            ++failed_activations_;
-            throw RuntimeError("invalid_profile_generation");
-        }
-        const auto mem = policy_.memory_reader();
-        if (policy_.memory_budget_bytes > 0 &&
-            (mem.rss_bytes + candidate.estimated_bytes) > policy_.memory_budget_bytes) {
-            std::lock_guard lock(mutex_);
-            ++failed_activations_;
-            throw RuntimeError("memory_budget_exceeded");
-        }
-        std::lock_guard lock(mutex_);
-        prune_retired_locked();
-        candidate.generation = ++next_generation_;
-        candidate.activated_at = std::chrono::steady_clock::now();
-        if (active_) retired_.push_back(active_);
-        active_ = std::make_shared<const ProfileGeneration>(std::move(candidate));
-        return active_;
     }
 
     // Prunes all retired generations whose in-flight Play/Save pins have released.
@@ -153,6 +166,7 @@ public:
             out.warmed = active_->warmed;
             out.init_ms = active_->init_ms;
             out.warmup_ms = active_->warmup_ms;
+            out.warmup = active_->warmup;
             auto [live_r, off_r] = describe_recipes(*active_);
             out.live_recipe = std::move(live_r);
             out.offline_recipe = std::move(off_r);

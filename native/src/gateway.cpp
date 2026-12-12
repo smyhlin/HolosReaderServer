@@ -1,6 +1,7 @@
 #include "holos/gateway.hpp"
 #include "holos/library_search.hpp"
 #include "holos/opds_catalog.hpp"
+#include "holos/recipe_identity.hpp"
 #include "holos/sync_store.hpp"
 #include "holos/dictionary_service.hpp"
 #include "opus_ogg.hpp"
@@ -604,6 +605,14 @@ struct UnsupportedLiveTimingVersion {};
 struct UnsupportedNarrationControl {};
 struct InvalidNarrationControl {};
 using VoiceCatalog = std::vector<std::shared_ptr<Engine>>;
+
+auto openai_voice_aliases(std::string_view primary) {
+    static const auto alternate = holos_voice_id(HolosPreset::speaker43);
+    return std::array<std::pair<std::string_view, std::string_view>, 2>{{
+        {"alloy", primary}, {"nova", alternate}
+    }};
+}
+
 constexpr std::string_view voice_plan_prefix = "holos-adaptive-voice-plan-v1\n";
 
 std::string_view bounded_device_label(std::string_view raw) noexcept {
@@ -1190,26 +1199,31 @@ std::optional<std::string> read_body(const Request& request, const Connection& w
 }
 } // namespace
 
+struct ProfileCatalogs {
+    explicit ProfileCatalogs(const ProfileGeneration& profile);
+
+    VoiceCatalog adaptive_live, adaptive_offline, legacy_adaptive_live, legacy_adaptive_offline;
+    VoiceCatalog mixed_live, mixed_offline, mixed_flash_live, mixed_flash_offline;
+    VoiceCatalog flash_adaptive_live, flash_adaptive_offline;
+    std::string adaptive_offline_recipe, legacy_adaptive_offline_recipe, flash_adaptive_offline_recipe;
+    std::string mixed_offline_recipe, mixed_flash_offline_recipe;
+};
+
 struct GatewayState {
-    std::shared_ptr<Engine> engine;
     std::unique_ptr<ProfileRegistry> profiles;
     std::shared_ptr<OwnerRegistry> owners;
     std::shared_ptr<TimingDiagnostics> timings;
     std::unique_ptr<Jobs> jobs;
-    VoiceCatalog adaptive_live, adaptive_offline, legacy_adaptive_live, legacy_adaptive_offline;
-    VoiceCatalog mixed_live, mixed_offline, mixed_flash_live, mixed_flash_offline;
-    VoiceCatalog flash_adaptive_live, flash_adaptive_offline;
     AudioAddonEngines addons;
-    std::string adaptive_offline_recipe, legacy_adaptive_offline_recipe, flash_adaptive_offline_recipe;
-    std::string mixed_offline_recipe, mixed_flash_offline_recipe;
 
-    PrivateProfiles private_profiles(const std::vector<PrivateVoice>& voices, bool offline) const {
+    PrivateProfiles private_profiles(const ProfileCatalogs& catalogs, const std::vector<PrivateVoice>& voices,
+                                     bool offline) const {
         PrivateProfiles profiles;
         if (!addons.private_voice) return profiles;
         for (const auto& voice:voices) {
             auto dry=addons.private_voice(voice,offline,false);
             if (dry) {
-                if (!mixed_offline.empty()) {
+                if (!catalogs.mixed_offline.empty()) {
                     EngineHandle mixed_engine = std::make_shared<Pcm48Engine>(dry);
                     if (offline) mixed_engine = std::make_shared<AdaptiveOfflineVoiceEngine>(std::move(mixed_engine));
                     profiles.mixed.push_back(std::move(mixed_engine));
@@ -1219,7 +1233,7 @@ struct GatewayState {
             }
             if (auto flash=addons.private_voice(voice,offline,true)) {
                 if (offline) flash = std::make_shared<AdaptiveOfflineVoiceEngine>(std::move(flash));
-                if (!mixed_flash_offline.empty()) profiles.mixed_flash.push_back(flash);
+                if (!catalogs.mixed_flash_offline.empty()) profiles.mixed_flash.push_back(flash);
                 profiles.flash.push_back(std::move(flash));
             }
         }
@@ -2067,7 +2081,8 @@ struct GatewayState {
             bool prepared=false;
             bool adaptive=false, flashsr=false, ogg_opus=false, narration_controls=false;
             const auto active_gen = profiles->active();
-            auto job_engine = active_gen->offline ? active_gen->offline : jobs->engine_handle();
+            const auto& catalogs = *active_gen->catalogs;
+            auto job_engine = active_gen->offline;
             std::string recipe(job_engine->recipe()), voice_plan;
             std::string narration_controls_rec, narration_controls_plan;
             double speed=1.0;
@@ -2110,8 +2125,8 @@ struct GatewayState {
                     flashsr=requests_addons(config);
                     if (flashsr) {
                         if (!keyed || !book) throw InvalidPayload{};
-                        require_flashsr(config,addons.flash_offline);
-                        job_engine=addons.flash_offline;
+                        require_flashsr(config,active_gen->flash_offline);
+                        job_engine=active_gen->flash_offline;
                         recipe=job_engine->recipe();
                     }
                     const bool has_audio_format = config.contains("audioFormat");
@@ -2152,26 +2167,27 @@ struct GatewayState {
                     }
                     if (adaptive) {
                         if (!keyed || !book) throw InvalidPayload{};
-                        if (flashsr && flash_adaptive_offline.empty()) throw UnsupportedAudioAddon{};
+                        if (flashsr && catalogs.flash_adaptive_offline.empty()) throw UnsupportedAudioAddon{};
                         const auto requested=config.at("recipe").get<std::string_view>();
-                        const auto& mixed=flashsr ? mixed_flash_offline : mixed_offline;
-                        const auto& mixed_recipe=flashsr ? mixed_flash_offline_recipe : mixed_offline_recipe;
+                        const auto& mixed=flashsr ? catalogs.mixed_flash_offline : catalogs.mixed_offline;
+                        const auto& mixed_recipe=flashsr ? catalogs.mixed_flash_offline_recipe : catalogs.mixed_offline_recipe;
                         if (!mixed.empty() && requested==mixed_recipe) {
                             job_catalog=&mixed;
                             recipe=mixed_recipe;
-                        } else if (!flashsr && !legacy_adaptive_offline.empty() && requested==legacy_adaptive_offline_recipe) {
-                            job_catalog=&legacy_adaptive_offline;
-                            recipe=legacy_adaptive_offline_recipe;
+                        } else if (!flashsr && !catalogs.legacy_adaptive_offline.empty() &&
+                                   requested==catalogs.legacy_adaptive_offline_recipe) {
+                            job_catalog=&catalogs.legacy_adaptive_offline;
+                            recipe=catalogs.legacy_adaptive_offline_recipe;
                         } else {
-                            job_catalog=flashsr ? &flash_adaptive_offline : &adaptive_offline;
-                            recipe=flashsr ? flash_adaptive_offline_recipe : adaptive_offline_recipe;
+                            job_catalog=flashsr ? &catalogs.flash_adaptive_offline : &catalogs.adaptive_offline;
+                            recipe=flashsr ? catalogs.flash_adaptive_offline_recipe : catalogs.adaptive_offline_recipe;
                         }
                         require_adaptive(config,*job_catalog);
-                        private_offline=private_profiles(enrolled_voices(caller.id),true);
-                        if (job_catalog==&mixed_offline) private_job_catalog=&private_offline.mixed;
-                        else if (job_catalog==&mixed_flash_offline) private_job_catalog=&private_offline.mixed_flash;
-                        else if (job_catalog==&flash_adaptive_offline) private_job_catalog=&private_offline.flash;
-                        else if (job_catalog==&adaptive_offline) private_job_catalog=&private_offline.dry;
+                        private_offline=private_profiles(catalogs,enrolled_voices(caller.id),true);
+                        if (job_catalog==&catalogs.mixed_offline) private_job_catalog=&private_offline.mixed;
+                        else if (job_catalog==&catalogs.mixed_flash_offline) private_job_catalog=&private_offline.mixed_flash;
+                        else if (job_catalog==&catalogs.flash_adaptive_offline) private_job_catalog=&private_offline.flash;
+                        else if (job_catalog==&catalogs.adaptive_offline) private_job_catalog=&private_offline.dry;
                     }
                     if (config.at("recipe").get<std::string_view>()!=recipe) throw StaleRecipe{};
                     auto candidate=config.at("speed").get<double>();
@@ -2211,7 +2227,7 @@ struct GatewayState {
                             if (adaptive) {
                                 if (!selected_job_voice) selected_job_voice=selected;
                                 if (selected->rate()!=selected_job_voice->rate() ||
-                                    (job_catalog!=&mixed_offline && job_catalog!=&mixed_flash_offline &&
+                                    (job_catalog!=&catalogs.mixed_offline && job_catalog!=&catalogs.mixed_flash_offline &&
                                      selected->model_id()!=selected_job_voice->model_id()))
                                     throw UnsupportedAdaptiveVoice{};
                             }
@@ -2610,7 +2626,8 @@ struct GatewayState {
         const auto body = read_body(request, wire);
         if (!body) return;
         const auto active_gen = profiles->active();
-        const auto& active_live = active_gen->live ? active_gen->live : engine;
+        const auto& active_live = active_gen->live;
+        const auto& adaptive_live = active_gen->catalogs->adaptive_live;
 
         std::string input_text;
         std::string format = "wav";
@@ -2633,11 +2650,16 @@ struct GatewayState {
 
             if (!obj.contains("voice") || !obj.at("voice").is_string())
                 return wire.error(400, "unknown_voice");
-            const std::string voice = obj.at("voice").get<std::string>();
-            if (voice == "alloy" || voice == active_live->voice()) {
+            auto target = obj.at("voice").get<std::string_view>();
+            for (const auto& [alias, canonical] : openai_voice_aliases(active_live->voice())) {
+                if (target == alias) {
+                    target = canonical;
+                    break;
+                }
+            }
+            if (target == active_live->voice()) {
                 selected = active_live;
             } else {
-                const std::string target = (voice == "nova") ? std::string("holos-uk-f2") : voice;
                 for (const auto& alt : adaptive_live) {
                     if (alt->voice() == target) {
                         selected = alt;
@@ -3029,13 +3051,14 @@ struct GatewayState {
                 return descriptor;
             };
             const auto active_gen = profiles->active();
-            const auto& active_live = active_gen->live ? active_gen->live : engine;
+            const auto& active_live = active_gen->live;
+            const auto& catalogs = *active_gen->catalogs;
+            const auto& adaptive_live = catalogs.adaptive_live;
             Json live_desc = describe(*active_live, true);
             Json result{{"apiVersion",1},{"maxTextCodePoints",max_text},{"live",std::move(live_desc)}};
             result["offline"]=nullptr;
-            if (jobs) {
-                const auto& active_off = active_gen->offline ? active_gen->offline : jobs->engine_handle();
-                result["offline"]=describe(*active_off);
+            if (active_gen->offline) {
+                result["offline"]=describe(*active_gen->offline);
                 result["offline"].update(Json{{"cacheVersion",2},{"pauseMs",260},{"maxRequestBytes",2*1024*1024},
                                              {"maxChapters",256},{"maxBlocksPerChapter",1024},{"maxSegmentsPerBlock",16}});
             }
@@ -3142,7 +3165,6 @@ struct GatewayState {
                     return fmts;
                 };
                 Json voices = Json::array({std::string(active_live->voice())});
-                Json aliases = Json::object({{"alloy", std::string(active_live->voice())}});
                 Json voice_formats = Json::object({{std::string(active_live->voice()), formats_for_rate(active_live->rate())}});
                 bool all_voices_support_opus = supports_opus_rate(active_live->rate());
                 for (const auto& alt : adaptive_live) {
@@ -3153,8 +3175,10 @@ struct GatewayState {
                         voice_formats[vid] = formats_for_rate(alt->rate());
                         if (!supports_opus_rate(alt->rate())) all_voices_support_opus = false;
                     }
-                    if (vid == "holos-uk-f2")
-                        aliases["nova"] = vid;
+                }
+                Json aliases = Json::object();
+                for (const auto& [alias, canonical] : openai_voice_aliases(active_live->voice())) {
+                    if (voice_formats.contains(canonical)) aliases[std::string(alias)] = canonical;
                 }
                 Json formats = Json::array({"wav", "pcm"});
                 if (all_voices_support_opus) formats.push_back("opus");
@@ -3182,8 +3206,8 @@ struct GatewayState {
             const auto [voice_opt_count,voice_opt]=request.header("x-holos-voice-enrollment");
             const bool enrollment=owners && addons.voice_enrollment && voice_opt_count==1 && voice_opt=="1";
             const auto voice_snapshot=enrollment ? addons.voice_enrollment->snapshot(caller.id) : PrivateVoiceCatalogSnapshot{};
-            const auto private_live=private_profiles(voice_snapshot.voices,false);
-            const auto private_offline=private_profiles(voice_snapshot.voices,true);
+            const auto private_live=private_profiles(catalogs,voice_snapshot.voices,false);
+            const auto private_offline=private_profiles(catalogs,voice_snapshot.voices,true);
             if (enrollment) {
                 Json enrollment_doc{
                     {"version",1},
@@ -3198,7 +3222,7 @@ struct GatewayState {
                 if (owners->multi_owner()) enrollment_doc["ownerId"] = caller.id;
                 result["voiceEnrollment"] = std::move(enrollment_doc);
             }
-            if (!adaptive_live.empty() || !adaptive_offline.empty()) {
+            if (!adaptive_live.empty() || !catalogs.adaptive_offline.empty()) {
                 auto adaptive_descriptors=[&](const VoiceCatalog& catalog,const VoiceCatalog& private_entries={},bool is_live=false) {
                     Json result=Json::array();
                     for (const auto* entries:{&catalog,&private_entries}) for (const auto& voice:*entries) {
@@ -3215,29 +3239,34 @@ struct GatewayState {
                     if (!offline.empty()) descriptor["voiceTransitionPauseMs"]=135;
                     return descriptor;
                 };
-                const bool extended=!legacy_adaptive_live.empty();
+                const bool extended=!catalogs.legacy_adaptive_live.empty();
                 result["adaptiveVoices"]=extended
-                    ? describe_catalog(legacy_adaptive_live,legacy_adaptive_offline,legacy_adaptive_offline_recipe)
-                    : describe_catalog(adaptive_live,adaptive_offline,adaptive_offline_recipe,private_live.dry,private_offline.dry);
+                    ? describe_catalog(catalogs.legacy_adaptive_live,catalogs.legacy_adaptive_offline,
+                                       catalogs.legacy_adaptive_offline_recipe)
+                    : describe_catalog(adaptive_live,catalogs.adaptive_offline,catalogs.adaptive_offline_recipe,
+                                       private_live.dry,private_offline.dry);
                 if (extended)
-                    result["preparedVoiceCatalog"]=describe_catalog(adaptive_live,adaptive_offline,adaptive_offline_recipe,private_live.dry,private_offline.dry);
+                    result["preparedVoiceCatalog"]=describe_catalog(adaptive_live,catalogs.adaptive_offline,
+                        catalogs.adaptive_offline_recipe,private_live.dry,private_offline.dry);
                 const auto [extension_count,extension]=request.header("x-holos-voice-catalog");
-                if (extension_count==1 && extension=="mixed-pcm-v1" && !mixed_offline.empty()) {
-                    result["mixedVoiceCatalog"]=describe_catalog(mixed_live,mixed_offline,mixed_offline_recipe,private_live.mixed,private_offline.mixed);
-                    if (!mixed_flash_offline.empty())
-                        result["mixedFlashVoiceCatalog"]=describe_catalog(mixed_flash_live,mixed_flash_offline,mixed_flash_offline_recipe,private_live.mixed_flash,private_offline.mixed_flash);
+                if (extension_count==1 && extension=="mixed-pcm-v1" && !catalogs.mixed_offline.empty()) {
+                    result["mixedVoiceCatalog"]=describe_catalog(catalogs.mixed_live,catalogs.mixed_offline,
+                        catalogs.mixed_offline_recipe,private_live.mixed,private_offline.mixed);
+                    if (!catalogs.mixed_flash_offline.empty())
+                        result["mixedFlashVoiceCatalog"]=describe_catalog(catalogs.mixed_flash_live,catalogs.mixed_flash_offline,
+                            catalogs.mixed_flash_offline_recipe,private_live.mixed_flash,private_offline.mixed_flash);
                 }
-                if (!flash_adaptive_live.empty() || !flash_adaptive_offline.empty()) {
-                    Json combined{{"addons",{flashsr_addon_id}},{"live",adaptive_descriptors(flash_adaptive_live,private_live.flash,true)},
-                                  {"offline",adaptive_descriptors(flash_adaptive_offline,private_offline.flash)}};
-                    if (!flash_adaptive_offline.empty()) {
-                        combined["offlineRecipe"]=flash_adaptive_offline_recipe;
+                if (!catalogs.flash_adaptive_live.empty() || !catalogs.flash_adaptive_offline.empty()) {
+                    Json combined{{"addons",{flashsr_addon_id}},{"live",adaptive_descriptors(catalogs.flash_adaptive_live,private_live.flash,true)},
+                                  {"offline",adaptive_descriptors(catalogs.flash_adaptive_offline,private_offline.flash)}};
+                    if (!catalogs.flash_adaptive_offline.empty()) {
+                        combined["offlineRecipe"]=catalogs.flash_adaptive_offline_recipe;
                         combined["voiceTransitionPauseMs"]=135;
                     }
                     result["adaptiveVoices"]["audioAddons"]=Json::array({std::move(combined)});
                 }
             }
-            if (addons.flash_live || addons.flash_offline) {
+            if (active_gen->flash_live || active_gen->flash_offline) {
                 auto addon_descriptors=[&](const EngineHandle& engine, bool is_live) {
                     Json result=Json::array();
                     if (engine) {
@@ -3248,8 +3277,8 @@ struct GatewayState {
                     }
                     return result;
                 };
-                result["audioAddons"]={{"version",1},{"live",addon_descriptors(addons.flash_live,true)},
-                    {"offline",addon_descriptors(addons.flash_offline,false)}};
+                result["audioAddons"]={{"version",1},{"live",addon_descriptors(active_gen->flash_live,true)},
+                    {"offline",addon_descriptors(active_gen->flash_offline,false)}};
             }
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
             if (addons.paragraph_pacing)
@@ -3274,16 +3303,13 @@ struct GatewayState {
                 jobs->fill_runtime_state(runtime_state);
             }
             const auto active_gen = profiles->active();
-            const auto& active_live = active_gen->live ? active_gen->live : engine;
+            const auto& active_live = active_gen->live;
             auto snapshot = timings->snapshot(runtime_state);
             snapshot["backend"] = active_live->backend();
             snapshot["device"] = bounded_device_label(active_live->device());
-            if (jobs) {
-                const auto& active_off = active_gen->offline ? active_gen->offline : jobs->engine_handle();
-                if (active_off) {
-                    snapshot["offlineBackend"] = active_off->backend();
-                    snapshot["offlineDevice"] = bounded_device_label(active_off->device());
-                }
+            if (const auto& active_off = active_gen->offline) {
+                snapshot["offlineBackend"] = active_off->backend();
+                snapshot["offlineDevice"] = bounded_device_label(active_off->device());
             }
             return wire.json(200, snapshot.dump());
         }
@@ -3303,6 +3329,11 @@ struct GatewayState {
                     gen.offline ? std::string(gen.offline->recipe()) : std::string{}
                 };
             });
+            auto worker = [](const WorkerWarmup& w) -> nlohmann::json {
+                if (!w.presets) return nullptr;
+                return {{"presets", w.presets}, {"probes", w.probes},
+                        {"warmed", w.probes != 0}, {"warmupMs", w.ms}};
+            };
             nlohmann::json doc{
                 {"generation", snap.generation},
                 {"profileId", snap.profile_id},
@@ -3310,6 +3341,11 @@ struct GatewayState {
                 {"warmed", snap.warmed},
                 {"initMs", snap.init_ms},
                 {"warmupMs", snap.warmup_ms},
+                {"warmup", {
+                    {"live", worker(snap.warmup.live)}, {"offline", worker(snap.warmup.offline)},
+                    {"mixedLive", worker(snap.warmup.mixed_live)}, {"mixedOffline", worker(snap.warmup.mixed_offline)},
+                    {"flashLive", worker(snap.warmup.flash_live)}, {"flashOffline", worker(snap.warmup.flash_offline)}
+                }},
                 {"liveRecipe", snap.live_recipe},
                 {"offlineRecipe", snap.offline_recipe.empty() ? nlohmann::json(nullptr) : nlohmann::json(snap.offline_recipe)},
                 {"activePlay", active_play},
@@ -3325,7 +3361,7 @@ struct GatewayState {
         }
         if (request.path == "/v1/voices" && request.method == "GET") {
             const auto active_gen = profiles->active();
-            const auto& active_live = active_gen->live ? active_gen->live : engine;
+            const auto& active_live = active_gen->live;
             nlohmann::json voice{{"id",active_live->voice()},{"language","uk-UA"},{"sample_rate",active_live->rate()},
                                  {"format","pcm_s16le"},{"channels",1}};
             return wire.json(200,nlohmann::json{{"voices",{voice}}}.dump());
@@ -3339,11 +3375,12 @@ struct GatewayState {
         const auto body = read_body(request, wire);
         if (!body) return;
         const auto active_gen = profiles->active();
-        const auto& active_live = active_gen->live ? active_gen->live : engine;
+        const auto& catalogs = *active_gen->catalogs;
         std::optional<Payload> parsed;
         try {
-            const auto enrolled=owners ? private_profiles(enrolled_voices(caller.id),false) : PrivateProfiles{};
-            parsed=parse_payload(*body,active_live,adaptive_live,addons.flash_live,flash_adaptive_live,mixed_live,mixed_flash_live,enrolled);
+            const auto enrolled=owners ? private_profiles(catalogs,enrolled_voices(caller.id),false) : PrivateProfiles{};
+            parsed=parse_payload(*body,active_gen->live,catalogs.adaptive_live,active_gen->flash_live,
+                                 catalogs.flash_adaptive_live,catalogs.mixed_live,catalogs.mixed_flash_live,enrolled);
         }
         catch (const UnsupportedTextMode&) { return wire.error(422,"unsupported_text_mode"); }
         catch (const UnsupportedAdaptiveVoice&) { return wire.error(422,"adaptive_voice_unavailable"); }
@@ -3669,13 +3706,9 @@ void PcmSink::emit_span(TimingSpan span) {
     if (on_span_ && !cancelled()) on_span_(span);
 }
 
-Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view token, std::shared_ptr<Engine> engine, std::shared_ptr<Engine> offline,
-                 AdaptiveEngines adaptive, AudioAddonEngines addons)
-    : state_(std::make_shared<GatewayState>()) {
-    if (!engine) throw std::invalid_argument("engine is required");
-    state_->adaptive_live=make_voice_catalog(engine,std::move(adaptive.live));
-    state_->adaptive_offline=make_voice_catalog(offline,std::move(adaptive.offline));
-    state_->adaptive_offline_recipe=adaptive_recipe(state_->adaptive_offline);
+ProfileCatalogs::ProfileCatalogs(const ProfileGeneration& profile)
+    : adaptive_live(make_voice_catalog(profile.live,profile.adaptive.live)),
+      adaptive_offline(make_voice_catalog(profile.offline,profile.adaptive.offline)) {
     const auto legacy_catalog=[](const VoiceCatalog& catalog,const EngineHandle& primary) {
         VoiceCatalog legacy;
         if (primary) {
@@ -3685,56 +3718,48 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
         }
         return legacy;
     };
-    if (const auto legacy=legacy_catalog(state_->adaptive_live,engine); legacy.size()!=state_->adaptive_live.size()) {
-        state_->legacy_adaptive_live=legacy;
-        state_->legacy_adaptive_offline=legacy_catalog(state_->adaptive_offline,offline);
-        state_->legacy_adaptive_offline_recipe=adaptive_recipe(state_->legacy_adaptive_offline);
+    if (auto legacy=legacy_catalog(adaptive_live,profile.live); legacy.size()!=adaptive_live.size()) {
+        legacy_adaptive_live=std::move(legacy);
+        legacy_adaptive_offline=legacy_catalog(adaptive_offline,profile.offline);
     }
-    check_addon_catalog(engine,addons.flash_live);
-    check_addon_catalog(offline,addons.flash_offline);
-    state_->flash_adaptive_live=make_flash_adaptive(state_->adaptive_live,addons.flash_live,std::move(addons.flash_adaptive.live));
-    state_->flash_adaptive_offline=make_flash_adaptive(state_->adaptive_offline,addons.flash_offline,std::move(addons.flash_adaptive.offline));
-    if (!state_->flash_adaptive_live.empty() && !state_->flash_adaptive_offline.empty()) {
+    check_addon_catalog(profile.live,profile.flash_live);
+    check_addon_catalog(profile.offline,profile.flash_offline);
+    flash_adaptive_live=make_flash_adaptive(adaptive_live,profile.flash_live,profile.flash_adaptive.live);
+    flash_adaptive_offline=make_flash_adaptive(adaptive_offline,profile.flash_offline,profile.flash_adaptive.offline);
+    if (!flash_adaptive_live.empty() && !flash_adaptive_offline.empty()) {
         const auto matches=[](const auto& live,const auto& saved) {
             return live->voice()==saved->voice() && live->recipe()==saved->recipe() &&
                    live->rate()==saved->rate() && live->model_id()==saved->model_id() &&
                    live->backend()==saved->backend();
         };
-        if (!std::equal(state_->flash_adaptive_live.begin(),state_->flash_adaptive_live.end(),
-                        state_->flash_adaptive_offline.begin(),state_->flash_adaptive_offline.end(),matches))
+        if (!std::equal(flash_adaptive_live.begin(),flash_adaptive_live.end(),
+                        flash_adaptive_offline.begin(),flash_adaptive_offline.end(),matches))
             throw std::invalid_argument("flashsr adaptive live/offline profiles differ");
     }
-    state_->flash_adaptive_offline_recipe=adaptive_recipe(state_->flash_adaptive_offline,true);
-    if (!state_->legacy_adaptive_live.empty() && !state_->adaptive_offline.empty()) {
-        state_->mixed_live=make_pcm48_catalog(state_->adaptive_live);
-        state_->mixed_offline=make_pcm48_catalog(state_->adaptive_offline);
-        if (!state_->flash_adaptive_live.empty() && !state_->flash_adaptive_offline.empty()) {
-            state_->mixed_flash_live=make_pcm48_catalog(state_->adaptive_live,state_->flash_adaptive_live);
-            state_->mixed_flash_offline=make_pcm48_catalog(state_->adaptive_offline,state_->flash_adaptive_offline);
+    if (!legacy_adaptive_live.empty() && !adaptive_offline.empty()) {
+        mixed_live=make_pcm48_catalog(adaptive_live);
+        mixed_offline=make_pcm48_catalog(adaptive_offline);
+        if (!flash_adaptive_live.empty() && !flash_adaptive_offline.empty()) {
+            mixed_flash_live=make_pcm48_catalog(adaptive_live,flash_adaptive_live);
+            mixed_flash_offline=make_pcm48_catalog(adaptive_offline,flash_adaptive_offline);
         }
     }
-    if (!state_->adaptive_offline.empty()) {
-        state_->adaptive_offline = wrap_adaptive_offline_catalog(state_->adaptive_offline);
-        state_->adaptive_offline_recipe = adaptive_recipe(state_->adaptive_offline);
-    }
-    if (!state_->legacy_adaptive_offline.empty()) {
-        state_->legacy_adaptive_offline = wrap_adaptive_offline_catalog(state_->legacy_adaptive_offline);
-        state_->legacy_adaptive_offline_recipe = adaptive_recipe(state_->legacy_adaptive_offline);
-    }
-    if (!state_->flash_adaptive_offline.empty()) {
-        state_->flash_adaptive_offline = wrap_adaptive_offline_catalog(state_->flash_adaptive_offline);
-        state_->flash_adaptive_offline_recipe = adaptive_recipe(state_->flash_adaptive_offline, true);
-    }
-    if (!state_->mixed_offline.empty()) {
-        state_->mixed_offline = wrap_adaptive_offline_catalog(state_->mixed_offline);
-        state_->mixed_offline_recipe = adaptive_recipe(state_->mixed_offline);
-    }
-    if (!state_->mixed_flash_offline.empty()) {
-        state_->mixed_flash_offline = wrap_adaptive_offline_catalog(state_->mixed_flash_offline);
-        state_->mixed_flash_offline_recipe = adaptive_recipe(state_->mixed_flash_offline, true);
-    }
+    const auto finalize=[](VoiceCatalog& catalog, bool flash=false) {
+        catalog=wrap_adaptive_offline_catalog(catalog);
+        return adaptive_recipe(catalog,flash);
+    };
+    adaptive_offline_recipe=finalize(adaptive_offline);
+    legacy_adaptive_offline_recipe=finalize(legacy_adaptive_offline);
+    flash_adaptive_offline_recipe=finalize(flash_adaptive_offline,true);
+    mixed_offline_recipe=finalize(mixed_offline);
+    mixed_flash_offline_recipe=finalize(mixed_flash_offline,true);
+}
+
+Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view token, std::shared_ptr<Engine> engine, std::shared_ptr<Engine> offline,
+                 AdaptiveEngines adaptive, AudioAddonEngines addons)
+    : state_(std::make_shared<GatewayState>()) {
+    if (!engine) throw std::invalid_argument("engine is required");
     state_->addons=std::move(addons);
-    state_->engine = std::move(engine);
     if (bind.empty() || bind.find('\0') != std::string_view::npos) throw std::invalid_argument("numeric bind required");
     const std::string literal(bind);
     sockaddr_in ipv4{};
@@ -3764,7 +3789,7 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
     }
     if (state_->addons.paragraph_pacing) {
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
-        if (!loopback || !state_->owners || !offline || !state_->engine->supports_prepared_text() ||
+        if (!loopback || !state_->owners || !offline || !engine->supports_prepared_text() ||
             !offline->supports_prepared_text())
             throw std::invalid_argument("paragraph pacing requires authenticated loopback prepared narration");
 #else
@@ -3781,7 +3806,7 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
     }
     if (state_->addons.contextual_stress) {
 #ifdef HOLOS_CONTEXTUAL_STRESS
-        if (!loopback || !state_->owners || !offline || !state_->engine->supports_prepared_text() ||
+        if (!loopback || !state_->owners || !offline || !engine->supports_prepared_text() ||
             !offline->supports_prepared_text())
             throw std::invalid_argument("contextual stress requires authenticated loopback prepared narration");
 #else
@@ -3789,7 +3814,7 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
 #endif
     }
     if (!loopback && !state_->owners) throw std::invalid_argument("non-loopback bind requires bearer token");
-    if (!state_->owners && (!state_->adaptive_offline.empty() || state_->addons.flash_offline))
+    if (!state_->owners && (!adaptive.offline.empty() || state_->addons.flash_offline))
         throw std::invalid_argument("optional jobs require auth");
     if (!state_->owners && state_->addons.search_store)
         throw std::invalid_argument("search store requires auth");
@@ -3798,25 +3823,30 @@ Gateway::Gateway(std::string_view bind, std::uint16_t port, std::string_view tok
     if (state_->addons.timing_diagnostics) state_->timings = std::make_shared<TimingDiagnostics>();
     ProfileGeneration initial_profile;
     initial_profile.profile_id = state_->addons.profile_id.empty()
-        ? std::string(state_->engine->recipe())
+        ? std::string(engine->recipe())
         : state_->addons.profile_id;
-    initial_profile.live = state_->engine;
+    initial_profile.live = std::move(engine);
     initial_profile.offline = (offline && state_->owners) ? offline : nullptr;
+    initial_profile.adaptive = std::move(adaptive);
+    initial_profile.flash_live = std::move(state_->addons.flash_live);
+    initial_profile.flash_offline = std::move(state_->addons.flash_offline);
+    initial_profile.flash_adaptive = std::move(state_->addons.flash_adaptive);
+    initial_profile.catalogs = std::make_shared<const ProfileCatalogs>(initial_profile);
     initial_profile.warmed = state_->addons.warmed;
     initial_profile.init_ms = state_->addons.init_ms;
     initial_profile.warmup_ms = state_->addons.warmup_ms;
+    initial_profile.warmup = state_->addons.warmup;
     ProfileBudgetPolicy budget_policy;
     budget_policy.memory_budget_bytes = state_->addons.memory_budget_bytes;
     budget_policy.memory_reader = state_->addons.memory_reader;
     state_->profiles = std::make_unique<ProfileRegistry>(std::move(initial_profile), std::move(budget_policy));
-    state_->engine.reset();
     if (offline && state_->owners) {
         const std::size_t max_total_jobs = state_->owners->multi_owner()
             ? std::min<std::size_t>(64, std::max<std::size_t>(
                   default_owner_max_active_jobs,
                   state_->owners->owner_count() * default_owner_max_active_jobs))
             : default_owner_max_active_jobs;
-        state_->jobs = std::make_unique<Jobs>(std::move(offline), state_->timings, std::move(state_->addons.jobs_clock), max_total_jobs);
+        state_->jobs = std::make_unique<Jobs>(state_->timings, std::move(state_->addons.jobs_clock), max_total_jobs);
     }
     Fd fd(::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     if (fd.get() < 0) throw std::system_error(errno, std::generic_category(), "socket setup failed");
@@ -3850,9 +3880,25 @@ std::shared_ptr<const ProfileGeneration> Gateway::active_profile() const {
 
 std::shared_ptr<const ProfileGeneration> Gateway::stage_and_activate(
     std::function<ProfileGeneration()> loader) {
-    auto next = state_->profiles->stage_and_activate(std::move(loader));
-    if (state_->jobs && next && next->offline) state_->jobs->set_engine(next->offline);
-    return next;
+    return state_->profiles->stage_and_activate([&] {
+        if (!loader) throw RuntimeError("invalid_profile_loader");
+        auto candidate = loader();
+        if (!candidate.live) throw RuntimeError("invalid_profile_generation");
+        // The authenticated spool and these model-bound services have gateway
+        // lifetimes. Never publish a profile they cannot serve consistently.
+        const auto& addons = state_->addons;
+        if (static_cast<bool>(candidate.offline) != static_cast<bool>(state_->jobs) ||
+            addons.private_voice || addons.emotion ||
+            ((addons.paragraph_pacing || addons.contextual_stress) &&
+             (!candidate.live->supports_prepared_text() || !candidate.offline->supports_prepared_text())))
+            throw RuntimeError("incompatible_profile_generation");
+        try {
+            candidate.catalogs = std::make_shared<const ProfileCatalogs>(candidate);
+        } catch (const std::invalid_argument&) {
+            throw RuntimeError("invalid_profile_catalog");
+        }
+        return candidate;
+    });
 }
 
 std::size_t Gateway::retire_under_pressure() {

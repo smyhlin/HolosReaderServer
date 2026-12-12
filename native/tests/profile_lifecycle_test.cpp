@@ -5,7 +5,6 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <cstring>
 #include <iostream>
 #include <mutex>
 #include <netinet/in.h>
@@ -29,18 +28,22 @@ class LifecycleEngine final : public holos::Engine {
     std::string recipe_;
     std::int16_t sample_value_;
     Gate* gate_;
-    std::shared_ptr<std::atomic<int>> destroyed_counter_;
+    std::string voice_;
+    int rate_;
 public:
-    LifecycleEngine(std::string recipe, std::int16_t sample_value,
-                    Gate* gate = nullptr,
-                    std::shared_ptr<std::atomic<int>> destroyed_counter = nullptr)
-        : recipe_(std::move(recipe)), sample_value_(sample_value),
-          gate_(gate), destroyed_counter_(std::move(destroyed_counter)) {}
-    ~LifecycleEngine() override {
-        if (destroyed_counter_) destroyed_counter_->fetch_add(1, std::memory_order_acq_rel);
-    }
+    LifecycleEngine(std::string recipe, std::int16_t sample_value, Gate* gate = nullptr,
+                    std::string_view voice = holos::voice_id, int rate = holos::sample_rate)
+        : recipe_(std::move(recipe)), sample_value_(sample_value), gate_(gate), voice_(voice), rate_(rate) {}
     std::string_view recipe() const noexcept override { return recipe_; }
+    std::string_view voice() const noexcept override { return voice_; }
+    std::string_view model_id() const noexcept override { return "fixture"; }
+    int rate() const noexcept override { return rate_; }
     std::string_view backend() const noexcept override { return "test-lifecycle"; }
+    bool supports_prepared_text() const noexcept override { return true; }
+    bool valid_prepared_text(std::string_view text) const override { return !text.empty(); }
+    holos::EngineResult synthesize_prepared(std::string_view text, float speed, holos::PcmSink& sink) override {
+        return synthesize(text, speed, sink);
+    }
     holos::EngineResult synthesize(std::string_view, float, holos::PcmSink& sink) override {
         if (gate_) {
             std::unique_lock lock(gate_->mu);
@@ -113,12 +116,130 @@ void require(bool cond, const char* msg) {
     }
 }
 
+using Json = nlohmann::json;
+
+Json get_json(std::uint16_t port, const std::string& token, const std::string& path) {
+    const auto response = http_request(port, make_request("GET", path, token));
+    require(response.status == 200, "GET returned 200");
+    return Json::parse(response.body);
+}
+
+void wait_ready(std::uint16_t port, const std::string& token, const std::string& path, const std::string& recipe) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        const auto status = get_json(port, token, path);
+        require(status.at("recipe") == recipe, "Save status preserves submitted recipe");
+        if (status.at("state") == "ready") return;
+        require(status.at("state") == "queued" || status.at("state") == "rendering", "Save job still running");
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    } while (std::chrono::steady_clock::now() < deadline);
+    require(false, "Save job did not finish");
+}
+
+void check_pcm(const HttpResponse& response, bool wav, int marker) {
+    require(response.status == 200, "audio returned 200");
+    const auto chunk = response.body.find("\r\n");
+    require(wav || chunk != std::string::npos, "live audio has chunk header");
+    const auto offset = wav ? 44 : chunk + 2;
+    require(response.body.size() >= offset + 2, "audio includes a PCM sample");
+    const auto lo = static_cast<unsigned char>(response.body[offset]);
+    const auto hi = static_cast<unsigned char>(response.body[offset + 1]);
+    require((lo | (hi << 8)) == marker, "audio has expected generation and voice marker");
+}
+
+constexpr std::string_view alt_voice = "holos-uk-f2";
+
+holos::AdaptiveEngines alternates(const std::string& recipe, int live_marker, int save_marker, int rate = 24000) {
+    return {{std::make_shared<LifecycleEngine>(recipe, live_marker, nullptr, alt_voice, rate)},
+            {std::make_shared<LifecycleEngine>(recipe, save_marker, nullptr, alt_voice, rate)}};
+}
+
+std::string voice_recipe(const Json& voices) {
+    for (const auto& voice : voices) {
+        if (voice.at("voice") == alt_voice) return voice.at("recipe").get<std::string>();
+    }
+    throw std::runtime_error("missing adaptive preset");
+}
+
+void check_adaptive(std::uint16_t port, const std::string& token, const Json& old_catalog,
+                    const Json& new_catalog) {
+    const auto old_live = voice_recipe(old_catalog.at("live"));
+    const auto new_live = voice_recipe(new_catalog.at("live"));
+    const auto old_saved = voice_recipe(old_catalog.at("offline"));
+    const auto new_saved = voice_recipe(new_catalog.at("offline"));
+    const auto old_recipe = old_catalog.at("offlineRecipe").get<std::string>();
+    const auto new_recipe = new_catalog.at("offlineRecipe").get<std::string>();
+    require(old_live == "alt-gen1" && new_live == "alt-gen2", "adaptive Play catalog cut over");
+    require(old_saved != new_saved && old_recipe != new_recipe, "adaptive Save recipes changed together");
+
+    auto play = [&](const std::string& recipe) {
+        Json body{{"text", "Привіт"}, {"voice", alt_voice}, {"recipe", recipe},
+                  {"textMode", holos::prepared_text_mode}, {"adaptiveVoiceVersion", 1}};
+        return http_request(port, make_request("POST", "/v1/synthesize", token, body.dump()));
+    };
+    require(play(old_live).status == 412, "stale adaptive Play rejected");
+    const auto fresh = play(new_live);
+    require(fresh.headers.find("X-Holos-Recipe: " + new_live) != std::string::npos, "adaptive Play recipe header");
+    check_pcm(fresh, false, 3333);
+
+    const std::string path = "/v1/jobs/cccccccccccccccccccccccccccccccc";
+    auto save = [&](const std::string& catalog_recipe, const std::string& segment_recipe) {
+        Json segment{{"text", "Привіт"}, {"voice", alt_voice}, {"recipe", segment_recipe}};
+        Json block{{"id", 1}, {"segments", Json::array({segment})}};
+        Json chapter{{"id", 7}, {"blocks", Json::array({block})}};
+        Json config{{"speed", 1.0}, {"recipe", catalog_recipe},
+                    {"textMode", holos::prepared_text_mode}, {"adaptiveVoiceVersion", 1}};
+        Json body{{"config", config}, {"chapters", Json::array({chapter})}};
+        return http_request(port, make_request("PUT", path, token, body.dump()));
+    };
+    require(save(old_recipe, old_saved).status == 412, "stale adaptive Save catalog rejected");
+    require(save(new_recipe, old_saved).status == 412, "stale adaptive Save segment rejected");
+    const auto submitted = save(new_recipe, new_saved);
+    require(submitted.status == 202 && Json::parse(submitted.body).at("recipe") == new_recipe,
+            "fresh adaptive Save receipt matches capabilities");
+    wait_ready(port, token, path, new_recipe);
+    check_pcm(http_request(port, make_request("GET", path + "/chapters/7/chapter.wav", token)), true, 4444);
+}
+
+void reject_topology_change(holos::Gateway& gateway, const std::string& token, bool paired) {
+    const auto port = gateway.port();
+    const auto before = get_json(port, token, "/v1/diagnostics/models");
+    const auto capabilities = get_json(port, token, "/v1/capabilities");
+    bool rejected = false;
+    try {
+        gateway.stage_and_activate([&] {
+            holos::ProfileGeneration candidate;
+            candidate.live = std::make_shared<LifecycleEngine>("other-live", 7777);
+            if (!paired) candidate.offline = std::make_shared<LifecycleEngine>("other-save", 8888);
+            return candidate;
+        });
+    } catch (const holos::RuntimeError& error) {
+        rejected = std::string_view(error.what()) == "incompatible_profile_generation";
+    }
+    require(rejected, "changing Save availability requires restart");
+    const auto after = get_json(port, token, "/v1/diagnostics/models");
+    require(after.at("generation") == before.at("generation") &&
+            after.at("failedActivations") == before.at("failedActivations").get<int>() + 1,
+            "incompatible activation counted without publication");
+    require(capabilities == get_json(port, token, "/v1/capabilities"), "capabilities unchanged on rejection");
+    require(after.at("liveRecipe") == capabilities.at("live").at("recipe"), "Play diagnostics match capabilities");
+    require(after.at("offlineRecipe").is_null() == !paired && capabilities.at("offline").is_null() == !paired,
+            "Save availability unchanged");
+    if (paired) {
+        require(after.at("offlineRecipe") == capabilities.at("offline").at("recipe"), "Save diagnostics match capabilities");
+    } else {
+        auto response = http_request(port, make_request("PUT", "/v1/jobs/dddddddddddddddddddddddddddddddd", token,
+            R"({"config":{"recipe":"other-save","speed":1},"blocks":[{"id":1,"text":"Привіт"}]})"));
+        require(response.status == 404, "live-only gateway still has no Save worker");
+        check_pcm(http_request(port, make_request("POST", "/v1/synthesize", token, R"({"text":"Привіт"})")), false, 2222);
+    }
+}
+
 } // namespace
 
 int main() {
     const std::string token = "0123456789abcdef0123456789abcdef";
     Gate play_gate, save_gate;
-    auto gen1_destroyed = std::make_shared<std::atomic<int>>(0);
     std::atomic<std::uint64_t> fake_rss{200ULL * 1024 * 1024};
 
     holos::AudioAddonEngines addons;
@@ -133,24 +254,32 @@ int main() {
                                      fake_rss.load(std::memory_order_acquire)};
     };
 
-    auto gen1_live = std::make_shared<LifecycleEngine>("holos-fp32-gen1", 1111, &play_gate, gen1_destroyed);
-    auto gen1_off = std::make_shared<LifecycleEngine>("holos-fp32-gen1", 1111, &save_gate, gen1_destroyed);
-
-    holos::Gateway gw("127.0.0.1", 0, token, gen1_live, gen1_off, {}, std::move(addons));
-    // Release local handles so only Gateway / ProfileRegistry / Jobs hold gen1 engines.
-    gen1_live.reset();
-    gen1_off.reset();
+    auto gen1_live = std::make_shared<LifecycleEngine>("holos-fp32-gen1", 1111, &play_gate);
+    auto gen1_off = std::make_shared<LifecycleEngine>("holos-fp32-gen1", 1111, &save_gate);
+    auto adaptive = alternates("alt-gen1", 1122, 1133);
+    addons.flash_live = std::make_shared<LifecycleEngine>("flash-gen1", 1144, nullptr, holos::voice_id, 48000);
+    addons.flash_offline = std::make_shared<LifecycleEngine>("flash-gen1", 1155, nullptr, holos::voice_id, 48000);
+    addons.flash_adaptive = alternates("flash-alt-gen1", 1166, 1177, 48000);
+    const std::vector<std::weak_ptr<holos::Engine>> old_engines{
+        gen1_live, gen1_off, adaptive.live.front(), adaptive.offline.front(),
+        addons.flash_live, addons.flash_offline, addons.flash_adaptive.live.front(), addons.flash_adaptive.offline.front()
+    };
+    holos::Gateway gw("127.0.0.1", 0, token, std::move(gen1_live), std::move(gen1_off),
+                      std::move(adaptive), std::move(addons));
 
     const auto port = gw.port();
     std::thread server([&] { gw.serve(); });
 
     // 1. Verify initial capabilities and /v1/diagnostics/models
+    Json old_catalog;
     {
         auto caps = http_request(port, make_request("GET", "/v1/capabilities", token));
         require(caps.status == 200, "initial capabilities 200");
         auto j = nlohmann::json::parse(caps.body);
         require(j.at("live").at("recipe") == "holos-fp32-gen1", "initial live recipe gen1");
         require(j.at("offline").at("recipe") == "holos-fp32-gen1", "initial offline recipe gen1");
+        old_catalog = j.at("adaptiveVoices");
+        require(old_catalog.contains("audioAddons"), "initial FlashSR catalog available");
 
         auto diag = http_request(port, make_request("GET", "/v1/diagnostics/models", token));
         require(diag.status == 200, "initial diagnostics/models 200");
@@ -200,6 +329,38 @@ int main() {
         require(diag.failed_activations == 2, "failedActivations == 2");
         require(!diag.within_budget, "diagnostics reports over budget");
         fake_rss.store(220ULL * 1024 * 1024, std::memory_order_release);
+        threw = false;
+        try {
+            gw.stage_and_activate([] {
+                holos::ProfileGeneration candidate;
+                candidate.live = std::make_shared<LifecycleEngine>("large-live", 9999);
+                candidate.offline = std::make_shared<LifecycleEngine>("large-save", 9999);
+                candidate.estimated_bytes = UINT64_MAX;
+                return candidate;
+            });
+        } catch (const holos::RuntimeError& e) {
+            threw = std::string_view(e.what()) == "memory_budget_exceeded";
+        }
+        require(threw && gw.profile_diagnostics().generation == 1, "candidate estimate cannot wrap around budget");
+    }
+
+    // Catalog validation is part of staging, not a second commit after activation.
+    {
+        bool rejected = false;
+        try {
+            gw.stage_and_activate([] {
+                holos::ProfileGeneration candidate;
+                candidate.live = std::make_shared<LifecycleEngine>("bad-live", 9999);
+                candidate.offline = std::make_shared<LifecycleEngine>("bad-save", 9999);
+                candidate.adaptive.live.push_back(candidate.live);
+                return candidate;
+            });
+        } catch (const holos::RuntimeError& error) {
+            rejected = std::string_view(error.what()) == "invalid_profile_catalog";
+        }
+        require(rejected && gw.profile_diagnostics().generation == 1, "duplicate voice did not publish");
+        require(get_json(port, token, "/v1/capabilities").at("adaptiveVoices") == old_catalog,
+                "invalid catalog left previous generation intact");
     }
 
     // 4. Start in-flight Play and Save on gen1, then stage & activate gen2 mid-flight
@@ -209,19 +370,19 @@ int main() {
             port, make_request("POST", "/v1/synthesize", token, R"({"text":"Привіт","speed":1.0})"));
     });
     const std::string gen1_job_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    auto save_submit = http_request(
-        port, make_request("PUT", "/v1/jobs/" + gen1_job_id, token,
-                           R"({"config":{"recipe":"holos-fp32-gen1","speed":1.0},"blocks":[{"id":1,"text":"Привіт"}]})"));
+    const auto gen1_request = make_request("PUT", "/v1/jobs/" + gen1_job_id, token,
+        R"({"config":{"recipe":"holos-fp32-gen1","speed":1.0},"blocks":[{"id":1,"text":"Привіт"}]})");
+    auto save_submit = http_request(port, gen1_request);
     require(save_submit.status == 202, "gen1 save accepted 202");
 
     // Wait until BOTH gen1 Play and gen1 Save are actively inside synthesize()
     {
         std::unique_lock l1(play_gate.mu);
-        play_gate.cv.wait(l1, [&] { return play_gate.entered; });
+        require(play_gate.cv.wait_for(l1, std::chrono::seconds(5), [&] { return play_gate.entered; }), "Play entered");
     }
     {
         std::unique_lock l2(save_gate.mu);
-        save_gate.cv.wait(l2, [&] { return save_gate.entered; });
+        require(save_gate.cv.wait_for(l2, std::chrono::seconds(5), [&] { return save_gate.entered; }), "Save entered");
     }
 
     // Activate gen2 while gen1 Play & Save are mid-flight
@@ -230,6 +391,7 @@ int main() {
         g.profile_id = "holos-int8";
         g.live = std::make_shared<LifecycleEngine>("holos-int8-gen2", 2222);
         g.offline = std::make_shared<LifecycleEngine>("holos-int8-gen2", 2222);
+        g.adaptive = alternates("alt-gen2", 3333, 4444);
         g.warmed = true;
         g.init_ms = 88.0;
         g.warmup_ms = 21.0;
@@ -239,11 +401,15 @@ int main() {
     require(gw.retire_under_pressure() == 1, "gen1 still pinned while Play/Save in flight");
 
     // Verify capabilities & diagnostics immediately reflect gen2
+    Json new_catalog;
     {
         auto caps = http_request(port, make_request("GET", "/v1/capabilities", token));
         auto j = nlohmann::json::parse(caps.body);
         require(j.at("live").at("recipe") == "holos-int8-gen2", "capabilities live immediately gen2");
         require(j.at("offline").at("recipe") == "holos-int8-gen2", "capabilities offline immediately gen2");
+        new_catalog = j.at("adaptiveVoices");
+        require(!j.contains("audioAddons") && !new_catalog.contains("audioAddons"),
+                "omitted FlashSR profiles do not survive activation");
 
         auto diag = http_request(port, make_request("GET", "/v1/diagnostics/models", token));
         auto dj = nlohmann::json::parse(diag.body);
@@ -264,71 +430,58 @@ int main() {
     save_gate.cv.notify_all();
 
     play_thread.join();
-    require(inflight_play_resp.status == 200, "in-flight gen1 play 200");
+    check_pcm(inflight_play_resp, false, 1111);
     require(inflight_play_resp.headers.find("X-Holos-Recipe: holos-fp32-gen1") != std::string::npos,
             "in-flight gen1 play kept gen1 recipe header");
 
-    // Poll gen1 save job until ready, verify receipt matches gen1
-    for (int i = 0; i < 100; ++i) {
-        auto st = http_request(port, make_request("GET", "/v1/jobs/" + gen1_job_id, token));
-        auto sj = nlohmann::json::parse(st.body);
-        if (sj.at("state") == "ready") {
-            require(sj.at("recipe") == "holos-fp32-gen1", "in-flight gen1 save status recipe == gen1");
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    // Completed jobs keep their receipt and downloads, not the archived model sessions.
+    wait_ready(port, token, "/v1/jobs/" + gen1_job_id, "holos-fp32-gen1");
+    require(gw.retire_under_pressure() == 0, "finished jobs release their generation before deletion");
+    for (const auto& engine : old_engines) require(engine.expired(), "old engine expired while job still downloadable");
+    const auto retry = http_request(port, gen1_request);
+    require(retry.status == 202 && retry.body == save_submit.body, "exact retry preserves old receipt after activation");
     auto ready_doc = http_request(port, make_request("GET", "/v1/jobs/" + gen1_job_id + "/chapter.wav.ready", token));
     require(ready_doc.status == 200, "gen1 ready artifact 200");
     require(ready_doc.body.find("version=2\n") != std::string::npos, "gen1 chapter.wav.ready v2 valid");
     auto wav_doc = http_request(port, make_request("GET", "/v1/jobs/" + gen1_job_id + "/chapter.wav", token));
     require(wav_doc.status == 200 && wav_doc.body.size() >= 44 + 4800, "gen1 chapter.wav 200");
-    std::int16_t first_sample = 0;
-    std::memcpy(&first_sample, wav_doc.body.data() + 44, sizeof(first_sample));
-    require(first_sample == 1111, "gen1 chapter.wav rendered by gen1 engine");
+    check_pcm(wav_doc, true, 1111);
+    reject_topology_change(gw, token, true);
+    check_adaptive(port, token, old_catalog, new_catalog);
 
     // Verify new Play and Save after swap use gen2
     auto gen2_play = http_request(
         port, make_request("POST", "/v1/synthesize", token, R"({"text":"Привіт","speed":1.0})"));
-    require(gen2_play.status == 200, "gen2 play 200");
+    check_pcm(gen2_play, false, 2222);
     require(gen2_play.headers.find("X-Holos-Recipe: holos-int8-gen2") != std::string::npos,
             "gen2 play uses gen2 recipe");
 
     const std::string gen2_job_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    auto stale = http_request(port, make_request("PUT", "/v1/jobs/" + gen2_job_id, token,
+        R"({"config":{"recipe":"holos-fp32-gen1","speed":1.0},"blocks":[{"id":1,"text":"Привіт"}]})"));
+    require(stale.status == 412, "fresh key cannot select prior Save worker");
     auto gen2_save = http_request(
         port, make_request("PUT", "/v1/jobs/" + gen2_job_id, token,
                            R"({"config":{"recipe":"holos-int8-gen2","speed":1.0},"blocks":[{"id":1,"text":"Привіт"}]})"));
-    require(gen2_save.status == 202, "gen2 save accepted 202");
-    for (int i = 0; i < 100; ++i) {
-        auto st = http_request(port, make_request("GET", "/v1/jobs/" + gen2_job_id, token));
-        auto sj = nlohmann::json::parse(st.body);
-        if (sj.at("state") == "ready") {
-            require(sj.at("recipe") == "holos-int8-gen2", "gen2 save status recipe == gen2");
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    require(gen2_save.status == 202 && Json::parse(gen2_save.body).at("recipe") == "holos-int8-gen2",
+            "gen2 Save receipt agrees with active generation");
+    wait_ready(port, token, "/v1/jobs/" + gen2_job_id, "holos-int8-gen2");
+    check_pcm(http_request(port, make_request("GET", "/v1/jobs/" + gen2_job_id + "/chapter.wav", token)), true, 2222);
 
-    // 5. Safe retirement under pressure: delete gen1 job and verify gen1 pin drops cleanly
     auto del = http_request(port, make_request("DELETE", "/v1/jobs/" + gen1_job_id, token));
     require(del.status == 202, "delete gen1 job 202");
-    require(gw.retire_under_pressure() == 0, "retiredPinnedGenerations drops to 0 after gen1 work finishes");
     require(gw.profile_diagnostics().retired_pinned_generations == 0, "diagnostics retiredPinned == 0");
-    require(gen1_destroyed->load(std::memory_order_acquire) == 2, "gen1 live & offline engines actually destroyed on retirement");
-
-    // Stop gateway and verify gen1 engines are destroyed cleanly (GatewayState holds initial engine ref until teardown)
     gw.stop();
     server.join();
 
-    // 6. Restart cleanly with gen2
+    // Restart with a live-only gateway; enabling Save also requires a restart.
     {
         holos::AudioAddonEngines restart_addons;
         restart_addons.timing_diagnostics = true;
         restart_addons.profile_id = "holos-int8";
         restart_addons.warmed = false;
         auto r_live = std::make_shared<LifecycleEngine>("holos-int8-gen2", 2222);
-        auto r_off = std::make_shared<LifecycleEngine>("holos-int8-gen2", 2222);
-        holos::Gateway gw2("127.0.0.1", 0, token, r_live, r_off, {}, std::move(restart_addons));
+        holos::Gateway gw2("127.0.0.1", 0, token, r_live, {}, {}, std::move(restart_addons));
         std::thread s2([&] { gw2.serve(); });
         auto diag2 = http_request(gw2.port(), make_request("GET", "/v1/diagnostics/models", token));
         require(diag2.status == 200, "restarted diagnostics/models 200");
@@ -336,6 +489,7 @@ int main() {
         require(dj2.at("generation") == 1, "restarted generation resets to 1");
         require(dj2.at("profileId") == "holos-int8", "restarted profileId");
         require(dj2.at("warmed") == false, "restarted warmed false");
+        reject_topology_change(gw2, token, false);
         gw2.stop();
         s2.join();
     }

@@ -49,7 +49,7 @@ void check_bounded_labels(const nlohmann::json& snapshot) {
 void run_emotion_receipt_failure_diagnostics() {
     auto engine = std::make_shared<StubEngine>();
     auto timings = std::make_shared<holos::TimingDiagnostics>();
-    holos::Jobs jobs(engine, timings);
+    holos::Jobs jobs(timings);
 
     // Subclass PacingJob so block 1 renders valid PCM and publishes the chapter, while
     // finish_pacing() fails with emotion_partial_plan (decisions.size() != blocks.size()).
@@ -127,7 +127,7 @@ void run_s137_paced_save_retry_after_expiry() {
     auto fake_clock = [&]() { return base + std::chrono::seconds(offset_sec.load(std::memory_order_acquire)); };
 
     auto engine = std::make_shared<StubEngine>();
-    holos::Jobs jobs(engine, {}, fake_clock);
+    holos::Jobs jobs({}, fake_clock);
 
     struct ValidPacingJob final : holos::research::PacingJob {
         void render(int, int, const holos::research::Stop&,

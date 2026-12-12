@@ -150,7 +150,6 @@ public:
     };
     std::mutex mutex;
 private:
-    std::shared_ptr<Engine> engine_;
     std::shared_ptr<TimingDiagnostics> timings_;
     ClockFn now_;
     std::filesystem::path root_;
@@ -482,6 +481,8 @@ private:
                 std::filesystem::remove_all(job->dir / std::to_string(chapter.id),ec);
                 for (auto& pending:job->chapters) pending.blocks.clear();
             }
+            // Terminal receipts and downloads need artifacts, not model sessions.
+            job->generation_pin.reset();
             job->ended = now_();
             const auto outcome = job->state == "ready"
                 ? TimingOutcome::completed
@@ -491,10 +492,9 @@ private:
         }
     }
 public:
-    explicit Jobs(std::shared_ptr<Engine> engine, std::shared_ptr<TimingDiagnostics> timings = {},
+    explicit Jobs(std::shared_ptr<TimingDiagnostics> timings = {},
                   ClockFn clock_fn = {}, std::size_t max_total_jobs = 4)
-        : engine_(std::move(engine)),
-          timings_(std::move(timings)),
+        : timings_(std::move(timings)),
           now_(clock_fn ? std::move(clock_fn) : ClockFn([] { return Clock::now(); })),
           max_total_jobs_(std::max<std::size_t>(4, max_total_jobs)) {
         auto pattern = (std::filesystem::temp_directory_path() / "holos-chapters-XXXXXX").string();
@@ -509,12 +509,6 @@ public:
         worker_.join();
         std::error_code ec;
         std::filesystem::remove_all(root_, ec);
-    }
-    const Engine& engine() const noexcept { return *engine_; }
-    const std::shared_ptr<Engine>& engine_handle() const noexcept { return engine_; }
-    void set_engine(std::shared_ptr<Engine> next) {
-        std::lock_guard lock(mutex);
-        engine_ = std::move(next);
     }
     // Caller holds mutex for all operations below.
     size_t active_job_count_for_owner(std::string_view owner_id) {

@@ -65,7 +65,7 @@ void run_fake_clock_expiry() {
     auto fake_clock = [&]() { return base + std::chrono::seconds(offset_sec.load(std::memory_order_acquire)); };
 
     auto engine = std::make_shared<ControllableEngine>();
-    holos::Jobs jobs(engine, {}, fake_clock);
+    holos::Jobs jobs({}, fake_clock);
 
     // 1. Create an active job that stays in "rendering" while fake clock advances +30 min.
     std::string active_id;
@@ -191,7 +191,7 @@ void run_fake_clock_expiry_while_worker_busy() {
     auto fake_clock = [&]() { return base + std::chrono::seconds(offset_sec.load(std::memory_order_acquire)); };
 
     auto engine = std::make_shared<ControllableEngine>();
-    holos::Jobs jobs(engine, {}, fake_clock);
+    holos::Jobs jobs({}, fake_clock);
 
     // 1. Complete a terminal ("ready") job at t = 0 and admit a download lease on it.
     std::string done_id;
@@ -292,7 +292,7 @@ void run_s137_retry_grace_bounds_and_explicit_release() {
 
     auto engine = std::make_shared<ControllableEngine>();
     engine->hold_first.store(false, std::memory_order_release);
-    holos::Jobs jobs(engine, {}, fake_clock);
+    holos::Jobs jobs({}, fake_clock);
 
     auto create_ready_job = [&](const std::string& key, const std::string& owner) {
         std::lock_guard lock(jobs.mutex);
@@ -412,7 +412,7 @@ void run_s137_retry_grace_bounds_and_explicit_release() {
 void run_s79_named_owner_timing_generation() {
     auto engine = std::make_shared<ControllableEngine>();
     engine->hold_first.store(false, std::memory_order_release);
-    holos::Jobs jobs(engine);
+    holos::Jobs jobs;
 
     const std::string fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const std::string recipe = "recipe-v1";
@@ -464,7 +464,7 @@ void run_s80_chapter_limit_maps_to_output_limit() {
         }
     };
     auto engine = std::make_shared<BigChunkEngine>();
-    holos::Jobs jobs(engine);
+    holos::Jobs jobs;
     std::string job_id;
     {
         std::lock_guard lock(jobs.mutex);

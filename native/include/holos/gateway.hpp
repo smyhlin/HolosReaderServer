@@ -84,13 +84,6 @@ public:
     virtual EngineResult synthesize(std::string_view text, float speed, PcmSink& sink) = 0;
 };
 
-// Alternate presets are opt-in and immutable for a running gateway. The
-// existing default engine is added to each eligible prepared voice catalog.
-struct AdaptiveEngines {
-    std::vector<std::shared_ptr<Engine>> live;
-    std::vector<std::shared_ptr<Engine>> offline;
-};
-
 struct AudioAddonEngines {
     // Optional verified single-voice FlashSR profile for each operation.
     std::shared_ptr<Engine> flash_live;
@@ -130,6 +123,7 @@ struct AudioAddonEngines {
     std::function<MemorySnapshot()> memory_reader;
     // Optional test clock override for Jobs retention/retry tests.
     std::function<std::chrono::steady_clock::time_point()> jobs_clock;
+    WarmupCoverage warmup{};
 };
 
 class Gateway {
@@ -146,6 +140,9 @@ public:
     // thread before destroying the Gateway.
     void stop() noexcept;
     std::shared_ptr<const ProfileGeneration> active_profile() const;
+    // Supply a complete replacement, including any adaptive and FlashSR presets.
+    // Changing Save availability or replacing models bound to a startup-only
+    // private voice factory or emotion experiment requires a new Gateway.
     std::shared_ptr<const ProfileGeneration> stage_and_activate(std::function<ProfileGeneration()> loader);
     std::size_t retire_under_pressure();
     ProfileDiagnosticsSnapshot profile_diagnostics() const;

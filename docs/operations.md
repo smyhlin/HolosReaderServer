@@ -191,6 +191,10 @@ Run `systemctl --user daemon-reload` and `systemctl --user enable --now holos-re
 
 Start with local `/healthz`, then authenticated `/v1/capabilities`, then the same capabilities through trusted HTTPS. Use synthetic text. The default proxy example serves only `/v1/`, so a public `/healthz` returning `404` is expected. With `HOLOS_TIMING_DIAGNOSTICS=1` and appropriate auth, `/v1/diagnostics/timings` reports slots, queue and spool pressure; `/v1/diagnostics/models` reports the active model, warmup, recipes and memory. Restrict diagnostics to operators; don't expose them through a public proxy if not needed.
 
+Read `/v1/diagnostics/models` before the first Play and Save. `initMs` covers model setup through offline and optional runtime registration, excluding synthetic synthesis probes. `warmupMs` sums those probes, including alternate speakers and the full FlashSR renders. `warmed` means every configured synthesis path completed at least one startup probe, not that every preset ran or that first-request latency is guaranteed. These values stay fixed for the generation.
+
+`warmup` separates primary `live` and `offline`, additional Supertonic `mixedLive` and `mixedOffline`, and `flashLive` and `flashOffline`. Each reports registered `presets`, completed `probes`, `warmed` and `warmupMs`; `null` means no such path was reported. Presets share a runtime within each group. FlashSR also uses the corresponding Holos model, but its probes don't count as plain Play or Save probes. Plain non-adaptive CPU Save, standalone Supertonic Save and mixed Supertonic groups start without their own probes. With `--no-warmup`, all serving paths report zero probes. Compare the first and subsequent requests for the same synthetic text, voice and add-ons separately for Play and Save.
+
 | Symptom | Check |
 | --- | --- |
 | Startup exits before listening | Inspect stderr or service/container logs. Test `--probe` on the exact model bundle. For ORT failures check the explicit `.so` path, x86-64 and missing host libraries with `ldd` on the trusted binary and ORT library. An unsupported model, preset or asset digest needs the matching staged bundle. |

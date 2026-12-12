@@ -1,4 +1,5 @@
 #include "holos/gateway.hpp"
+#include "holos/recipe_identity.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -131,11 +132,18 @@ int main() {
         gw.stop(); srv.join();
     }
 
-    // 2. Opt-in ON
-    {
-        auto primary = std::make_shared<StubEngine>("holos-uk", "holos-fp32-speaker84-r4");
-        auto alt = std::make_shared<StubEngine>("holos-uk-f2", "holos-fp32-speaker43-r4");
-        holos::AdaptiveEngines adaptive; adaptive.live.push_back(alt);
+    // 2. Production adaptive and all-voices preset catalogs.
+    for (bool all : {false, true}) {
+        const auto preset_engine = [](holos::HolosPreset preset) {
+            return std::make_shared<StubEngine>(holos::holos_voice_id(preset),
+                holos::holos_preset_recipe(preset, "ort-cpu", false, false));
+        };
+        auto primary = preset_engine(holos::HolosPreset::speaker84);
+        holos::AdaptiveEngines adaptive;
+        for (auto preset : holos::holos_presets()) {
+            if (preset != holos::HolosPreset::speaker84 && (all || preset == holos::HolosPreset::speaker43))
+                adaptive.live.push_back(preset_engine(preset));
+        }
         holos::AudioAddonEngines addons; addons.openai_speech_adapter = true;
         holos::Gateway gw("127.0.0.1", 0, token, primary, {}, adaptive, addons);
         std::thread srv([&] { gw.serve(); });
@@ -152,7 +160,22 @@ int main() {
         auto cj = nlohmann::json::parse(caps.body);
         CHECK(cj["openaiSpeechAdapter"]["endpoint"] == "/v1/audio/speech");
         CHECK(cj["openaiSpeechAdapter"]["voiceAliases"]["alloy"] == "holos-uk");
-        CHECK(cj["openaiSpeechAdapter"]["voiceAliases"]["nova"] == "holos-uk-f2");
+        const auto& adapter = cj.at("openaiSpeechAdapter");
+        const auto nova = adapter.at("voiceAliases").at("nova").get<std::string>();
+        CHECK(nova == "holos-uk-speaker43");
+        const auto& formats = adapter.at("voiceFormats").at(nova);
+        CHECK(std::find(formats.begin(), formats.end(), "wav") != formats.end());
+        CHECK(std::find(formats.begin(), formats.end(), "pcm") != formats.end());
+        for (const auto& format : formats) {
+            for (const auto& voice : {std::string("nova"), nova}) {
+                const nlohmann::json body{{"model", "tts-1"}, {"voice", voice},
+                                          {"input", "Привіт"}, {"response_format", format}};
+                const auto response = send_request(gw.port(), "POST", "/v1/audio/speech", body.dump(), auth);
+                CHECK(response.status == 200);
+                CHECK(response.headers.find("X-Holos-Voice: " + nova) != std::string::npos);
+                CHECK(response.headers.find("X-Holos-Recipe: holos-fp32-speaker43-r4") != std::string::npos);
+            }
+        }
 
         auto wav = send_request(gw.port(), "POST", "/v1/audio/speech",
                                 R"({"model":"tts-1","voice":"alloy","input":"Привіт, світе!"})", auth);
@@ -163,7 +186,7 @@ int main() {
         auto pcm = send_request(gw.port(), "POST", "/v1/audio/speech",
                                 R"({"model":"holos-tts","voice":"nova","input":"Привіт","response_format":"pcm","speed":1.25})", auth);
         CHECK(pcm.status == 200 && pcm.headers.find("Content-Type: audio/pcm") != std::string::npos);
-        CHECK(pcm.headers.find("X-Holos-Voice: holos-uk-f2") != std::string::npos && pcm.body.size() == 2 * 960 * 2);
+        CHECK(pcm.headers.find("X-Holos-Voice: " + nova) != std::string::npos && pcm.body.size() == 2 * 960 * 2);
 
 #ifdef HOLOS_OGG_OPUS
         auto opus = send_request(gw.port(), "POST", "/v1/audio/speech",
@@ -247,6 +270,14 @@ int main() {
         auto rc = send_request(mixed_gw.port(), "GET", "/v1/capabilities", "", auth);
         CHECK(rc.status == 200);
         const auto cap = nlohmann::json::parse(rc.body).at("openaiSpeechAdapter");
+        CHECK(!cap.at("voiceAliases").contains("nova"));
+        CHECK(cap.at("voiceAliases").at("alloy") == "holos-uk-f1");
+        const auto missing = send_request(mixed_gw.port(), "POST", "/v1/audio/speech",
+            R"({"model":"tts-1","voice":"nova","input":"Привіт"})", auth);
+        CHECK(missing.status == 400 && nlohmann::json::parse(missing.body).at("error") == "unknown_voice");
+        const auto alloy = send_request(mixed_gw.port(), "POST", "/v1/audio/speech",
+            R"({"model":"tts-1","voice":"alloy","input":"Привіт"})", auth);
+        CHECK(alloy.status == 200 && alloy.headers.find("X-Holos-Voice: holos-uk-f1") != std::string::npos);
         const auto& flat = cap.at("responseFormats");
         CHECK(std::find(flat.begin(), flat.end(), "opus") == flat.end());
         const auto& vf = cap.at("voiceFormats");

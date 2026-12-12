@@ -17,7 +17,7 @@ from https_fixture import TrustedEndpoint
 
 binary, assets, library, destination = sys.argv[1:]
 token = secrets.token_hex(32)
-env = dict(os.environ, HOLOS_OFFLINE="1", HOLOS_TOKEN=token)
+env = dict(os.environ, HOLOS_OFFLINE="1", HOLOS_TOKEN=token, HOLOS_TIMING_DIAGNOSTICS="1")
 private_ip = os.environ.get("HOLOS_TEST_PRIVATE_LAN_IP")
 https_mode = os.environ.get("HOLOS_TEST_HTTPS")
 args = [binary, "--assets", assets, "--ort-library", library, "--threads", "2"]
@@ -151,11 +151,19 @@ try:
     assert [state[k] for k in ("state","totalBlocks","completedBlocks","recipe")] == ["ready",2,2,recipe]
     out = Path(destination)
     out.mkdir(exist_ok=True)
-    for name in ("chapter.wav", "chapter.wav.idx", "chapter.wav.ready"):
+    def spooled_bytes():
+        status, data = request("GET", "/v1/diagnostics/timings")
+        assert status == 200
+        return json.loads(data)["spool"]["spooledBytes"]
+
+    retained = 0
+    for name in ("chapter.wav", "chapter.wav.idx", "chapter.wav.ready", "chapter.wav.timing.v1.json"):
         assert request("GET", job + "/" + name, authorized=False)[0] == 401
         status, data = request("GET", job + "/" + name, verify_artifact=True)
         assert status == 200
+        retained += len(data)
         (out / name).write_bytes(data)
+    assert spooled_bytes() == retained
     rows = [list(map(int, line.split())) for line in (out / "chapter.wav.idx").read_text().splitlines()]
     with wave.open(str(out / "chapter.wav")) as w:
         assert w.getparams()[:3] == (1, 2, rate)
@@ -169,6 +177,7 @@ try:
         assert w.getnframes() == start
     assert request("DELETE", job)[0] == 202
     assert request("GET", job)[0] == 404
+    assert spooled_bytes() == 0
     split_block = {"id": 72, "segments": ["Привіт!", "Другий абзац."]}
     book = submit({"chapters": [{"id": 3, **chapter},
                                 {"id": 19, "blocks": [chapter["blocks"][0], split_block]}]})
@@ -333,6 +342,33 @@ try:
         assert failed["failureCode"] == "no_speech" and failed["completedBlocks"] == 0
         assert request("GET",empty_job+"/chapter.wav")[0] == 409
         assert request("DELETE",empty_job)[0] == 202
+
+        # A prepared Holos passage unsupported on its own must not disappear
+        # after an earlier segment emitted PCM, in either negotiated format.
+        assert mode in capabilities["offline"]["textModes"]
+        for fmt in capabilities["offline"].get("audioFormats", ["pcm_s16le"]):
+            path = "/v1/jobs/" + secrets.token_hex(16)
+            payload = {
+                "config": {"recipe": recipe, "speed": 1, "textMode": mode, "audioFormat": fmt},
+                "chapters": [{"id": 3, "blocks": [{"id": 2, "segments": ["Привіт!", "English"]}]}],
+            }
+            assert request("PUT", path, payload)[0] == 202
+            deadline = time.monotonic() + 30
+            while True:
+                status, body = request("GET", path)
+                assert status == 200
+                failed = json.loads(body)
+                if failed["state"] == "failed":
+                    break
+                assert failed["state"] in ("queued", "rendering") and time.monotonic() < deadline
+                time.sleep(.05)
+            assert failed["failureCode"] == "no_speech" and failed["completedBlocks"] == 0
+            assert failed["chapters"] == [{"id": 3, "ready": False}]
+            audio = "chapter.ogg" if fmt == "ogg_opus" else "chapter.wav"
+            for name in (audio, "chapter.wav.idx", "chapter.wav.ready", "chapter.wav.timing.v1.json"):
+                assert request("GET", path + "/chapters/3/" + name) == (409, b'{"error":"chapter_unavailable"}')
+            assert spooled_bytes() == 0
+            assert request("DELETE", path)[0] == 202
 
         numeric_job = submit({"blocks": [{"id": 2, "text": "12"}, {"id": 7, "text": "Розділ 2024."}]})
         deadline = time.monotonic()+30

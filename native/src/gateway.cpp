@@ -974,8 +974,14 @@ nlohmann::json narration_controls_descriptor(const Engine& engine, bool is_live)
     };
 }
 
-struct Payload {
+struct CheckedText {
     std::string text;
+    std::size_t leading_utf16;
+    std::size_t original_utf16;
+};
+
+struct Payload {
+    CheckedText input;
     float speed;
     bool prepared;
     bool adaptive;
@@ -993,8 +999,9 @@ bool unicode_space(unsigned code) {
         || code == 0x202f || code == 0x205f || code == 0x3000;
 }
 
-std::string trim_validate_utf8(std::string text) {
+CheckedText trim_validate_utf8(std::string_view text) {
     std::size_t first = std::string::npos, last = 0, chars = 0, trailing_chars = 0;
+    std::size_t leading_utf16 = 0, original_utf16 = 0;
     bool interior_control = false, trailing_control = false;
     for (std::size_t start = 0, pos = 0; pos < text.size(); start = pos) {
         unsigned code = static_cast<unsigned char>(text[pos++]);
@@ -1005,8 +1012,11 @@ std::string trim_validate_utf8(std::string text) {
             if (tails > text.size() - pos) throw InvalidPayload{};
             for (; tails != 0; --tails) code = (code << 6) | (static_cast<unsigned char>(text[pos++]) & 0x3f);
         }
+        original_utf16 += code > 0xffff ? 2 : 1;
         if (unicode_space(code)) {
-            if (first != std::string::npos) {
+            if (first == std::string::npos) {
+                leading_utf16 = original_utf16;
+            } else {
                 ++trailing_chars;
                 trailing_control |= code < 32 && code != '\n' && code != '\r' && code != '\t';
             }
@@ -1020,7 +1030,7 @@ std::string trim_validate_utf8(std::string text) {
         }
     }
     if (first == std::string::npos || chars > max_text || interior_control) throw InvalidPayload{};
-    return text.substr(first, last - first);
+    return {std::string(text.substr(first, last - first)), leading_utf16, original_utf16};
 }
 
 bool parse_text_mode(const nlohmann::json& config, const Engine& engine) {
@@ -1030,9 +1040,9 @@ bool parse_text_mode(const nlohmann::json& config, const Engine& engine) {
     return true;
 }
 
-std::string checked_text(std::string text, const Engine& engine, bool prepared) {
-    auto clean = trim_validate_utf8(std::move(text));
-    if (prepared && !engine.valid_prepared_text(clean)) throw InvalidPreparedText{};
+CheckedText checked_text(std::string_view text, const Engine& engine, bool prepared) {
+    auto clean = trim_validate_utf8(text);
+    if (prepared && !engine.valid_prepared_text(clean.text)) throw InvalidPreparedText{};
     return clean;
 }
 
@@ -1128,7 +1138,7 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
     const float effective_speed = narration_control.active
         ? effective_narration_speed(speed, narration_control)
         : static_cast<float>(speed);
-    return {checked_text(object["text"].get<std::string>(),*engine,prepared),effective_speed,
+    return {checked_text(object["text"].get_ref<const std::string&>(),*engine,prepared),effective_speed,
             prepared,adaptive,flashsr,ogg_opus,live_timing,narration_control,std::move(engine)};
 }
 
@@ -2195,6 +2205,7 @@ struct GatewayState {
                         auto block_id=parse_id(row);
                         if (!chapter.blocks.empty() && block_id<=chapter.blocks.back().id) throw InvalidPayload{};
                         Block block{block_id,{}};
+                        std::size_t segment_base = 0;
                         auto add_segment=[&](const Json& text,const std::shared_ptr<Engine>& selected,
                                              NarrationControl control={}) {
                             if (adaptive) {
@@ -2204,7 +2215,10 @@ struct GatewayState {
                                      selected->model_id()!=selected_job_voice->model_id()))
                                     throw UnsupportedAdaptiveVoice{};
                             }
-                            block.segments.push_back({checked_text(text.get<std::string>(),*selected,prepared),selected,control});
+                            auto input = checked_text(text.get_ref<const std::string&>(), *selected, prepared);
+                            block.segments.push_back({std::move(input.text), selected, control,
+                                                      segment_base + input.leading_utf16});
+                            segment_base += input.original_utf16 + 1; // Reader joins submitted segments with one space.
                         };
                         if (row.contains("text")) {
                             if (adaptive) throw InvalidPayload{};
@@ -2309,7 +2323,7 @@ struct GatewayState {
                         .queued = true,
                         .outcome = TimingOutcome::failed,
                         .synthesis_status = TimingSynthesisStatus::not_started,
-                        .delivery_status = TimingDeliveryStatus::not_started,
+                        .delivery_status = TimingDeliveryStatus::failed,
                         .queue_wait_ms = 0.0,
                         .server_first_pcm_ms = std::nullopt,
                         .synthesis_ms = 0.0,
@@ -2325,6 +2339,7 @@ struct GatewayState {
                             .emotion_pacing = static_cast<bool>(pacing || paragraph_pacing),
 #endif
                         },
+                        .storage_failure = SaveStorageStage::spool,
                     });
                 }
                 return wire.error(503, "job_spool_unavailable");
@@ -2486,7 +2501,8 @@ struct GatewayState {
             if (!std::isfinite(speed) || speed<.5 || speed>2.5 || !list.is_array() || list.empty() || list.size()>16)
                 throw InvalidPayload{};
             const auto active_live = profiles->active()->live;
-            for (const auto& segment:list) segments.push_back(checked_text(segment.get<std::string>(),*active_live,true));
+            for (const auto& segment:list)
+                segments.push_back(checked_text(segment.get_ref<const std::string&>(),*active_live,true).text);
         } catch (const StaleRecipe&) {
             return wire.error(412,"recipe_changed");
         } catch (...) {
@@ -2661,7 +2677,7 @@ struct GatewayState {
             if (!obj.contains("input") || !obj.at("input").is_string())
                 return wire.error(400, "invalid_openai_speech_input");
             try {
-                input_text = checked_text(obj.at("input").get<std::string>(), *selected, false);
+                input_text = checked_text(obj.at("input").get_ref<const std::string&>(), *selected, false).text;
             } catch (...) {
                 return wire.error(400, "invalid_openai_speech_input");
             }
@@ -3413,7 +3429,8 @@ struct GatewayState {
             }
             const auto payload = live_timing_span_json(
                 live_gran, live_text_units, static_cast<unsigned>(parsed->engine->rate()),
-                sp.utf16_start, sp.utf16_end, sp.start_frame, sp.end_frame).dump();
+                parsed->input.leading_utf16 + sp.utf16_start, parsed->input.leading_utf16 + sp.utf16_end,
+                sp.start_frame, sp.end_frame).dump();
             if (!write_framed(kLiveFrameTimingSpan, payload.data(), payload.size())) {
                 write_failed = true;
                 failed = true;
@@ -3525,8 +3542,8 @@ struct GatewayState {
         EngineResult result = EngineResult::failed;
         try {
             if (!sink.cancelled()) {
-                result = parsed->prepared ? parsed->engine->synthesize_prepared(parsed->text,parsed->speed,sink)
-                                          : parsed->engine->synthesize(parsed->text,parsed->speed,sink);
+                result = parsed->prepared ? parsed->engine->synthesize_prepared(parsed->input.text,parsed->speed,sink)
+                                          : parsed->engine->synthesize(parsed->input.text,parsed->speed,sink);
                 if (result == EngineResult::completed && started && !failed &&
                     parsed->narration_control.active && parsed->narration_control.has_break_ms &&
                     parsed->narration_control.break_ms > 0) {

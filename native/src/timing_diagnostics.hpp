@@ -37,6 +37,19 @@ enum class TimingDeliveryStatus {
     not_started,
 };
 
+enum class SaveStorageStage { spool, staging, writing, publication, receipt };
+
+constexpr std::string_view to_string(SaveStorageStage stage) noexcept {
+    switch (stage) {
+        case SaveStorageStage::spool: return "spool";
+        case SaveStorageStage::staging: return "staging";
+        case SaveStorageStage::writing: return "writing";
+        case SaveStorageStage::publication: return "publication";
+        case SaveStorageStage::receipt: return "receipt";
+    }
+    return "unknown";
+}
+
 constexpr std::string_view to_string(TimingOperation op) noexcept {
     switch (op) {
         case TimingOperation::play: return "play";
@@ -104,6 +117,8 @@ struct TimingRuntimeState {
     std::size_t max_save_jobs = 4;
     bool spool_enabled = false;
     bool spool_writable = false;
+    // Logical bytes of published receipts for retained chapters, including optional
+    // timing; excludes in-progress files and filesystem allocation overhead.
     std::uint64_t spooled_bytes = 0;
     std::optional<std::uint64_t> spool_free_bytes;
     std::optional<std::uint64_t> spool_capacity_bytes;
@@ -133,6 +148,7 @@ struct TimingEvent {
     std::uint64_t pcm_frames = 0;
     int sample_rate = 0;
     TimingAddonStages addons{};
+    std::optional<SaveStorageStage> storage_failure;
 };
 
 inline double generated_audio_ms(std::uint64_t pcm_frames, int sample_rate) noexcept {
@@ -207,6 +223,7 @@ public:
                     {"emotionPacing", e.addons.emotion_pacing},
                 }},
             };
+            if (e.storage_failure) item["failureStage"] = to_string(*e.storage_failure);
             list.push_back(std::move(item));
         }
         nlohmann::json spool{

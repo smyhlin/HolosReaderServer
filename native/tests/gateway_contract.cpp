@@ -437,6 +437,8 @@ void run_timing_diagnostics() {
     require(events[2].at("operation") == "save", "event 2 op");
     require(events[2].at("queued") == true, "event 2 queued");
     require(events[2].at("outcome") == "failed", "deleted failed save outcome must remain exact");
+    require(events[2].at("synthesisStatus") == "failed" && events[2].at("deliveryStatus") == "not_started" &&
+            !events[2].contains("failureStage"), "engine failure is not a storage failure");
     require(events[2].at("serverFirstPcmMs").is_null(), "failed save before PCM has null serverFirstPcmMs");
 
     // Events 3..5: Cancelled queued Save + Job 1 + Job 2
@@ -448,6 +450,9 @@ void run_timing_diagnostics() {
         const auto outcome = events[i].at("outcome").get<std::string>();
         if (outcome == "cancelled") {
             ++save_cancelled;
+            require(events[i].at("synthesisStatus") == "cancelled" &&
+                    events[i].at("deliveryStatus") == "not_started" && !events[i].contains("failureStage"),
+                    "queued cancellation is not a storage failure");
         } else if (outcome == "completed") {
             ++save_completed;
             completed_saves.push_back(events[i]);
@@ -593,6 +598,9 @@ void run_spool_failure_recovery() {
                 "spoolUnavailableErrors == 2");
         require(diag.at("counters").at("save").at("failed").get<std::uint64_t>() == 2,
                 "save.failed == 2");
+        for (const auto& event : diag.at("events"))
+            require(event.at("failureStage") == "spool" && event.at("synthesisStatus") == "not_started" &&
+                    event.at("deliveryStatus") == "failed", "spool failure precedes engine entry");
     }
 
     // 3) Recover spool permissions -> exact same keyed PUT succeeds once and reaches ready.
@@ -613,7 +621,11 @@ void run_spool_failure_recovery() {
         const auto diag = nlohmann::json::parse(json_body(diag_resp));
         require(diag.at("spool").at("writable").get<bool>() == true, "spool writable restored");
         require(diag.at("spool").at("activeJobs").get<std::size_t>() == 1, "spool activeJobs == 1");
-        require(diag.at("spool").at("spooledBytes").get<std::uint64_t>() > 0, "spool spooledBytes > 0 while ready");
+        std::uint64_t retained = 0;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(spool_dir))
+            if (entry.is_regular_file()) retained += entry.file_size();
+        require(retained > 0 && diag.at("spool").at("spooledBytes") == retained,
+                "ready spool matches all published files");
         require(diag.at("counters").at("save").at("completed").get<std::uint64_t>() == 1, "save.completed == 1");
     }
     status(Client(gateway.port(), delete_req("/v1/jobs/" + jkey)).rest(), 202);
@@ -1155,7 +1167,9 @@ void run_optional_timing_publication_contract() {
     };
 
     auto offline = std::make_shared<FaultEngine>(spool, stage);
-    holos::Gateway gateway("127.0.0.1", 0, key, std::make_shared<Fake>(), offline);
+    holos::AudioAddonEngines addons;
+    addons.timing_diagnostics = true;
+    holos::Gateway gateway("127.0.0.1", 0, key, std::make_shared<Fake>(), offline, {}, std::move(addons));
     std::thread worker([&] { gateway.serve(); });
     struct Stop {
         holos::Gateway& gateway;
@@ -1175,7 +1189,14 @@ void run_optional_timing_publication_contract() {
         return body;
     };
 
-    size_t sequence = 0;
+    auto diagnostics = [&] {
+        const auto response = get("/v1/diagnostics/timings");
+        status(response, 200);
+        require(response.find("holos-chapters-") == std::string::npos &&
+                response.find("required ready") == std::string::npos, "storage metrics must not leak paths or input");
+        return nlohmann::json::parse(json_body(response));
+    };
+    size_t sequence = 0, failed_jobs = 0;
     int promotion_count = 0;
     auto run_cases = [&](bool opus) {
         const std::string audio = opus ? "chapter.ogg" : "chapter.wav";
@@ -1198,6 +1219,7 @@ void run_optional_timing_publication_contract() {
             if (fault == "timing promote") {
                 counter(offline->at_promotion, ++promotion_count);
                 status(get(route + sidecar), 409);
+                require(diagnostics().at("spool").at("spooledBytes") == 0, "exclude in-progress files");
                 status(get(route + stage), 404);
                 offline->release_promotion = promotion_count;
             }
@@ -1215,7 +1237,17 @@ void run_optional_timing_publication_contract() {
             const std::string context = audio + " / " + std::string(fault);
             require(terminal.at("completedBlocks") == 1, context + ": audio synthesized");
             require(terminal.at("chapters").at(0).at("ready") == !required_fault, context + ": chapter visibility");
+            const auto diag = diagnostics();
+            require(diag.at("events").size() == sequence && diag.at("counters").at("save").at("total") == sequence,
+                    context + ": one event per terminal job");
+            const auto& event = diag.at("events").back();
+            require(event.at("synthesisStatus") == "succeeded" && event.at("pcmFrames") == 3,
+                    context + ": engine completed");
+            std::uint64_t retained = 0;
             if (required_fault) {
+                ++failed_jobs;
+                require(event.at("outcome") == "failed" && event.at("deliveryStatus") == "failed" &&
+                        event.at("failureStage") == "publication", context + ": publication failed, not synthesis");
                 require(terminal.at("state") == "failed" && terminal.at("failureCode") == "artifact_publish_failed",
                         context + ": required failure is terminal");
                 status(get(route + audio), 409);
@@ -1225,9 +1257,12 @@ void run_optional_timing_publication_contract() {
                 require(!fs::exists(chapter), context + ": failed chapter scrubbed");
             } else {
                 require(terminal.at("state") == "ready" && !terminal.contains("failureCode"), context + ": job ready");
+                require(event.at("outcome") == "completed" && event.at("deliveryStatus") == "succeeded" &&
+                        !event.contains("failureStage"), context + ": optional timing failure is not terminal");
                 const auto audio_bytes = verify(route + audio, opus ? "audio/ogg" : "audio/wav");
                 const auto index = verify(route + "chapter.wav.idx", "text/plain");
                 const auto ready = verify(route + "chapter.wav.ready", "text/plain");
+                retained = audio_bytes.size() + index.size() + ready.size();
                 require(audio_bytes.starts_with(opus ? "OggS" : "RIFF"), context + ": audio format");
                 require(index == "2\t0\t3\n", context + ": block index");
                 require(ready.starts_with("version=2\nsampleRate=24000\ndataBytes=12486\nblockCount=1\n"),
@@ -1238,7 +1273,9 @@ void run_optional_timing_publication_contract() {
                             context + ": Opus manifest verifies audio and index");
                 }
                 if (fault == "control") {
-                    const auto timing = holos::parse_chapter_timing_json(verify(route + sidecar, "application/json"));
+                    const auto sidecar_bytes = verify(route + sidecar, "application/json");
+                    retained += sidecar_bytes.size();
+                    const auto timing = holos::parse_chapter_timing_json(sidecar_bytes);
                     const auto seed = receipt.at("recipe").get<std::string>() + ":" +
                                       receipt.at("requestSha256").get<std::string>() + ":" + id;
                     require(timing && holos::validate_chapter_timing(*timing, sha256_hex(seed).substr(0, 40),
@@ -1250,9 +1287,144 @@ void run_optional_timing_publication_contract() {
                 }
                 require(!fs::exists(fs::symlink_status(chapter / stage)), context + ": timing stage scrubbed");
             }
+            require(diag.at("counters").at("save").at("failed") == failed_jobs, context + ": failed counter");
+            require(diag.at("spool").at("spooledBytes") == retained, context + ": exact retained bytes");
             status(get(route + stage), 404);
             status(Client(gateway.port(), delete_req(job)).rest(), 202);
             status(get(job), 404);
+            require(diagnostics().at("spool").at("spooledBytes") == 0, context + ": delete releases spool");
+        }
+    };
+    run_cases(false);
+#ifdef HOLOS_OGG_OPUS
+    run_cases(true);
+#endif
+}
+
+void run_save_segments_contract() {
+    TestJobSpool spool("holos-save-segments");
+    auto offline = std::make_shared<Fake>();
+    const auto base = std::chrono::steady_clock::now();
+    std::atomic_int minutes = 0;
+    holos::AudioAddonEngines addons;
+    addons.timing_diagnostics = true;
+    addons.jobs_clock = [&] { return base + std::chrono::minutes(minutes.load()); };
+    holos::Gateway gateway("127.0.0.1", 0, key, std::make_shared<Fake>(), offline, {}, std::move(addons));
+    std::thread worker([&] { gateway.serve(); });
+    struct Stop {
+        holos::Gateway& gateway;
+        std::thread& worker;
+        ~Stop() { gateway.stop(); worker.join(); }
+    } stop{gateway, worker};
+    auto get = [&](const std::string& path, int expected = 200) {
+        const auto response = Client(gateway.port(), req(path)).rest();
+        status(response, expected);
+        return raw_body(response);
+    };
+    auto diagnostics = [&] { return nlohmann::json::parse(get("/v1/diagnostics/timings")); };
+    auto submit = [&](const nlohmann::json& body) {
+        const auto response = Client(gateway.port(), req("/v1/jobs", body.dump())).rest();
+        status(response, 202);
+        return "/v1/jobs/" + nlohmann::json::parse(json_body(response)).at("id").get<std::string>();
+    };
+    auto terminal = [&](const std::string& path) {
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        do {
+            auto state = nlohmann::json::parse(get(path));
+            if (state.at("state") != "rendering" && state.at("state") != "queued") return state;
+            std::this_thread::sleep_for(2ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        throw std::runtime_error("Save job did not terminate");
+    };
+    auto release = [&](const std::string& path) {
+        status(Client(gateway.port(), delete_req(path)).rest(), 202);
+    };
+
+    // Hold the worker to place a staging collision before the second job can enter the engine.
+    offline->mode = Fake::after;
+    const nlohmann::json single = {{"blocks", {{{"id", 1}, {"text", "private staging fixture"}}}}};
+    const auto held = submit(single);
+    counter(offline->entered, 1);
+    const auto blocked = submit(single);
+    require(std::filesystem::create_directory(spool.root() / "2" / "0"), "reserve chapter directory");
+    release(held);
+    require(terminal(held).at("state") == "cancelled", "interrupted render cancelled");
+    const auto failed = terminal(blocked);
+    require(failed.at("state") == "failed" && failed.at("failureCode") == "stage_unavailable" &&
+            failed.at("completedBlocks") == 0 && offline->entered == 1, "staging failure before inference");
+    get(blocked + "/chapter.wav.ready", 409);
+    const auto diag = diagnostics();
+    const auto& events = diag.at("events");
+    require(events.size() == 2 && events[0].at("outcome") == "cancelled" &&
+            events[0].at("synthesisStatus") == "cancelled" && !events[0].contains("failureStage"),
+            "render cancellation is not a storage failure");
+    require(events[1].at("outcome") == "failed" && events[1].at("synthesisStatus") == "not_started" &&
+            events[1].at("deliveryStatus") == "failed" && events[1].at("failureStage") == "staging" &&
+            events[1].at("serverFirstPcmMs").is_null() && events[1].at("pcmFrames") == 0 &&
+            diag.at("counters").at("save").at("failed") == 1, "staging failure diagnostics");
+    release(held);
+    release(blocked);
+    offline->mode = Fake::normal;
+
+    auto run_cases = [&](bool opus) {
+        const std::array<std::string, 4> names{opus ? "chapter.ogg" : "chapter.wav",
+            "chapter.wav.idx", "chapter.wav.ready", "chapter.wav.timing.v1.json"};
+        for (int silent = 0; silent <= 3; ++silent) {
+            const bool complete = silent == 3;
+            std::array<std::string, 3> segments{"first", "middle", "last"};
+            if (!complete) segments[silent] = "no speech";
+            const auto path = submit({
+                {"config", {{"recipe", offline->recipe()}, {"speed", 1.0},
+                            {"audioFormat", opus ? "ogg_opus" : "pcm_s16le"}}},
+                {"chapters", nlohmann::json::array({
+                    {{"id", 3}, {"blocks", {{{"id", 2}, {"segments", {"first", "last"}}}}}},
+                    {{"id", 7}, {"blocks", {{{"id", 4}, {"segments", segments}}}}},
+                })},
+            });
+            const auto state = terminal(path);
+            require(state.at("state") == (complete ? "ready" : "failed") &&
+                    state.at("completedBlocks") == (complete ? 2 : 1) && state.at("totalBlocks") == 2 &&
+                    state.at("chapters")[0].at("ready") == true && state.at("chapters")[1].at("ready") == complete,
+                    "every segment must emit PCM before the block is complete");
+            if (!complete) require(state.at("failureCode") == "no_speech", "stable silent-segment reason");
+            std::uint64_t retained = 0;
+            for (int chapter : {3, 7}) {
+                const auto route = path + "/chapters/" + std::to_string(chapter) + "/";
+                if (chapter == 7 && !complete) {
+                    for (const auto& name : names) get(route + name, 409);
+                    continue;
+                }
+                const auto audio = get(route + names[0]);
+                const auto index = get(route + names[1]);
+                const auto marker = get(route + names[2]);
+                const auto sidecar = get(route + names[3]);
+                retained += audio.size() + index.size() + marker.size() + sidecar.size();
+                const auto timing = holos::parse_chapter_timing_json(sidecar);
+                const unsigned speech = chapter == 3 ? 6 : 9;
+                const unsigned bytes = 2 * (speech + 6240);
+                require(index == (chapter == 3 ? "2\t0\t6\n" : "4\t0\t9\n") &&
+                        marker.find("\ndataBytes=" + std::to_string(bytes) + "\n") != std::string::npos &&
+                        timing && timing->data_bytes == bytes && timing->blocks.size() == 1 &&
+                        timing->blocks[0].speech_frames == speech, "one indexed span and one pause per block");
+                if (opus) require(audio.starts_with("OggS"), "negotiated chapter is Ogg");
+                else {
+                    const std::string frame("\x01\x00\xfe\xff\x03\x00", 6);
+                    const auto spoken = chapter == 3 ? frame + frame : frame + frame + frame;
+                    require(audio.substr(44) == spoken + std::string(12480, '\0'), "exact joined PCM and trailing pause");
+                }
+            }
+            const auto snapshot = diagnostics();
+            require(snapshot.at("spool").at("spooledBytes") == retained, "count only retained complete chapters");
+            if (complete) {
+                minutes += 16;
+                require(diagnostics().at("spool").at("spooledBytes") == 0, "expired chapters leave spool accounting");
+                get(path, 404);
+            } else {
+                const auto& event = snapshot.at("events").back();
+                require(event.at("synthesisStatus") == "no_speech" && event.at("deliveryStatus") == "not_started" &&
+                        !event.contains("failureStage"), "silent segment is not a storage failure");
+                release(path);
+            }
         }
     };
     run_cases(false);
@@ -1488,7 +1660,8 @@ void run_timing_sidecar_emission_contract() {
             "offline HolosTTS advertises sentence granularity + sidecar");
 
     auto run_and_verify_sidecar = [&](const std::string& job_key, const std::string& payload,
-                                      int expected_rate, int expected_blocks, int expected_spans_block0) {
+                                      int expected_rate, int expected_blocks, int expected_spans_block0,
+                                      std::initializer_list<std::pair<unsigned, unsigned>> ranges = {}) {
         const std::string put_req =
             "PUT /v1/jobs/" + job_key + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " +
             std::string(key) + "\r\nContent-Type: application/json\r\nContent-Length: " +
@@ -1523,7 +1696,8 @@ void run_timing_sidecar_emission_contract() {
         require(parsed.has_value(), "sidecar parses cleanly");
         require(parsed->version == 1, "sidecar version");
         require(parsed->sample_rate == static_cast<unsigned>(expected_rate), "sidecar sampleRate");
-        require(parsed->text_units == "utf16_prepared", "sidecar textUnits");
+        const bool prepared = nlohmann::json::parse(payload).at("config").contains("textMode");
+        require(parsed->text_units == (prepared ? "utf16_prepared" : "utf16_original"), "sidecar textUnits");
         require(parsed->blocks.size() == static_cast<std::size_t>(expected_blocks), "sidecar block count");
         require(parsed->generation.size() == 40, "sidecar generation 40 hex");
 
@@ -1552,6 +1726,11 @@ void run_timing_sidecar_emission_contract() {
         require(validated.has_value(), "sidecar validates against idx+ready");
         require(validated->blocks[0].granularity == holos::TimingGranularity::sentence, "block 0 sentence granularity");
         require(validated->blocks[0].spans.size() == static_cast<std::size_t>(expected_spans_block0), "block 0 span count");
+        std::size_t range_index = 0;
+        for (const auto& [start, end] : ranges) {
+            const auto& span = validated->blocks[0].spans.at(range_index++);
+            require(span.utf16_start == start && span.utf16_end == end, "sidecar preserves submitted UTF-16 coordinates");
+        }
 
         // Verify exact 260 ms trailing block pause between block 0 and block 1
         if (expected_blocks >= 2) {
@@ -1572,6 +1751,15 @@ void run_timing_sidecar_emission_contract() {
         status(Client(gateway.port(), delete_req("/v1/jobs/" + job_key)).rest(), 202);
         return validated->blocks[0].speech_frames;
     };
+
+    run_and_verify_sidecar("89999999999999999999999999999999",
+        R"({"config":{"recipe":"holos-fp32-speaker84-r4","speed":1.0,"textMode":"reader-prepared-v1"},)"
+        R"("chapters":[{"id":7,"blocks":[{"id":2,"segments":["  Привіт!  ","Далі."]}]}]})",
+        24000, 1, 2, {{2, 9}, {12, 17}});
+    run_and_verify_sidecar("89999999999999999999999999999998",
+        R"({"config":{"recipe":"holos-fp32-speaker84-r4","speed":1.0},)"
+        R"("chapters":[{"id":7,"blocks":[{"id":2,"segments":["\r\n\u00a0Сло́во𐐀!\t","\u00a0Далі."]}]}]})",
+        24000, 1, 2, {{3, 12}, {15, 20}});
 
     // Anchored fixture: repeated words + expanded date/time + combining accents across 2 blocks
     const std::string pcm24_payload =
@@ -1695,6 +1883,21 @@ void run_timing_sidecar_emission_contract() {
     };
 
     const std::string live_text = "Крок за кроком, крок у темряву. Зустріч двадцять другого серпня!";
+    for (const bool prepared : {false, true}) {
+        auto live = [&](const std::string& text) {
+            nlohmann::json body{{"text", text}, {"liveTimingVersion", 1}};
+            if (prepared) body["textMode"] = "reader-prepared-v1";
+            return Client(gateway.port(), req("/v1/synthesize", body.dump())).rest();
+        };
+        const auto padded = parse_live_frames(decode_chunked_body(live("  Привіт!  ")));
+        const auto plain = parse_live_frames(decode_chunked_body(live("Привіт!")));
+        require(padded.spans.size() == 1 && padded.spans[0].at("utf16Start") == 2 &&
+                padded.spans[0].at("utf16End") == 9, "live padding shifts only text coordinates");
+        require(plain.spans.size() == 1 && plain.spans[0].at("utf16Start") == 0 &&
+                plain.spans[0].at("utf16End") == 7 && !plain.audio_bytes.empty() &&
+                plain.audio_bytes == padded.audio_bytes, "trim keeps live PCM identical");
+        status(live("\r\n\u00a0 "), 400);
+    }
 
     // 7a. Invalid liveTimingVersion rejected with 400
     {
@@ -2240,6 +2443,7 @@ int main() {
         run_slow_delivery_and_stuck_reader();
         run_compressed_save_contract();
         run_optional_timing_publication_contract();
+        run_save_segments_contract();
         run_operator_metrics_correlation();
         run_timing_sidecar_emission_contract();
         run_bounded_timing_sidecar_contract();

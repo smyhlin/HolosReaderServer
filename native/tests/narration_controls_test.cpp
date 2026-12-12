@@ -286,6 +286,7 @@ int main() {
     const std::string mixed_off_recipe = caps.at("mixedVoiceCatalog").at("offlineRecipe");
 
     // 2. Unsupported / invalid controls return clear 400 errors.
+    const auto invalid_versions = Json::array({2, 4294967297LL, -4294967295LL, 1.0, true});
     {
         auto r1 = http_call(port, "POST", "/v1/synthesize", token, Json{
             {"text", "Привіт!"}, {"narrationControlsVersion", 1}, {"narrationControl", {{"emphasis", "strong"}}}
@@ -318,11 +319,15 @@ int main() {
         }.dump());
         require(r4.status == 400 && Json::parse(r4.body).at("error") == "invalid_narration_control", "breakMs oob 400");
 
-        // Wrong version.
-        auto r5 = http_call(port, "POST", "/v1/synthesize", token, Json{
-            {"text", "Привіт!"}, {"narrationControlsVersion", 2}, {"narrationControl", {{"rate", 1.1}}}
-        }.dump());
-        require(r5.status == 400 && Json::parse(r5.body).at("error") == "unsupported_narration_controls_version", "bad version 400");
+        calls->clear();
+        for (const auto& version : invalid_versions) {
+            auto r5 = http_call(port, "POST", "/v1/synthesize", token, Json{
+                {"text", "Привіт!"}, {"narrationControlsVersion", version}, {"narrationControl", {{"rate", 1.1}}}
+            }.dump());
+            require(r5.status == 400 && Json::parse(r5.body).at("error") == "unsupported_narration_controls_version",
+                    "bad live version 400");
+        }
+        require(calls->empty(), "invalid live versions never reach synthesis");
 
         // Missing version when control present.
         auto r6 = http_call(port, "POST", "/v1/synthesize", token, Json{
@@ -407,6 +412,14 @@ int main() {
         };
 
         const std::string key1 = "11111111111111111111111111111111";
+        // Invalid versions must not reserve the key for the subsequent valid submission.
+        for (const auto& version : invalid_versions) {
+            job["config"]["narrationControlsVersion"] = version;
+            auto bad = http_call(port, "PUT", "/v1/jobs/" + key1, token, job.dump());
+            require(bad.status == 400 && Json::parse(bad.body).at("error") == "unsupported_narration_controls_version",
+                    "bad Save version 400");
+        }
+        job["config"]["narrationControlsVersion"] = 1;
         auto sub1 = http_call(port, "PUT", "/v1/jobs/" + key1, token, job.dump());
         require(sub1.status == 202, "job submit 202");
         auto rec1 = Json::parse(sub1.body);

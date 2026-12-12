@@ -1899,10 +1899,11 @@ void run_timing_sidecar_emission_contract() {
         status(live("\r\n\u00a0 "), 400);
     }
 
-    // 7a. Invalid liveTimingVersion rejected with 400
-    {
-        const std::string bad_body = R"({"text":")" + live_text + R"(","textMode":"reader-prepared-v1","liveTimingVersion":2})";
-        auto bad_resp = Client(gateway.port(), req("/v1/synthesize", bad_body)).rest();
+    // 7a. The two wide integers would both narrow to 1 in 32 bits.
+    for (const auto& version : nlohmann::json::array({2, 4294967297LL, -4294967295LL, 1.0, true})) {
+        const nlohmann::json bad_body{{"text", live_text}, {"textMode", "reader-prepared-v1"},
+                                      {"liveTimingVersion", version}};
+        auto bad_resp = Client(gateway.port(), req("/v1/synthesize", bad_body.dump())).rest();
         status(bad_resp, 400);
         require(bad_resp.find("unsupported_live_timing_version") != std::string::npos, "invalid liveTimingVersion error");
     }

@@ -663,9 +663,12 @@ std::string adaptive_recipe(const VoiceCatalog& catalog,bool flashsr=false) {
     return "adaptive-v1-"+sha256(bytes);
 }
 
+bool matches_version(const nlohmann::json& value, int expected) {
+    return value.is_number_integer() && value == expected;
+}
+
 void require_adaptive(const nlohmann::json& config,const VoiceCatalog& catalog) {
-    if (catalog.empty() || !config.at("adaptiveVoiceVersion").is_number_integer() ||
-        config.at("adaptiveVoiceVersion")!=1)
+    if (catalog.empty() || !matches_version(config.at("adaptiveVoiceVersion"), 1))
         throw UnsupportedAdaptiveVoice{};
     if (!config.contains("textMode") || config.at("textMode")!=prepared_text_mode)
         throw UnsupportedTextMode{};
@@ -1131,15 +1134,13 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
     const bool has_nc_body = object.contains("narrationControl");
     if (has_nc_version || has_nc_body) {
         if (!has_nc_version || !has_nc_body) throw InvalidNarrationControl{};
-        const auto& ver = object.at("narrationControlsVersion");
-        if (!ver.is_number_integer() || ver.is_boolean() || ver.get<int>() != narration_controls_version)
+        if (!matches_version(object.at("narrationControlsVersion"), narration_controls_version))
             throw UnsupportedNarrationControlsVersion{};
         narration_control = parse_narration_control(object.at("narrationControl"), *engine, true);
     }
     bool live_timing = false;
     if (object.contains("liveTimingVersion")) {
-        const auto& ltv = object.at("liveTimingVersion");
-        if (!ltv.is_number_integer() || ltv.is_boolean() || ltv.get<int>() != kLiveTimingVersion)
+        if (!matches_version(object.at("liveTimingVersion"), kLiveTimingVersion))
             throw UnsupportedLiveTimingVersion{};
         live_timing = true;
     }
@@ -2141,8 +2142,7 @@ struct GatewayState {
                         || !config.at("recipe").is_string() || !config.at("speed").is_number())
                         throw InvalidPayload{};
                     if (has_nc_version) {
-                        const auto& ver = config.at("narrationControlsVersion");
-                        if (!ver.is_number_integer() || ver.is_boolean() || ver.get<int>() != narration_controls_version)
+                        if (!matches_version(config.at("narrationControlsVersion"), narration_controls_version))
                             throw UnsupportedNarrationControlsVersion{};
                         narration_controls = true;
                     }

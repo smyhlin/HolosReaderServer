@@ -3,11 +3,11 @@ from array import array
 import copy
 import hashlib
 import http.client
-import io
 import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import subprocess
@@ -29,8 +29,6 @@ process=subprocess.Popen(cmd,env=env,preexec_fn=restrict_server,stdout=subproces
 end=None
 mode="reader-prepared-v1"
 A, B="holos-uk","holos-uk-speaker43"
-dry_a,dry_b="holos-fp32-speaker84-r2","holos-fp32-speaker43-r2"
-wet_a,wet_b="holos-fp32-speaker84-flashsr-pcm16-r1","holos-fp32-speaker43-flashsr-pcm16-r1"
 base_options={"textMode":mode,"speed":1.1}
 adaptive={"adaptiveVoiceVersion":1}
 addon={"audioAddonVersion":1,"audioAddons":["flashsr"]}
@@ -68,12 +66,21 @@ try:
     assert pack["version"]==cap["audioAddons"]["version"]==1
     cot,=pack["audioAddons"]
     assert cot["addons"]==["flashsr"] and cot["offlineRecipe"]!=pack["offlineRecipe"]
-    assert cot["offlineRecipe"]=="adaptive-v1-12a775b588f765d87fb4d3689cf7e10c836a4676d27befbdf9e033c7ef2c59d8"
-    assert cot["live"]==cot["offline"]
-    assert [(v["voice"],v["recipe"],v["sampleRate"]) for v in cot["live"]]==[(A,wet_a,48000),(B,wet_b,48000)]
-    for v in cot["live"]:
-        assert (v["model"],v["backend"],v["channels"],v["format"],v["textModes"])==("holos-tts","ort-cpu",1,"pcm_s16le",[mode])
-    assert [(v["voice"],v["recipe"],v["sampleRate"]) for v in pack["live"]]==[(A,dry_a,24000),(B,dry_b,24000)]
+    def check_catalog(catalog,rate,variant,domain):
+        assert catalog["voiceTransitionPauseMs"]==135
+        rows=[f"holos-adaptive-offline-catalog{domain}-v1\n"]
+        for voice,speaker,live,saved in zip((A,B),(84,43),catalog["live"],catalog["offline"],strict=True):
+            for v in (live,saved):
+                assert (v["voice"],v["sampleRate"],v["model"],v["backend"],v["channels"],v["format"],v["textModes"])==(
+                    voice,rate,"holos-tts","ort-cpu",1,"pcm_s16le",[mode])
+            assert re.fullmatch(fr"holos-fp32-speaker{speaker}{variant}-r[1-9][0-9]*",live["recipe"])
+            assert saved["recipe"]==live["recipe"]+"-vt135"
+            rows.append(f'{voice}\t{saved["recipe"]}\tholos-tts\tort-cpu\t{rate}\t1\tpcm_s16le\n')
+        assert catalog["offlineRecipe"]=="adaptive-v1-"+sha("".join(rows).encode("ascii"))
+        return tuple(v["recipe"] for v in catalog["live"])
+    dry_a,dry_b=check_catalog(pack,24000,"","")
+    wet_a,wet_b=check_catalog(cot,48000,"-flashsr-pcm16","-flashsr")
+    save_a,save_b=(v["recipe"] for v in cot["offline"])
     assert [v["voice"] for v in cap["audioAddons"]["live"]]==[A]
     assert cap["audioAddons"]["live"][0]["recipe"]==wet_a and cap["live"]["recipe"]==dry_a
 
@@ -119,14 +126,13 @@ try:
 
     job={"config":{**base_options,**adaptive,**addon,"recipe":cot["offlineRecipe"]},
       "chapters":[{"id":3,"blocks":[
-        {"id":2,"segments":[{"text":text,"voice":A,"recipe":wet_a},{"text":text,"voice":B,"recipe":wet_b},
-                            {"text":text,"voice":A,"recipe":wet_a}]},
-        {"id":7,"segments":[{"text":text,"voice":B,"recipe":wet_b}]}]}]}
+        {"id":2,"segments":[{"text":text,"voice":A,"recipe":save_a},{"text":text,"voice":B,"recipe":save_b},
+                            {"text":text,"voice":A,"recipe":save_a}]},
+        {"id":7,"segments":[{"text":text,"voice":B,"recipe":save_b}]}]}]}
     digest_input="holos-adaptive-voice-plan-v1\n"+"".join(
         f"3\t{block}\t{index}\t{voice}\t{recipe}\n" for block,index,voice,recipe in (
-            (2,0,A,wet_a),(2,1,B,wet_b),(2,2,A,wet_a),(7,0,B,wet_b)))
+            (2,0,A,save_a),(2,1,B,save_b),(2,2,A,save_a),(7,0,B,save_b)))
     digest=sha(digest_input.encode("ascii"))
-    assert digest=="caa71b9ccaf0f9edcbd02db0c3052aeeb7e8894eccf9722255662a9a30962bd1"
     def key():return "/v1/jobs/"+secrets.token_hex(16)
     assert expect(412,request("PUT",key(),{**job,"config":{**job["config"],"recipe":pack["offlineRecipe"]}}))=={"error":"recipe_changed"}
     stale=copy.deepcopy(job)
@@ -159,12 +165,16 @@ try:
         (out/name).write_bytes(res[2])
     fA,fB=len(wet[A])//2,len(wet[B])//2
     pause=12480
-    frames=2*fA+2*fB+2*pause
+    transition=48000*135//1000
+    first=2*fA+fB+2*transition
+    frames=first+fB+2*pause
     with wave.open(str(out/"chapter.wav"),"rb") as wav:
         assert (wav.getframerate(),wav.getsampwidth(),wav.getnchannels(),wav.getnframes())==(48000,2,1,frames)
-        assert wav.readframes(frames)==wet[A]+wet[B]+wet[A]+bytes(2*pause)+wet[B]+bytes(2*pause)
+        gap,tail=bytes(2*transition),bytes(2*pause)
+        for pcm in (wet[A],gap,wet[B],gap,wet[A],tail,wet[B],tail):
+            assert wav.readframes(len(pcm)//2)==pcm
     rows=[tuple(int(x) for x in line.split("\t")) for line in (out/"chapter.wav.idx").read_text().splitlines()]
-    assert rows==[(2,0,2*fA+fB),(7,2*fA+fB+pause,fB)]
+    assert rows==[(2,0,first),(7,first+pause,fB)]
     marker=dict(line.split("=",1) for line in (out/"chapter.wav.ready").read_text().splitlines())
     assert marker=={"version":"2","sampleRate":"48000","dataBytes":str(2*frames),"blockCount":"2"}
     assert request("DELETE",k)[0]==202

@@ -387,6 +387,17 @@ nlohmann::json annotation_record_to_json(const AnnotationRecord& rec) {
 
 bool parse_book_record_json(const nlohmann::json& j, SearchBookRecord& out) {
     if (!j.is_object()) return false;
+    const auto coordinate = [](const nlohmann::json& obj, const char* name, std::size_t position,
+                               std::int32_t& out) {
+        const auto field = obj.find(name);
+        if (field == obj.end()) {
+            out = static_cast<std::int32_t>(position);
+            return true;
+        }
+        if (!field->is_number_integer() || *field < 0 || *field > INT32_MAX) return false;
+        out = field->get<std::int32_t>();
+        return true;
+    };
     if (j.contains("bookId")) {
         if (!j["bookId"].is_string()) return false;
         out.book_id = j["bookId"].get<std::string>();
@@ -419,10 +430,7 @@ bool parse_book_record_json(const nlohmann::json& j, SearchBookRecord& out) {
         for (const auto& chj : j["chapters"]) {
             if (!chj.is_object()) return false;
             SearchBookChapter ch;
-            if (chj.contains("index")) {
-                if (!chj["index"].is_number_integer()) return false;
-                ch.index = chj["index"].get<std::int32_t>();
-            }
+            if (!coordinate(chj, "index", out.chapters.size(), ch.index)) return false;
             if (chj.contains("id")) {
                 if (!chj["id"].is_string()) return false;
                 ch.id = chj["id"].get<std::string>();
@@ -440,10 +448,7 @@ bool parse_book_record_json(const nlohmann::json& j, SearchBookRecord& out) {
                 for (const auto& bj : chj["blocks"]) {
                     if (!bj.is_object()) return false;
                     SearchBookBlock blk;
-                    if (bj.contains("blockId")) {
-                        if (!bj["blockId"].is_number_integer()) return false;
-                        blk.block_id = bj["blockId"].get<std::int32_t>();
-                    }
+                    if (!coordinate(bj, "blockId", ch.blocks.size(), blk.block_id)) return false;
                     if (!bj.contains("text") || !bj["text"].is_string()) return false;
                     blk.text = bj["text"].get<std::string>();
                     if (bj.contains("cfi")) {

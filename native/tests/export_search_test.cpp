@@ -1624,6 +1624,174 @@ void test_s139_projection_reconciles_restored_history() {
     std::cout << "[PASS] test_s139_projection_reconciles_restored_history\n";
 }
 
+void with_search_gateway(const std::filesystem::path& root, const auto& check) {
+    const std::string token = "search-reader-test-token-0123456789abcdef";
+    holos::AudioAddonEngines addons;
+    addons.sync_store = std::make_shared<holos::SyncStore>(root / "sync");
+    addons.search_store = std::make_shared<holos::LibrarySearchStore>(root / "search");
+    holos::Gateway gw("127.0.0.1", 0, token, std::make_shared<DummyEngine>(), {}, {}, std::move(addons));
+    std::thread server([&] { gw.serve(); });
+    check([&](std::string_view method, std::string_view path, std::string_view body = {}, int status = 200) {
+        const auto response = http_request(gw.port(), method, path, token, body);
+        assert(response.status == status);
+        return Json::parse(response.body);
+    });
+    gw.stop();
+    server.join();
+}
+
+void test_s140_sync_catalog_order() {
+    const std::string sha(64, 'a');
+    const std::string unrelated_sha(64, 'b');
+    const Json book{
+        {"bookId", "indexed-copy"}, {"editionId", sha}, {"title", "Indexed Title"},
+        {"authors", Json::array({"Indexed Author"})}, {"language", "en"},
+        {"chapters", Json::array({{{"index", 1}, {"blocks", Json::array({
+            {{"blockId", 2}, {"text", "A text passage"}}
+        })}}})}
+    };
+    auto note = sync_annotation_event("note-plain", "ann-plain", "work:книга том|автор", "A synced note.");
+    note["payload"]["quote"] = "Text";
+    auto unrelated = sync_annotation_event("note-other", "ann-other", "work:книга том|автор", "A synced note.");
+    unrelated["bookSha256"] = unrelated_sha;
+    const auto events = sync_batch(Json::array({note, unrelated}));
+    const auto verify = [&](const auto& request) {
+        const auto rows = request("GET", "/v1/annotations")["annotations"];
+        assert(rows.size() == 3);
+        const auto* other = find_annotation(rows, "ann-other");
+        const auto* direct = find_annotation(rows, "direct");
+        assert(other && (*other)["bookId"] == unrelated_sha);
+        assert(direct && (*direct)["bookId"] == "operator" && (*direct)["bookTitle"] == "Direct");
+        assert(request("GET", "/v1/annotations?bookId=" + sha)["annotations"].empty());
+        for (const auto path : {"/v1/annotations?bookId=indexed-copy",
+                                "/v1/annotations/export?format=json&includeUnresolved=true&bookId=indexed-copy"}) {
+            const auto scoped = request("GET", path)["annotations"];
+            assert(scoped.size() == 1);
+            const auto& row = scoped[0];
+            assert(row["id"] == "ann-plain" && row["bookId"] == "indexed-copy" && row["editionId"] == sha);
+            assert(row["bookTitle"] == "Indexed Title" && row["bookAuthors"] == book["authors"]);
+            assert(row["bookLanguage"] == "en" && row["note"] == "A synced note." && row["quote"] == "Text");
+            const auto& loc = row["locator"];
+            assert(loc["chapterIndex"] == 1 && loc["blockId"] == 2);
+            assert(loc["utf16Start"] == 0 && loc["utf16End"] == 4);
+        }
+        const auto result = request("POST", "/v1/search/query",
+            R"({"scope":"annotations","query":"synced","bookId":"indexed-copy"})");
+        assert(result["totalHits"] == 1);
+        const auto& hit = result["hits"][0];
+        assert(hit["id"] == "ann-plain" && hit["bookId"] == "indexed-copy" && hit["editionId"] == sha);
+        assert(hit["bookTitle"] == "Indexed Title" && hit["chapterIndex"] == 1 && hit["blockId"] == 2);
+        assert(request("GET", "/v1/search/query?scope=annotations&q=synced&bookId=" + sha)["totalHits"] == 0);
+    };
+    for (std::string_view order : {"book-first", "sync-first", "sync-first-batch"}) {
+        TempDir tmp("holos_s140_order");
+        with_search_gateway(tmp.path, [&](const auto& request) {
+            request("PUT", "/v1/annotations/direct",
+                Json{{"bookId", "operator"}, {"editionId", sha}, {"bookTitle", "Direct"}, {"note", "synced"}}.dump());
+            request("PUT", "/v1/search/books/unrelated", Json{{"editionId", std::string(64, 'c')}}.dump());
+            if (order == "book-first") request("PUT", "/v1/search/books/indexed-copy", book.dump());
+            const auto pushed = request("POST", "/v1/sync/events", events);
+            assert(pushed["results"].size() == 2);
+            for (const auto& result : pushed["results"]) assert(result["status"] == "applied");
+            if (order != "book-first") {
+                const auto before = request("GET", "/v1/annotations?bookId=" + sha)["annotations"];
+                assert(before.size() == 1 && before[0]["id"] == "ann-plain");
+                if (order == "sync-first-batch") {
+                    request("POST", "/v1/search/books/batch",
+                        Json{{"books", Json::array({book, Json{{"bookId", "other"}}})}}.dump());
+                } else {
+                    request("PUT", "/v1/search/books/indexed-copy", book.dump());
+                }
+            }
+            verify(request);
+        });
+        with_search_gateway(tmp.path, [&](const auto& request) {
+            verify(request);
+            if (order != "sync-first") return;
+            // A duplicate edition, replacement and removal must not leave a stale catalog link.
+            Json copy{{"editionId", sha}, {"title", "Alternate"}};
+            request("PUT", "/v1/search/books/alternate", copy.dump());
+            const auto first = request("GET", "/v1/annotations?bookId=alternate")["annotations"];
+            assert(first.size() == 1 && first[0]["id"] == "ann-plain" && first[0]["bookTitle"] == "Alternate");
+            copy["editionId"] = std::string(64, 'd');
+            request("PUT", "/v1/search/books/alternate", copy.dump());
+            verify(request);
+            request("DELETE", "/v1/search/books/indexed-copy");
+            const auto fallback = request("GET", "/v1/annotations?bookId=" + sha)["annotations"];
+            assert(fallback.size() == 1 && fallback[0]["id"] == "ann-plain");
+            request("PUT", "/v1/search/books/indexed-copy", book.dump());
+        });
+        holos::LibrarySearchStore unindexed(tmp.path / "search", false);
+        const auto rows = unindexed.list_annotations(holos::default_search_owner_id, "indexed-copy");
+        assert(rows.size() == 1 && rows[0].id == "ann-plain");
+        assert(unindexed.search(holos::default_search_owner_id, {.query = "synced"}).total_hits == 0);
+    }
+    std::cout << "[PASS] test_s140_sync_catalog_order\n";
+}
+
+void test_s146_search_coordinates() {
+    TempDir tmp("holos_s146_positions");
+    constexpr auto path = "/v1/search/books/demo";
+    constexpr auto query = "/v1/search/query?scope=books&q=river";
+    std::uint64_t saved_generation = 0;
+    const auto verify_pages = [&](const auto& request) {
+        for (int page = 0; page < 2; ++page) {
+            const auto result = request("GET", std::string(query) + "&limit=1&offset=" + std::to_string(page));
+            assert(result["generation"] == saved_generation);
+            assert(result["totalHits"] == 2 && result["hits"].size() == 1 && result["hasMore"] == (page == 0));
+            const auto& hit = result["hits"][0];
+            const int index = page == 0 ? 12 : INT32_MAX;
+            assert(hit["id"] == "demo:" + std::to_string(index) + ":91");
+            assert(hit["chapterIndex"] == index && hit["blockId"] == 91 && hit["matchOffsetUtf16"] == 0);
+            assert(hit["snippet"] == (page == 0 ? "river north" : "river south"));
+        }
+    };
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        request("PUT", path, R"({"chapters":[{"blocks":[{"text":"river east"},{"text":"river west"}]}]})");
+        const auto implicit = request("GET", query)["hits"];
+        assert(implicit.size() == 2 && implicit[0]["id"] == "demo:0:0" && implicit[1]["id"] == "demo:0:1");
+        assert(implicit[0]["blockId"] == 0 && implicit[1]["blockId"] == 1);
+
+        const auto saved = request("PUT", path, R"({"chapters":[
+            {"index":2147483647,"blocks":[{"blockId":91,"text":"river south"}]},
+            {"index":12,"blocks":[{"blockId":91,"text":"river north"}]}]})");
+        for (const auto body : {
+                R"({"chapters":[{"blocks":[{"blockId":7,"text":"a"},{"blockId":7,"text":"b"}]}]})",
+                R"({"chapters":[{"blocks":[{"blockId":1,"text":"a"},{"text":"b"}]}]})",
+                R"({"chapters":[{"index":1,"blocks":[{"text":"a"}]},{"blocks":[{"text":"b"}]}]})",
+                R"({"chapters":[{"index":-1}]})",
+                R"({"chapters":[{"index":4294967296}]})",
+                R"({"chapters":[{"blocks":[{"blockId":-1,"text":"a"}]}]})",
+                R"({"chapters":[{"blocks":[{"blockId":4294967297,"text":"a"}]}]})"}) {
+            request("PUT", path, body, 400);
+        }
+        request("POST", "/v1/search/books/batch", R"({"books":[
+            {"bookId":"demo","chapters":[{"blocks":[{"text":"replacement"}]}]},
+            {"bookId":"new","chapters":[{"blocks":[{"text":"a"},{"blockId":0,"text":"b"}]}]}]})", 400);
+        request("POST", "/v1/search/books/batch", R"({"books":[{"bookId":"demo"},{"bookId":"demo"}]})", 400);
+        const auto stats = request("GET", "/v1/search/stats");
+        assert(stats["generation"] == saved["generation"] && stats["bookCount"] == 1);
+        saved_generation = saved["generation"];
+        verify_pages(request);
+    });
+    with_search_gateway(tmp.path, verify_pages);
+
+    // Legacy snapshots stored omitted positions as zero. Don't displace later sparse IDs.
+    const auto file = tmp.path / "search" / "owners" / "deployment-owner-v1" / "search" / "books.json";
+    std::ofstream(file) << R"({"version":1,"books":[{"bookId":"demo","chapters":[
+        {"index":0,"blocks":[{"blockId":0,"text":"river east"},{"blockId":0,"text":"river west"},
+                              {"blockId":1,"text":"river north"}]},
+        {"index":0,"blocks":[{"blockId":0,"text":"river south"}]}]}]})";
+    holos::LibrarySearchStore legacy(tmp.path / "search");
+    const auto result = legacy.search(holos::default_search_owner_id, {.query = "river"});
+    assert(result.hits.size() == 4);
+    assert(result.hits[0].id == "demo:0:0" && result.hits[0].snippet == "river east");
+    assert(result.hits[1].id == "demo:0:1" && result.hits[1].snippet == "river north");
+    assert(result.hits[2].id == "demo:0:2" && result.hits[2].snippet == "river west");
+    assert(result.hits[3].id == "demo:1:0" && result.hits[3].snippet == "river south");
+    std::cout << "[PASS] test_s146_search_coordinates\n";
+}
+
 } // namespace
 
 int main() {
@@ -1639,6 +1807,8 @@ int main() {
     test_s128_synced_reader_annotations_available_to_search_and_export();
     test_s138_sync_work_group_metadata();
     test_s139_projection_reconciles_restored_history();
+    test_s140_sync_catalog_order();
+    test_s146_search_coordinates();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

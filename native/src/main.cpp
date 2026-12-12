@@ -224,6 +224,7 @@ int main(int argc,char** argv) {
                          <<" [--triton-url http://host:8000] [--triton-decoder-batch 1..8] [--stress] [--probe]"
                          <<" [--allow-private-lan-http] [--adaptive-voices] [--all-holos-voices] [--flashsr]"
                          <<" [--opds-library-dir path] [--sync-state-dir path] [--search-store path] [--disable-annotation-indexing]"
+                         <<" [--dictionary-dir path] [--timing-diagnostics]"
                          <<" [--openai-speech-adapter] [--no-warmup] [--memory-budget-mb n]"
                          <<" [--migrate-voice-store dir [--migrate-owner id]]\n";
 #if defined(HOLOS_OPERATOR_LOCAL_EMOTION)

@@ -37,6 +37,15 @@ def test_cli_and_env_contracts(exe: Path, ov_enabled: bool, mgx_enabled: bool) -
     missing_assets = "/nonexistent/holos-assets"
     missing_ort = "/nonexistent/libonnxruntime.so"
 
+    help_text = subprocess.check_output(
+        [str(exe), "--search-store", "books", "--disable-annotation-indexing",
+         "--dictionary-dir", "dict", "--timing-diagnostics", "--help"],
+        env=clean_env(), text=True, timeout=5,
+    )
+    for option in ("--search-store path", "--disable-annotation-indexing", "--dictionary-dir path", "--timing-diagnostics"):
+        assert f"[{option}]" in help_text, option
+    run_expect_fail(exe, ["--dictionary-dir"], "argument_requires_value")
+
     # 1. Invalid backend spellings fail fast with invalid_backend regardless of model/flags.
     for bad in ("directml", "rocm", "CPU", "triton-ort-cuda", ""):
         run_expect_fail(exe, ["--backend", bad], "invalid_backend")

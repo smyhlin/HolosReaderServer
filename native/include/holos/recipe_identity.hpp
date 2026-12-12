@@ -47,11 +47,7 @@ inline std::string_view preset_provider_recipe_suffix(std::string_view canonical
     throw RuntimeError("unsupported_recipe_backend");
 }
 
-// Compact provider tag for private voice recipes.
-// Private voice base recipes already carry a 64-hex SHA-256 digest (77 bytes total:
-// "holos-custom-<64 hex>"). Tags stay <= 4 bytes so that base (77) + tag (<=4) +
-// rate/rev ("24-r4", 5) + mixed-rate suffix ("-pcm48-r1", 9) <= 95 bytes (within
-// Reader's 96-byte adaptive ID cap). Never mislabels non-CUDA providers with "-cu".
+// Leave room for the embedding digest, mixed-rate and offline transition suffixes within 128 bytes.
 inline std::string_view private_provider_recipe_tag(std::string_view canonical_backend) {
     if (canonical_backend == "triton-ort-cuda") return "-cu";
     if (canonical_backend == "triton-ort-cuda-batch") return "-cub";
@@ -83,11 +79,14 @@ inline std::string holos_preset_recipe(HolosPreset preset,
 
 inline std::string holos_private_voice_recipe(std::string_view base_recipe,
                                               std::string_view backend,
-                                              bool flash) {
+                                              bool flash,
+                                              bool int8 = false) {
     const auto canonical = canonical_holos_backend(backend);
     std::string recipe(base_recipe);
     if (canonical == "ort-cpu") {
-        recipe += flash ? "-flash-fp32-r3" : "-fp32-r4";
+        if (flash) recipe += "-flash";
+        recipe += int8 ? "-int8" : "-fp32";
+        recipe += flash ? "-r3" : "-r4";
     } else {
         recipe += private_provider_recipe_tag(canonical);
         recipe += flash ? "48-r3" : "24-r4";

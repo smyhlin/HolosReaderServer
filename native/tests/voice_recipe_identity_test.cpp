@@ -22,6 +22,7 @@
 namespace {
 
 constexpr std::string_view kToken = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+constexpr std::string_view kPrivateVoice = "holos-private-0123456789abcdef0123456789abcdef";
 constexpr std::string_view kPrivateBase =
     "holos-custom-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -40,11 +41,16 @@ class ContractEngine final : public holos::Engine {
     std::string backend_;
     int rate_;
 public:
-    ContractEngine(holos::HolosPreset preset, std::string_view backend, bool stress, bool flash)
+    ContractEngine(holos::HolosPreset preset, std::string_view backend, bool stress, bool flash, bool int8 = false)
         : voice_(holos::holos_voice_id(preset)),
-          recipe_(holos::holos_preset_recipe(preset, backend, stress, flash)),
+          recipe_(holos::holos_preset_recipe(preset, backend, stress, flash, int8)),
           backend_(holos::canonical_holos_backend(backend)),
           rate_(flash ? 48000 : holos::sample_rate) {}
+
+    ContractEngine(bool flash, bool int8)
+        : voice_(kPrivateVoice),
+          recipe_(holos::holos_private_voice_recipe(kPrivateBase, "ort-cpu", flash, int8)),
+          backend_("ort-cpu"), rate_(flash ? 48000 : holos::sample_rate) {}
 
     std::string_view voice() const noexcept override { return voice_; }
     std::string_view recipe() const noexcept override { return recipe_; }
@@ -154,6 +160,36 @@ struct TestGateway {
                   },
                   make_addons(live_backend, offline_backend)),
           worker([this] { gateway.serve(); }) {}
+
+    // Inject the same fixed enrollment into both catalogs without loading the encoder.
+    struct Enrollment { bool int8; bool extra = false; };
+    explicit TestGateway(Enrollment options)
+        : gateway("127.0.0.1", 0, kToken,
+                  cpu_primary(false, options.int8), cpu_primary(false, options.int8),
+                  private_catalog(options, false), private_addons(options)),
+          worker([this] { gateway.serve(); }) {}
+
+    static std::shared_ptr<ContractEngine> cpu_primary(bool flash, bool int8) {
+        return std::make_shared<ContractEngine>(holos::HolosPreset::speaker84, "ort-cpu", false, flash, int8);
+    }
+
+    static holos::AdaptiveEngines private_catalog(Enrollment options, bool flash) {
+        holos::AdaptiveEngines catalog;
+        for (auto* entries : {&catalog.live, &catalog.offline}) {
+            entries->push_back(std::make_shared<ContractEngine>(flash, options.int8));
+            if (options.extra) entries->push_back(std::make_shared<ContractEngine>(
+                holos::HolosPreset::speaker43, "ort-cpu", false, flash, options.int8));
+        }
+        return catalog;
+    }
+
+    static holos::AudioAddonEngines private_addons(Enrollment options) {
+        holos::AudioAddonEngines addons;
+        addons.flash_live = cpu_primary(true, options.int8);
+        addons.flash_offline = cpu_primary(true, options.int8);
+        addons.flash_adaptive = private_catalog(options, true);
+        return addons;
+    }
 
     ~TestGateway() {
         gateway.stop();
@@ -316,6 +352,62 @@ void test_distinct_runtimes_and_private_caps() {
     }
 }
 
+void test_private_precision_switch() {
+    using Json = nlohmann::json;
+    using Enrollment = TestGateway::Enrollment;
+    TestGateway fp32(Enrollment{.int8 = false}), int8(Enrollment{.int8 = true});
+    TestGateway expanded(Enrollment{.int8 = true, .extra = true});
+    const auto catalog = [](const TestGateway& fixture) {
+        return Json::parse(http_request(fixture.gateway.port(), "GET", "/v1/capabilities").body).at("adaptiveVoices");
+    };
+    const auto before = catalog(fp32), current = catalog(int8), added = catalog(expanded);
+    const auto recipe = [](const Json& profile, const char* operation) {
+        for (const auto& entry : profile.at(operation))
+            if (entry.at("voice") == kPrivateVoice) return entry.at("recipe").get<std::string>();
+        throw std::runtime_error("missing private descriptor");
+    };
+    for (bool flash : {false, true}) {
+        const auto profile = [flash](const Json& voices) -> const Json& {
+            return flash ? voices.at("audioAddons").at(0) : voices;
+        };
+        const auto& active = profile(current);
+        const auto old_live = recipe(profile(before), "live"), live = recipe(active, "live");
+        const auto old_save = recipe(profile(before), "offline"), save = recipe(active, "offline");
+        require(live == std::string(kPrivateBase) + (flash ? "-flash-int8-r3" : "-int8-r4"),
+                "INT8 live precision");
+        require(old_live != live && old_save != save && save == live + "-vt135", "private precision identity");
+        require(recipe(profile(added), "offline") == save, "unrelated voice changed private Save recipe");
+
+        Json config{{"speed", 1.0}, {"textMode", "reader-prepared-v1"}, {"adaptiveVoiceVersion", 1}};
+        if (flash) {
+            config["audioAddonVersion"] = 1;
+            config["audioAddons"] = Json::array({"flashsr"});
+        }
+        Json request = config;
+        request.update(Json{{"text", "Привіт!"}, {"voice", kPrivateVoice}, {"recipe", old_live}});
+        const auto port = int8.gateway.port();
+        const auto stale = http_request(port, "POST", "/v1/synthesize", request.dump());
+        require(stale.status == 412 && Json::parse(stale.body).at("error") == "recipe_changed", "stale private live");
+        request["recipe"] = live;
+        const auto fresh = http_request(port, "POST", "/v1/synthesize", request.dump());
+        require(fresh.status == 200 && header_value(fresh.headers, "X-Holos-Recipe") == live, "fresh private live");
+
+        // Keep the aggregate recipe current: only the selected segment is stale.
+        config["recipe"] = active.at("offlineRecipe");
+        const auto submit = [&](const std::string& selected, char key) {
+            const Json segment{{"text", "Привіт!"}, {"voice", kPrivateVoice}, {"recipe", selected}};
+            const Json block{{"id", 1}, {"segments", Json::array({segment})}};
+            const Json chapter{{"id", 1}, {"blocks", Json::array({block})}};
+            const Json job{{"config", config}, {"chapters", Json::array({chapter})}};
+            return http_request(port, "PUT", "/v1/jobs/" + std::string(32, key), job.dump());
+        };
+        const auto rejected = submit(old_save, flash ? 'a' : 'b');
+        require(rejected.status == 412 && Json::parse(rejected.body).at("error") == "recipe_changed",
+                "stale private Save");
+        require(submit(save, flash ? 'c' : 'd').status == 202, "fresh private Save");
+    }
+}
+
 void test_gateway_voice_provider_and_cache_contract() {
     using Json = nlohmann::json;
 
@@ -433,6 +525,7 @@ int main() {
         test_alias_equivalence();
         test_established_keys_preserved();
         test_distinct_runtimes_and_private_caps();
+        test_private_precision_switch();
         test_gateway_voice_provider_and_cache_contract();
         std::cout << "Voice provider & recipe identity contract checks passed\n";
         return 0;

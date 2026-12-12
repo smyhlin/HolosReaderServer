@@ -102,13 +102,13 @@ public:
     }
     HolosEngine(std::shared_ptr<holos::SpeechModel> model,const holos::PrivateVoice& voice,
                 std::string_view backend,std::shared_ptr<holos::FlashSr> flash,bool long_phrases,
-                std::string_view device_label="cpu")
+                std::string_view device_label,bool int8)
         : model_(std::move(model)),preset_(holos::HolosPreset::speaker84),speaker_(voice.speaker),
           flash_(std::move(flash)),stress_(false),voice_id_(voice.id),
           backend_id_(holos::canonical_holos_backend(backend)),
           device_id_(device_label.empty() ? "cpu" : device_label) {
         (void)long_phrases;
-        recipe_id_=holos::holos_private_voice_recipe(voice.recipe,backend_id_,static_cast<bool>(flash_));
+        recipe_id_=holos::holos_private_voice_recipe(voice.recipe,backend_id_,static_cast<bool>(flash_),int8);
     }
     int rate() const noexcept override { return flash_ ? holos::FlashSr::output_rate : holos::sample_rate; }
     std::string_view model_id() const noexcept override { return "holos-tts"; }
@@ -532,14 +532,14 @@ int main(int argc,char** argv) {
                             !has_file_auth || private_lan_http || (bind!="127.0.0.1" && bind!="::1"))
                             throw holos::RuntimeError("private_voice_requires_authenticated_prepared_holos");
                         addons.voice_enrollment=std::make_shared<holos::VoiceEnrollment>(voice_store,voice_assets,lib);
-                        addons.private_voice=[live_model,jobs_model,live_flash_processor,offline_flash_processor,all_voices,runtime_backend,runtime_device,save_runtime_backend,save_runtime_device](
+                        addons.private_voice=[live_model,jobs_model,live_flash_processor,offline_flash_processor,all_voices,holos_int8,runtime_backend,runtime_device,save_runtime_backend,save_runtime_device](
                             const holos::PrivateVoice& voice,bool offline,bool flash) -> std::shared_ptr<holos::Engine> {
                             const auto processor=offline ? offline_flash_processor : live_flash_processor;
                             if (flash && !processor) return {};
                             return std::make_shared<HolosEngine>(offline ? jobs_model : live_model,voice,
                                                                  offline ? save_runtime_backend : runtime_backend,
                                                                  flash ? processor : nullptr,all_voices,
-                                                                 offline ? save_runtime_device : runtime_device);
+                                                                 offline ? save_runtime_device : runtime_device,holos_int8);
                         };
                     } catch (...) {
                         addons.voice_enrollment.reset();

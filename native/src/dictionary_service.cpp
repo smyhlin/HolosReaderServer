@@ -775,7 +775,20 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
 
     const auto candidates = candidate_lemmas(raw_query, src);
     std::vector<DictionaryEntry> matched;
-    std::unordered_set<std::string> seen;
+    // S156: Use a structured field-by-field key (including example) rather than
+    // pipe-delimited string concatenation so literal '|' in fields cannot collide
+    // and rows differing only in example are preserved.
+    struct EntryDedupKey {
+        std::string_view source_id;
+        std::string_view lemma;
+        std::string_view stressed;
+        std::string_view pos;
+        std::string_view definition;
+        std::string_view translation;
+        std::string_view example;
+        auto operator<=>(const EntryDedupKey&) const = default;
+    };
+    std::set<EntryDedupKey> seen;
 
     auto collect_from_packs = [&](const std::vector<const Pack*>& packs_to_search) {
         for (const auto& cand : candidates) {
@@ -783,10 +796,16 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
                 auto it = pack->index.find(cand);
                 if (it == pack->index.end()) continue;
                 for (const auto& entry : it->second) {
-                    // S77: Preserve distinct translations when rows share a definition.
-                    const std::string key = entry.source_id + "|" + entry.lemma + "|" +
-                                            entry.stressed + "|" + entry.pos + "|" +
-                                            entry.definition + "|" + entry.translation;
+                    // S77 / S156: Preserve distinct translations and examples without delimiter collisions.
+                    const EntryDedupKey key{
+                        entry.source_id,
+                        entry.lemma,
+                        entry.stressed,
+                        entry.pos,
+                        entry.definition,
+                        entry.translation,
+                        entry.example,
+                    };
                     if (seen.insert(key).second) {
                         matched.push_back(entry);
                     }

@@ -1331,6 +1331,79 @@ void test_s169_resolved_source_language_morphology() {
     }
 }
 
+void test_s156_structured_entry_dedup_key() {
+    const std::string tok = "s156-dedup-token-0123456789abcdef";
+    TempDir dir("holos_dict_s156_dedup");
+    {
+        std::ofstream out(dir.path / "en_uk.hdict");
+        out << "# id: s156-en-uk\n# name: S156 EN-UK\n# source_lang: en\n# target_lang: uk\n";
+        // Distinct examples + exact duplicate.
+        out << "quay\tquay\tnoun\tStone landing place.\tпричал\tThe ferry docked at the stone quay.\n";
+        out << "quay\tquay\tnoun\tStone landing place.\tпричал\tCargo crates lined the harbor quay.\n";
+        out << "quay\tquay\tnoun\tStone landing place.\tпричал\tThe ferry docked at the stone quay.\n";
+        // Pipe delimiter collision regression: "space|mooring" + "причал" vs "space" + "mooring|причал".
+        out << "berth\tberth\tnoun\tspace|mooring\tпричал\t\n";
+        out << "berth\tberth\tnoun\tspace\tmooring|причал\t\n";
+        // Distinct translations sharing definition (S77 control).
+        out << "dock\tdock\tnoun\tHarbor structure.\tдок\t\n";
+        out << "dock\tdock\tnoun\tHarbor structure.\tпристань\t\n";
+        // Exact duplicate control.
+        out << "wharf\twharf\tnoun\tTimber landing.\tверф\tOld timber wharf.\n";
+        out << "wharf\twharf\tnoun\tTimber landing.\tверф\tOld timber wharf.\n";
+    }
+
+    auto engine = std::make_shared<DummyEngine>();
+    holos::AudioAddonEngines addons;
+    addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+    holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+    std::thread server([&] { gw.serve(); });
+
+    for (const std::string& mode : {"lookup", "translate"}) {
+        // quay: 2 distinct examples preserved, 3rd exact duplicate collapsed.
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"quay","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["entries"].size() == 2);
+            assert(j["entries"][0]["example"] == "The ferry docked at the stone quay.");
+            assert(j["entries"][1]["example"] == "Cargo crates lined the harbor quay.");
+        }
+        // berth: literal '|' across adjacent fields must not collide.
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"berth","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["entries"].size() == 2);
+            assert(j["entries"][0]["definition"] == "space|mooring");
+            assert(j["entries"][0]["translation"] == "причал");
+            assert(j["entries"][1]["definition"] == "space");
+            assert(j["entries"][1]["translation"] == "mooring|причал");
+        }
+        // dock: distinct translations preserved.
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"dock","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["entries"].size() == 2);
+        }
+        // wharf: exact duplicate still collapsed to 1 entry ("found").
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"wharf","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["status"] == "found");
+            assert(j["entries"].size() == 1);
+        }
+    }
+
+    gw.stop();
+    server.join();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1350,6 +1423,7 @@ int main(int argc, char** argv) {
     test_s172_devanagari_vowel_signs_lookup_and_translate();
     test_s168_split_pack_stressed_homograph_translate();
     test_s169_resolved_source_language_morphology();
+    test_s156_structured_entry_dedup_key();
     std::cout << "dictionary_service_contract: PASS\n";
     return 0;
 }

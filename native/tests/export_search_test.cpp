@@ -2286,6 +2286,255 @@ void test_s155_synced_annotations_stay_out_of_different_edition() {
     std::cout << "[PASS] test_s155_synced_annotations_stay_out_of_different_edition\n";
 }
 
+void test_s159_synced_paragraph_anchors_separate_from_chapter_ids() {
+    TempDir tmp("s159_para_anchors");
+    const std::string sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const std::string sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    auto push_note = [](const auto& request, const std::string& sha, const std::string& entity_id,
+                        const std::string& event_id, int spine, int block,
+                        const std::string& href, const std::string& frag,
+                        int start_off, int end_off, const std::string& note) {
+        const std::string loc_json = Json{
+            {"v", 1}, {"sha", sha}, {"href", href},
+            {"si", spine}, {"bi", block}, {"frag", frag}, {"q", "Quote " + frag}
+        }.dump();
+        const auto resp = request("POST", "/v1/sync/events", Json{
+            {"deviceId", "dev-s159"},
+            {"events", Json::array({
+                {
+                    {"eventId", event_id},
+                    {"entityType", "annotation"},
+                    {"syncId", entity_id},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"clientUpdatedAtMs", 1767225600000LL},
+                    {"bookSha256", sha},
+                    {"editionGroupId", "work:Test Book|Author"},
+                    {"payload", {
+                        {"noteText", note},
+                        {"quote", "Quote " + frag},
+                        {"spineIndex", spine},
+                        {"blockIndex", block},
+                        {"startOffset", start_off},
+                        {"endOffset", end_off},
+                        {"locatorJson", loc_json},
+                    }},
+                },
+            })}
+        }.dump());
+        assert(resp["results"].size() == 1 && resp["results"][0]["status"] == "applied");
+    };
+
+    // 1. Index book BEFORE sync, including repeated href across two spine occurrences.
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        request("PUT", "/v1/search/books/indexed-book", Json{
+            {"title", "Test Book"},
+            {"editionId", sha_a},
+            {"chapters", Json::array({
+                {{"index", 0}, {"id", "spine-one"}, {"title", "Chapter One"},
+                 {"href", "Text/chapter-one.xhtml"},
+                 {"blocks", Json::array({
+                     {{"blockId", 2}, {"text", "Passage A"}},
+                     {{"blockId", 3}, {"text", "Passage B"}}
+                 })}},
+                {{"index", 1}, {"id", "spine-two"}, {"title", "Chapter Two"},
+                 {"href", "Text/chapter-one.xhtml"},
+                 {"blocks", Json::array({
+                     {{"blockId", 1}, {"text", "Passage C"}}
+                 })}}
+            })}
+        }.dump());
+
+        push_note(request, sha_a, "ann-a", "ev-a", 0, 2, "Text/chapter-one.xhtml", "para-a", 0, 5, "Repeated needle alpha");
+        push_note(request, sha_a, "ann-b", "ev-b", 0, 3, "Text/chapter-one.xhtml", "para-b", 0, 5, "Repeated needle beta");
+        push_note(request, sha_a, "ann-c", "ev-c", 1, 1, "Text/chapter-one.xhtml", "para-c", 0, 5, "Repeated needle gamma");
+
+        // Book text search agrees on chapterId.
+        const auto book_search = request("POST", "/v1/search/query", Json{
+            {"query", "Passage"}, {"scope", "book"}, {"bookId", "indexed-book"}
+        }.dump());
+        assert(book_search["hits"].size() == 3);
+        int spine_one_hits = 0, spine_two_hits = 0;
+        for (const auto& h : book_search["hits"]) {
+            if (h["chapterIndex"] == 0) { assert(h["chapterId"] == "spine-one"); ++spine_one_hits; }
+            if (h["chapterIndex"] == 1) { assert(h["chapterId"] == "spine-two"); ++spine_two_hits; }
+        }
+        assert(spine_one_hits == 2 && spine_two_hits == 1);
+
+        // Annotation search, list, and JSON export resolve chapterId & chapterTitle, keeping fragment separate.
+        const auto ann_search = request("POST", "/v1/search/query", Json{
+            {"query", "needle"}, {"scope", "annotations"}, {"bookId", "indexed-book"}
+        }.dump());
+        assert(ann_search["hits"].size() == 3);
+        for (const auto& h : ann_search["hits"]) {
+            if (h["id"] == "ann-a") {
+                assert(h["chapterId"] == "spine-one" && h["chapterTitle"] == "Chapter One" && h["fragment"] == "para-a");
+            } else if (h["id"] == "ann-b") {
+                assert(h["chapterId"] == "spine-one" && h["chapterTitle"] == "Chapter One" && h["fragment"] == "para-b");
+            } else if (h["id"] == "ann-c") {
+                assert(h["chapterId"] == "spine-two" && h["chapterTitle"] == "Chapter Two" && h["fragment"] == "para-c");
+            }
+        }
+
+        const auto ann_list = request("GET", "/v1/annotations?bookId=indexed-book");
+        assert(ann_list["annotations"].size() == 3);
+        for (const auto& a : ann_list["annotations"]) {
+            if (a["id"] == "ann-a") {
+                assert(a["locator"]["chapterId"] == "spine-one");
+                assert(a["locator"]["chapterTitle"] == "Chapter One");
+                assert(a["locator"]["fragment"] == "para-a");
+            } else if (a["id"] == "ann-b") {
+                assert(a["locator"]["chapterId"] == "spine-one");
+                assert(a["locator"]["chapterTitle"] == "Chapter One");
+                assert(a["locator"]["fragment"] == "para-b");
+            } else if (a["id"] == "ann-c") {
+                assert(a["locator"]["chapterId"] == "spine-two");
+                assert(a["locator"]["chapterTitle"] == "Chapter Two");
+                assert(a["locator"]["fragment"] == "para-c");
+            }
+        }
+
+        const auto json_exp = request("GET", "/v1/annotations/export?format=json&bookId=indexed-book");
+        assert(json_exp["annotations"].size() == 3);
+        for (const auto& a : json_exp["annotations"]) {
+            if (a["id"] == "ann-a") assert(a["locator"]["chapterId"] == "spine-one" && a["locator"]["fragment"] == "para-a");
+            if (a["id"] == "ann-b") assert(a["locator"]["chapterId"] == "spine-one" && a["locator"]["fragment"] == "para-b");
+            if (a["id"] == "ann-c") assert(a["locator"]["chapterId"] == "spine-two" && a["locator"]["fragment"] == "para-c");
+        }
+
+        // 2. Sync BEFORE indexing: group by chapter coordinates, preserve fragment as anchor evidence.
+        push_note(request, sha_b, "unidx-a", "ev-ub-a", 0, 2, "", "frag-only-a", 0, 0, "Unindexed needle 1");
+        push_note(request, sha_b, "unidx-b", "ev-ub-b", 0, 3, "", "frag-only-b", 0, 0, "Unindexed needle 2");
+        push_note(request, sha_b, "unidx-c", "ev-ub-c", 1, 1, "", "frag-only-c", 0, 0, "Unindexed needle 3");
+
+        const Json unidx_list = request("GET", "/v1/annotations?editionId=" + sha_b);
+        assert(unidx_list["annotations"].size() == 3);
+        for (const Json& a : unidx_list["annotations"]) {
+            assert(a["locator"]["chapterId"] == "");
+            assert(!a["locator"]["fragment"].get<std::string>().empty());
+            assert(a["locator"]["anchorStatus"] == "working");
+        }
+
+        const std::string owner_id = unidx_list["ownerId"].get<std::string>();
+        // Verify Markdown export headings via LibrarySearchStore directly for both indexed and unindexed books.
+        {
+            holos::LibrarySearchStore md_store(tmp.path / "search", true);
+            holos::AnnotationExportOptions opt_idx;
+            opt_idx.format = holos::AnnotationExportFormat::markdown;
+            opt_idx.book_id = "indexed-book";
+            const auto md = md_store.export_annotations(owner_id, opt_idx).body;
+            assert(md.find("## Chapter One\n") != std::string::npos);
+            assert(md.find("## Chapter Two\n") != std::string::npos);
+            assert(md.find("## para-a") == std::string::npos);
+            assert(md.find("## para-b") == std::string::npos);
+            assert(md.find("## para-c") == std::string::npos);
+            assert(md.find("fragment=para-a") != std::string::npos);
+            assert(md.find("fragment=para-b") != std::string::npos);
+            assert(md.find("fragment=para-c") != std::string::npos);
+            const auto first_h = md.find("## Chapter One\n");
+            assert(md.find("## Chapter One\n", first_h + 1) == std::string::npos);
+
+            holos::AnnotationExportOptions opt_unidx;
+            opt_unidx.format = holos::AnnotationExportFormat::markdown;
+            opt_unidx.edition_id = sha_b;
+            const auto unidx_md = md_store.export_annotations(owner_id, opt_unidx).body;
+            assert(unidx_md.find("## Chapter 0\n") != std::string::npos);
+            assert(unidx_md.find("## Chapter 1\n") != std::string::npos);
+            assert(unidx_md.find("## frag-only-a") == std::string::npos);
+            assert(unidx_md.find("## frag-only-b") == std::string::npos);
+            const auto ch0_pos = unidx_md.find("## Chapter 0\n");
+            assert(unidx_md.find("## Chapter 0\n", ch0_pos + 1) == std::string::npos);
+        }
+
+        // Index sha_b AFTER sync and confirm chapter metadata resolves.
+        request("PUT", "/v1/search/books/indexed-after", Json{
+            {"title", "Indexed After"},
+            {"editionId", sha_b},
+            {"chapters", Json::array({
+                {{"index", 0}, {"id", "after-ch0"}, {"title", "After Zero"}, {"href", "ch0.xhtml"},
+                 {"blocks", Json::array({{{"blockId", 2}, {"text", "After text"}}})}},
+                {{"index", 1}, {"id", "after-ch1"}, {"title", "After One"}, {"href", "ch0.xhtml"},
+                 {"blocks", Json::array({{{"blockId", 1}, {"text", "After text 2"}}})}}
+            })}
+        }.dump());
+        const auto after_list = request("GET", "/v1/annotations?bookId=indexed-after");
+        assert(after_list["annotations"].size() == 3);
+        for (const auto& a : after_list["annotations"]) {
+            if (a["id"] == "unidx-a" || a["id"] == "unidx-b") {
+                assert(a["locator"]["chapterId"] == "after-ch0");
+                assert(a["locator"]["chapterTitle"] == "After Zero");
+            } else {
+                assert(a["locator"]["chapterId"] == "after-ch1");
+                assert(a["locator"]["chapterTitle"] == "After One");
+            }
+        }
+
+        // Direct API annotation retains its supplied chapter metadata untouched.
+        request("PUT", "/v1/annotations/direct-ann-1", Json{
+            {"id", "direct-ann-1"},
+            {"bookId", "indexed-book"},
+            {"editionId", sha_a},
+            {"locator", {
+                {"chapterIndex", 0}, {"chapterId", "custom-direct-ch"},
+                {"chapterTitle", "Direct Title"}, {"blockId", 2},
+                {"utf16Start", 0}, {"utf16End", 4}
+            }},
+            {"quote", "Direct quote"},
+            {"note", "Direct note"}
+        }.dump());
+    });
+
+    // 3. Legacy stored sync projection in annotations.json (chapterId holds fragment, no "fragment" key)
+    //    is repaired on load without touching direct API annotations.
+    std::filesystem::path ann_path;
+    for (const auto& entry : std::filesystem::directory_iterator(tmp.path / "search" / "owners")) {
+        const auto candidate = entry.path() / "search" / "annotations.json";
+        if (std::filesystem::exists(candidate)) {
+            ann_path = candidate;
+            break;
+        }
+    }
+    assert(!ann_path.empty());
+    {
+        std::ifstream ifs(ann_path);
+        Json root = Json::parse(ifs);
+        bool patched_sync = false;
+        for (auto& a : root["annotations"]) {
+            if (a["id"] == "ann-a") {
+                a["locator"].erase("fragment");
+                a["locator"]["chapterId"] = "legacy-para-a";
+                a["locator"]["chapterTitle"] = "";
+                patched_sync = true;
+            }
+        }
+        assert(patched_sync);
+        std::ofstream ofs(ann_path, std::ios::trunc);
+        ofs << root.dump(2);
+    }
+
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        const auto list_after = request("GET", "/v1/annotations?bookId=indexed-book");
+        bool saw_legacy_sync = false, saw_direct = false;
+        for (const auto& a : list_after["annotations"]) {
+            if (a["id"] == "ann-a") {
+                assert(a["locator"]["chapterId"] == "spine-one");
+                assert(a["locator"]["chapterTitle"] == "Chapter One");
+                assert(a["locator"]["fragment"] == "legacy-para-a");
+                saw_legacy_sync = true;
+            } else if (a["id"] == "direct-ann-1") {
+                assert(a["locator"]["chapterId"] == "custom-direct-ch");
+                assert(a["locator"]["chapterTitle"] == "Direct Title");
+                assert(a["locator"]["fragment"] == "");
+                saw_direct = true;
+            }
+        }
+        assert(saw_legacy_sync && saw_direct);
+    });
+
+    std::cout << "[PASS] test_s159_synced_paragraph_anchors_separate_from_chapter_ids\n";
+}
+
 } // namespace
 
 int main() {
@@ -2307,6 +2556,7 @@ int main() {
     test_s170_japanese_kana_voicing_preserved_in_search();
     test_s162_sha256_edition_id_case_insensitive_matching();
     test_s155_synced_annotations_stay_out_of_different_edition();
+    test_s159_synced_paragraph_anchors_separate_from_chapter_ids();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

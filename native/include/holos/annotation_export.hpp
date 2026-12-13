@@ -13,6 +13,7 @@ struct AnnotationLocator {
     std::int32_t chapter_index = 0;
     std::string chapter_id;
     std::string chapter_title;
+    std::string fragment;
     std::int32_t block_id = 0;
     std::int32_t utf16_start = 0;
     std::int32_t utf16_end = 0;

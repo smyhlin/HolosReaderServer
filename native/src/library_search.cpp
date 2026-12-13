@@ -361,6 +361,7 @@ Json locator_to_json(const AnnotationLocator& loc) {
         {"chapterIndex", loc.chapter_index},
         {"chapterId", loc.chapter_id},
         {"chapterTitle", loc.chapter_title},
+        {"fragment", loc.fragment},
         {"blockId", loc.block_id},
         {"utf16Start", loc.utf16_start},
         {"utf16End", loc.utf16_end},
@@ -382,6 +383,7 @@ AnnotationLocator locator_from_json(const Json& j) {
     loc.chapter_index = j.value("chapterIndex", -1);
     loc.chapter_id = j.value("chapterId", std::string{});
     loc.chapter_title = j.value("chapterTitle", std::string{});
+    loc.fragment = j.value("fragment", std::string{});
     loc.block_id = j.value("blockId", -1);
     loc.utf16_start = j.value("utf16Start", 0);
     loc.utf16_end = j.value("utf16End", 0);
@@ -775,6 +777,45 @@ struct OwnerPartition {
         return nullptr;
     }
 
+    static const SearchBookChapter* synced_chapter(
+        const SearchBookRecord* book,
+        const AnnotationLocator& loc) {
+        if (!book || book->chapters.empty()) return nullptr;
+        if (loc.chapter_index >= 0) {
+            for (const auto& ch : book->chapters) {
+                if (ch.index == loc.chapter_index) return &ch;
+            }
+            return nullptr;
+        }
+        if (!loc.chapter_href.empty()) {
+            const SearchBookChapter* unique_match = nullptr;
+            for (const auto& ch : book->chapters) {
+                if (ch.href == loc.chapter_href) {
+                    if (unique_match) return nullptr;
+                    unique_match = &ch;
+                }
+            }
+            return unique_match;
+        }
+        return nullptr;
+    }
+
+    static void apply_synced_metadata(const SearchBookRecord* book, AnnotationRecord& rec) {
+        if (!book) return;
+        rec.book_id = book->book_id;
+        rec.book_title = book->title;
+        rec.book_authors = book->authors;
+        rec.book_language = book->language;
+        if (const auto* ch = synced_chapter(book, rec.locator)) {
+            rec.locator.chapter_id = ch->id;
+            rec.locator.chapter_title = ch->title;
+            if (rec.locator.chapter_href.empty() && !ch->href.empty()) {
+                rec.locator.chapter_href = ch->href;
+            }
+            rec.locator.anchor_status = effective_annotation_anchor_status(rec.locator);
+        }
+    }
+
     bool matches_book_filter(
         const StoredAnnotation& row,
         const SearchBookRecord* matched_book,
@@ -1080,14 +1121,23 @@ struct LibrarySearchStore::Impl {
                         AnnotationRecord rec = annotation_from_json(aj);
                         if (!valid_annotation_id(rec.id)) continue;
                         if (rec.edition_id.empty()) rec.edition_id = rec.book_id;
-                        rec.locator.anchor_status = effective_annotation_anchor_status(rec.locator);
-                        if (annotation_indexing_enabled && !rec.deleted) {
-                            part.index_annotation(rec);
-                        }
                         auto source = legacy_projection ? AnnotationSource::legacy : AnnotationSource::direct;
                         if (const auto derived = aj.find("syncDerived"); derived != aj.end()) {
                             source = derived->is_null() ? AnnotationSource::legacy
                                 : (derived->get<bool>() ? AnnotationSource::sync : AnnotationSource::direct);
+                        }
+                        // Repair legacy sync projections that stored paragraph fragments in chapterId (#159)
+                        // without rewriting directly indexed annotations.
+                        if (source == AnnotationSource::sync &&
+                            aj.contains("locator") && aj["locator"].is_object() &&
+                            !aj["locator"].contains("fragment") &&
+                            !rec.locator.chapter_id.empty()) {
+                            rec.locator.fragment = std::move(rec.locator.chapter_id);
+                            rec.locator.chapter_id.clear();
+                        }
+                        rec.locator.anchor_status = effective_annotation_anchor_status(rec.locator);
+                        if (annotation_indexing_enabled && !rec.deleted) {
+                            part.index_annotation(rec);
                         }
                         const auto id = rec.id;
                         part.annotations.insert_or_assign(id, StoredAnnotation{std::move(rec), source});
@@ -1582,7 +1632,7 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
 
             AnnotationLocator loc;
             loc.chapter_href = loc_href;
-            loc.chapter_id = loc_frag;
+            loc.fragment = loc_frag;
             loc.chapter_index = payload.contains("spineIndex") && payload["spineIndex"].is_number_integer()
                 ? payload["spineIndex"].get<std::int32_t>() : -1;
             loc.block_id = payload.contains("blockIndex") && payload["blockIndex"].is_number_integer()
@@ -1647,12 +1697,7 @@ std::vector<AnnotationRecord> LibrarySearchStore::list_annotations(
         const auto* book = part.synced_book(row);
         if (!part.matches_book_filter(row, book, book_id)) continue;
         auto& result = out.emplace_back(rec);
-        if (book) {
-            result.book_id = book->book_id;
-            result.book_title = book->title;
-            result.book_authors = book->authors;
-            result.book_language = book->language;
-        }
+        OwnerPartition::apply_synced_metadata(book, result);
     }
     return out;
 }
@@ -1849,19 +1894,22 @@ SearchQueryResponse LibrarySearchStore::search(
                     hit.id = ann_id;
                     hit.book_id = book_id;
                     hit.edition_id = rec.edition_id;
-                    hit.book_title = book ? book->title : rec.book_title;
-                    hit.chapter_index = rec.locator.chapter_index;
-                    hit.chapter_id = rec.locator.chapter_id;
-                    hit.chapter_title = rec.locator.chapter_title;
-                    hit.chapter_href = rec.locator.chapter_href;
-                    hit.block_id = rec.locator.block_id;
-                    hit.utf16_start = rec.locator.utf16_start;
-                    hit.utf16_end = rec.locator.utf16_end;
+                    AnnotationRecord resolved = rec;
+                    OwnerPartition::apply_synced_metadata(book, resolved);
+                    hit.book_title = resolved.book_title;
+                    hit.chapter_index = resolved.locator.chapter_index;
+                    hit.chapter_id = resolved.locator.chapter_id;
+                    hit.chapter_title = resolved.locator.chapter_title;
+                    hit.chapter_href = resolved.locator.chapter_href;
+                    hit.fragment = resolved.locator.fragment;
+                    hit.block_id = resolved.locator.block_id;
+                    hit.utf16_start = resolved.locator.utf16_start;
+                    hit.utf16_end = resolved.locator.utf16_end;
                     hit.match_offset_utf16 = match.utf16_start;
                     hit.match_length_utf16 = match.utf16_length;
-                    hit.cfi = rec.locator.cfi;
-                    hit.progression = rec.locator.progression;
-                    hit.anchor_status = rec.locator.anchor_status;
+                    hit.cfi = resolved.locator.cfi;
+                    hit.progression = resolved.locator.progression;
+                    hit.anchor_status = effective_annotation_anchor_status(resolved.locator);
                     const auto snip = build_snippet_utf8(doc_ustr, match.utf16_start, match.utf16_length);
                     hit.snippet = snip.text;
                     hit.snippet_match_offset_utf16 = snip.match_offset_utf16;

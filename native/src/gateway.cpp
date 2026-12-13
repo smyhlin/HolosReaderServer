@@ -369,6 +369,7 @@ nlohmann::json annotation_record_to_json(const AnnotationRecord& rec) {
             {"chapterIndex", rec.locator.chapter_index},
             {"chapterId", rec.locator.chapter_id},
             {"chapterTitle", rec.locator.chapter_title},
+            {"fragment", rec.locator.fragment},
             {"blockId", rec.locator.block_id},
             {"utf16Start", rec.locator.utf16_start},
             {"utf16End", rec.locator.utf16_end},
@@ -516,6 +517,10 @@ bool parse_annotation_record_json(const nlohmann::json& j, AnnotationRecord& out
         if (lj.contains("chapterTitle")) {
             if (!lj["chapterTitle"].is_string()) return false;
             out.locator.chapter_title = lj["chapterTitle"].get<std::string>();
+        }
+        if (lj.contains("fragment")) {
+            if (!lj["fragment"].is_string()) return false;
+            out.locator.fragment = lj["fragment"].get<std::string>();
         }
         if (lj.contains("blockId")) {
             if (!lj["blockId"].is_number_integer()) return false;
@@ -1607,6 +1612,7 @@ struct GatewayState {
                         {"snippet", h.snippet},
                         {"score", h.score},
                     };
+                    if (!h.fragment.empty()) hj["fragment"] = h.fragment;
                     if (!h.anchor_status.empty()) hj["anchorStatus"] = h.anchor_status;
                     hits.push_back(std::move(hj));
                 }

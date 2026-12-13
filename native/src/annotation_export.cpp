@@ -104,6 +104,7 @@ std::string format_locator_inline(const AnnotationLocator& loc) {
     os << "chapter=" << loc.chapter_index;
     if (!loc.chapter_id.empty()) os << "; chapterId=" << loc.chapter_id;
     if (!loc.chapter_href.empty()) os << "; href=" << loc.chapter_href;
+    if (!loc.fragment.empty()) os << "; fragment=" << loc.fragment;
     os << "; block=" << loc.block_id
        << "; range=" << loc.utf16_start << "-" << loc.utf16_end;
     if (!loc.cfi.empty()) os << "; cfi=" << loc.cfi;
@@ -282,6 +283,7 @@ std::string render_json(
                 {"chapterIndex", item.locator.chapter_index},
                 {"chapterId", item.locator.chapter_id},
                 {"chapterTitle", item.locator.chapter_title},
+                {"fragment", item.locator.fragment},
                 {"blockId", item.locator.block_id},
                 {"utf16Start", item.locator.utf16_start},
                 {"utf16End", item.locator.utf16_end},
@@ -458,7 +460,8 @@ bool has_valid_annotation_position(const AnnotationLocator& loc) noexcept {
     const bool has_range = loc.utf16_end > loc.utf16_start;
     return has_range || loc.utf16_start > 0 || has_positive_progression ||
            !loc.cfi.empty() || !loc.chapter_href.empty() ||
-           !loc.chapter_id.empty() || !loc.chapter_title.empty();
+           !loc.chapter_id.empty() || !loc.chapter_title.empty() ||
+           !loc.fragment.empty();
 }
 
 std::string effective_annotation_anchor_status(const AnnotationLocator& loc) {

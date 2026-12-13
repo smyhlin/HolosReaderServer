@@ -1890,6 +1890,141 @@ void test_s161_indic_spacing_marks_in_search_tokens() {
     std::cout << "[PASS] test_s161_indic_spacing_marks_in_search_tokens\n";
 }
 
+void test_s170_japanese_kana_voicing_preserved_in_search() {
+    TempDir tmp("s170");
+    const std::string edition_sha(64, 'c');
+    const std::string futa = "ふた";
+    const std::string buta_nfc = "ぶた";
+    const std::string buta_nfd = "\xE3\x81\xB5\xE3\x82\x99\xE3\x81\x9F"; // U+3075 U+3099 U+305F
+    const std::string hasu = "ハス";
+    const std::string basu = "バス";
+    const std::string pasu = "パス";
+
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        Json book{
+            {"title", "Kana fixture"},
+            {"editionId", edition_sha},
+            {"language", "ja"},
+            {"chapters", Json::array({
+                {
+                    {"index", 0},
+                    {"blocks", Json::array({
+                        {{"blockId", 1}, {"text", futa}},
+                        {{"blockId", 2}, {"text", buta_nfc}},
+                        {{"blockId", 3}, {"text", buta_nfd}},
+                        {{"blockId", 4}, {"text", hasu}},
+                        {{"blockId", 5}, {"text", basu}},
+                        {{"blockId", 6}, {"text", pasu}},
+                        {{"blockId", 7}, {"text", "cafe"}},
+                        {{"blockId", 8}, {"text", "caf\xC3\xA9"}},
+                        {{"blockId", 9}, {"text", "замок"}},
+                        {{"blockId", 10}, {"text", "за\xCC\x81мок"}},
+                    })}
+                }
+            })}
+        };
+        request("PUT", "/v1/search/books/kana-fixture", book.dump());
+
+        // Sync one note per spelling to the same indexed edition.
+        const std::vector<std::pair<std::string, std::string>> notes = {
+            {"n-futa", futa},
+            {"n-buta-nfc", buta_nfc},
+            {"n-buta-nfd", buta_nfd},
+            {"n-hasu", hasu},
+            {"n-basu", basu},
+            {"n-pasu", pasu},
+        };
+        Json events = Json::array();
+        int idx = 0;
+        for (const auto& [sid, txt] : notes) {
+            events.push_back(Json{
+                {"eventId", "ev-s170-" + std::to_string(++idx)},
+                {"entityType", "annotation"},
+                {"syncId", sid},
+                {"bookSha256", edition_sha},
+                {"editionGroupId", "work:kana|author"},
+                {"baseRevision", 0},
+                {"op", "upsert"},
+                {"clientUpdatedAtMs", 1733911200000LL + idx},
+                {"payload", {
+                    {"kind", "note"},
+                    {"noteText", txt},
+                    {"quote", ""},
+                    {"spineIndex", 0},
+                    {"blockIndex", idx},
+                    {"startOffset", 0},
+                    {"endOffset", 2},
+                }},
+            });
+        }
+        request("POST", "/v1/sync/events", Json{{"deviceId", "reader"}, {"events", events}}.dump());
+
+        auto run_query = [&](const std::string& scope, const std::string& q, std::optional<bool> accent_ins) {
+            Json body{{"scope", scope}, {"query", q}, {"bookId", "kana-fixture"}};
+            if (accent_ins.has_value()) body["accentInsensitive"] = *accent_ins;
+            return request("POST", "/v1/search/query", body.dump());
+        };
+
+        for (const std::optional<bool> mode : {std::optional<bool>{}, std::optional<bool>{false}}) {
+            // ぶた and ぶた match each other (blocks 2 and 3) with original UTF-16 lengths 2 and 3, never ふた.
+            for (const std::string& q : {buta_nfc, buta_nfd}) {
+                const auto rb = run_query("books", q, mode);
+                if (!mode.has_value()) assert(rb["accentInsensitive"] == true);
+                assert(rb["hits"].size() == 2);
+                bool saw_nfc = false, saw_nfd = false;
+                for (const auto& h : rb["hits"]) {
+                    if (h["blockId"] == 2) {
+                        assert(h["matchOffsetUtf16"] == 0 && h["matchLengthUtf16"] == 2);
+                        saw_nfc = true;
+                    } else if (h["blockId"] == 3) {
+                        assert(h["matchOffsetUtf16"] == 0 && h["matchLengthUtf16"] == 3);
+                        saw_nfd = true;
+                    }
+                }
+                assert(saw_nfc && saw_nfd);
+
+                const auto ra = run_query("annotations", q, mode);
+                assert(ra["hits"].size() == 2);
+                bool a_nfc = false, a_nfd = false;
+                for (const auto& h : ra["hits"]) {
+                    if (h["id"] == "n-buta-nfc") {
+                        assert(h["matchOffsetUtf16"] == 0 && h["matchLengthUtf16"] == 2);
+                        a_nfc = true;
+                    } else if (h["id"] == "n-buta-nfd") {
+                        assert(h["matchOffsetUtf16"] == 0 && h["matchLengthUtf16"] == 3);
+                        a_nfd = true;
+                    }
+                }
+                assert(a_nfc && a_nfd);
+            }
+
+            // ふた matches only block 1 / n-futa
+            const auto rf_b = run_query("books", futa, mode);
+            assert(rf_b["hits"].size() == 1 && rf_b["hits"][0]["blockId"] == 1);
+            const auto rf_a = run_query("annotations", futa, mode);
+            assert(rf_a["hits"].size() == 1 && rf_a["hits"][0]["id"] == "n-futa");
+
+            // バス matches only block 5 / n-basu; パス matches only block 6 / n-pasu
+            const auto rbasu_b = run_query("books", basu, mode);
+            assert(rbasu_b["hits"].size() == 1 && rbasu_b["hits"][0]["blockId"] == 5);
+            const auto rbasu_a = run_query("annotations", basu, mode);
+            assert(rbasu_a["hits"].size() == 1 && rbasu_a["hits"][0]["id"] == "n-basu");
+
+            const auto rpasu_b = run_query("books", pasu, mode);
+            assert(rpasu_b["hits"].size() == 1 && rpasu_b["hits"][0]["blockId"] == 6);
+            const auto rpasu_a = run_query("annotations", pasu, mode);
+            assert(rpasu_a["hits"].size() == 1 && rpasu_a["hits"][0]["id"] == "n-pasu");
+        }
+
+        // Controls: default mode still folds Latin accents and Ukrainian combining acute stress.
+        const auto rcafe = run_query("books", "cafe", std::nullopt);
+        assert(rcafe["hits"].size() == 2);
+        const auto rzamok = run_query("books", "замок", std::nullopt);
+        assert(rzamok["hits"].size() == 2);
+    });
+    std::cout << "[PASS] test_s170_japanese_kana_voicing_preserved_in_search\n";
+}
+
 } // namespace
 
 int main() {
@@ -1908,6 +2043,7 @@ int main() {
     test_s140_sync_catalog_order();
     test_s146_search_coordinates();
     test_s161_indic_spacing_marks_in_search_tokens();
+    test_s170_japanese_kana_voicing_preserved_in_search();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

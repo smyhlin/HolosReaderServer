@@ -72,6 +72,10 @@ bool is_cyrillic_cp(UChar32 cp) noexcept {
     return (cp >= 0x0400 && cp <= 0x052F);
 }
 
+bool is_japanese_kana_cp(UChar32 cp) noexcept {
+    return (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF);
+}
+
 bool is_word_char(UChar32 cp) noexcept {
     const auto cat = u_charType(cp);
     return u_isalnum(cp) || cp == 0x0301 ||
@@ -109,7 +113,7 @@ std::string normalize_unicode_impl(const icu::UnicodeString& input, bool accent_
             if (cp == 0x0301) continue;
             if (cp == 0x0450) { out.append(static_cast<UChar32>(0x0435)); continue; }
             if (cp == 0x045D) { out.append(static_cast<UChar32>(0x0438)); continue; }
-            if (is_cyrillic_cp(cp)) {
+            if (is_cyrillic_cp(cp) || is_japanese_kana_cp(cp)) {
                 out.append(cp);
                 continue;
             }
@@ -122,7 +126,7 @@ std::string normalize_unicode_impl(const icu::UnicodeString& input, bool accent_
                     for (std::int32_t j = 0; j < decomp.length(); ) {
                         const UChar32 dcp = decomp.char32At(j);
                         j += U16_LENGTH(dcp);
-                        if (u_charType(dcp) == U_NON_SPACING_MARK) continue;
+                        if (u_charType(dcp) == U_NON_SPACING_MARK && dcp != 0x3099 && dcp != 0x309A) continue;
                         out.append(dcp);
                     }
                     continue;

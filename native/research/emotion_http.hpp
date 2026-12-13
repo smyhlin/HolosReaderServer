@@ -8,22 +8,29 @@ namespace holos::research {
 using Json=nlohmann::json;
 inline constexpr std::size_t emotion_http_max=16384, emotion_ready_max=64*1024, emotion_job_chapter_cap=16;
 inline constexpr std::array<Voice,2> experiment_voices{{
-    {"holos-uk","holos-fp32-speaker84-r2",HolosPreset::speaker84},
-    {"holos-uk-speaker43","holos-fp32-speaker43-r2",HolosPreset::speaker43}
+    {"holos-uk", "holos-fp32-speaker84-r4", "holos-fp32-speaker84-r4",
+     "holos-fp32-speaker84-r4-vt135", HolosPreset::speaker84},
+    {"holos-uk-speaker43", "holos-fp32-speaker43-r4", "holos-fp32-speaker43-r4",
+     "holos-fp32-speaker43-r4-vt135", HolosPreset::speaker43}
 }};
 inline Json emotion_descriptor(std::string_view recipe,bool local) {
     Json voices=Json::array();
     for(const auto& v:experiment_voices)
-        voices.push_back({{"voice",v.id},{"recipe",v.recipe},{"backend","ort-cpu"}});
-    Json value{{"emotionPreparedBlockVersion",1},{"option",emotion_option},{"emotionRecipe",recipe},
-               {"textMode",emotion_mode},{"sampleRate",emotion_rate},{"format","pcm_s16le"},
-               {"channels",1},{"maxTokensIncludingSpecials",emotion_token_cap},
+        voices.push_back({{"voice",v.id},{"recipe",v.recipe},
+                          {"offlineRecipe",v.offline_recipe},
+                          {"adaptiveOfflineRecipe",v.adaptive_offline_recipe},
+                          {"speaker",v.preset==HolosPreset::speaker84?84:43},
+                          {"backend","ort-cpu"}});
+    Json value{{"emotionPreparedBlockVersion",emotion_prepared_block_version},{"option",emotion_option},
+               {"emotionRecipe",recipe},{"textMode",emotion_mode},{"sampleRate",emotion_rate},
+               {"format","pcm_s16le"},{"channels",1},{"voiceTransitionPauseMs",emotion_voice_transition_pause_ms},
+               {"maxTokensIncludingSpecials",emotion_token_cap},
                {"maxSegmentsPerBlock",emotion_segment_cap},{"maxLiveRequestBytes",emotion_http_max},
                {"maxJobBlocks",emotion_job_block_cap},{"maxJobChapters",emotion_job_chapter_cap},
                {"maxJobRequestBytes",2*1024*1024},{"maxReadyReceiptBytes",emotion_ready_max},
                {"voices",std::move(voices)}};
     if(local) {
-        value["profile"]="operator-local-f16-v1";
+        value["profile"]="operator-local-f16-v2";
         value["scope"]="reader-prepared-block";
         value["modelPrecision"]="float16";
         value["qualityLimitations"]={"anger","disgust","surprise"};
@@ -62,7 +69,7 @@ private:
     EmotionExperiment(std::shared_ptr<SpeechModel> play,std::shared_ptr<SpeechModel> offline,
                       std::unique_ptr<PacingClassifier> selected,std::function<bool()> guard)
        :live_model(std::move(play)),save_model(std::move(offline)),classifier(std::move(selected)),
-        live(*classifier,*live_model,experiment_voices),save(*classifier,*save_model,experiment_voices),
+        live(*classifier,*live_model,experiment_voices,false),save(*classifier,*save_model,experiment_voices,true),
         resource_guard(std::move(guard)) {}
 };
 inline void enforce(bool ok,const char* error) { if(!ok)throw BlockError(error); }
@@ -86,7 +93,7 @@ inline Digest from_hex(std::string_view value) {
     return d;
 }
 inline Block block_config(const Json& j,const BlockEngine& engine) {
-    enforce(unsigned_field(j.at("emotionPreparedBlockVersion"),1)==1,"emotion_version");
+    enforce(unsigned_field(j.at("emotionPreparedBlockVersion"),emotion_prepared_block_version)==emotion_prepared_block_version,"emotion_version");
     enforce(j.at("textMode")==emotion_mode,"emotion_prepared_required");
     enforce(j.at("emotionRecipe")==engine.recipe(),"emotion_recipe_changed");
     const auto speed=unsigned_field(j.at("baseSpeedMilli"),2500);
@@ -155,7 +162,7 @@ struct PacingJob {
         decisions.push_back(std::move(d));
     }
     void identity(Json& receipt) const {
-        receipt["emotionPreparedBlockVersion"]=1;
+        receipt["emotionPreparedBlockVersion"]=emotion_prepared_block_version;
         receipt["emotionRecipe"]=recipe;
         receipt["baseSpeedMilli"]=base_speed_milli;
         receipt["sampleRate"]=emotion_rate;
@@ -204,7 +211,7 @@ inline std::shared_ptr<PacingJob> parse_save(const Json& j,std::string_view raw,
 }
 inline std::string wire_receipt_headers(const Block& b,const Decision& d,const Digest& request) {
     return std::string{"X-Holos-Request-SHA256: "}+request.hex()+"\r\nX-Holos-Emotion-Recipe: "+b.emotion_recipe+
-        "\r\nX-Holos-Emotion-Version: 1\r\nX-Holos-Emotion-Block-Input-SHA256: "+d.input.hex()+
+        "\r\nX-Holos-Emotion-Version: "+std::to_string(emotion_prepared_block_version)+"\r\nX-Holos-Emotion-Block-Input-SHA256: "+d.input.hex()+
         "\r\nX-Holos-Emotion-Joined-Text-SHA256: "+d.joined.hex()+
         "\r\nX-Holos-Emotion-Block-Decision-SHA256: "+d.output.hex()+
         "\r\nX-Holos-Emotion-Speed-Milli: "+std::to_string(d.speed_milli)+

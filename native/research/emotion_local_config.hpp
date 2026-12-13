@@ -4,7 +4,8 @@
 #include <cstdint>
 
 namespace holos::research {
-inline constexpr std::string_view local_emotion_profile="operator-local-f16-v1";
+inline constexpr std::string_view local_emotion_profile="operator-local-f16-v2";
+inline constexpr std::string_view local_emotion_profile_legacy="operator-local-f16-v1";
 struct LocalEmotionManifest {
     std::filesystem::path graph,tokenizer;
     std::uint64_t memory_max_bytes=0;

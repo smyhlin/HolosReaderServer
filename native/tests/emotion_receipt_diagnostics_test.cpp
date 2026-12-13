@@ -207,10 +207,137 @@ void run_s137_paced_save_retry_after_expiry() {
 
 } // namespace
 
+void run_s166_f16_v2_recipe_and_descriptor_contract() {
+    using namespace holos::research;
+
+    const std::string recipe = profile_recipe(experiment_voices);
+    require(recipe.starts_with("emotion-block-f16-v2-"), "S166 profile_recipe uses v2 prefix");
+    require(recipe.size() == std::string_view("emotion-block-f16-v2-").size() + 64,
+            "S166 profile_recipe has 64-hex SHA-256");
+
+    // Descriptor advertises v2, operator-local-f16-v2, r4 live/offline, r4-vt135 adaptiveOffline, and speaker IDs.
+    const auto desc = emotion_descriptor(recipe, true);
+    require(desc.at("emotionPreparedBlockVersion") == 2, "S166 descriptor version is 2");
+    require(desc.at("option") == "emotion-pacing-f16-block-v2", "S166 descriptor option is v2");
+    require(desc.at("profile") == "operator-local-f16-v2", "S166 descriptor local profile is v2");
+    require(desc.at("emotionRecipe") == recipe, "S166 descriptor echoes emotionRecipe");
+    require(desc.at("voiceTransitionPauseMs") == 135, "S166 descriptor advertises voiceTransitionPauseMs=135");
+    const auto& voices = desc.at("voices");
+    require(voices.size() == 2, "S166 descriptor has 2 voices");
+    require(voices[0].at("voice") == "holos-uk" &&
+            voices[0].at("recipe") == "holos-fp32-speaker84-r4" &&
+            voices[0].at("offlineRecipe") == "holos-fp32-speaker84-r4" &&
+            voices[0].at("adaptiveOfflineRecipe") == "holos-fp32-speaker84-r4-vt135" &&
+            voices[0].at("speaker") == 84,
+            "S166 voice[0] speaker84 r4 + -vt135");
+    require(voices[1].at("voice") == "holos-uk-speaker43" &&
+            voices[1].at("recipe") == "holos-fp32-speaker43-r4" &&
+            voices[1].at("offlineRecipe") == "holos-fp32-speaker43-r4" &&
+            voices[1].at("adaptiveOfflineRecipe") == "holos-fp32-speaker43-r4-vt135" &&
+            voices[1].at("speaker") == 43,
+            "S166 voice[1] speaker43 r4 + -vt135");
+
+    // Sensitivity: changing speaker preset or recipe changes profile_recipe; mismatched -vt135 throws.
+    auto swapped_speaker = experiment_voices;
+    swapped_speaker[0].preset = holos::HolosPreset::speaker43;
+    swapped_speaker[1].preset = holos::HolosPreset::speaker84;
+    require(profile_recipe(swapped_speaker) != recipe, "S166 profile_recipe binds speaker preset");
+
+    bool threw_vt = false;
+    try {
+        auto bad_vt = experiment_voices;
+        bad_vt[0].adaptive_offline_recipe = "holos-fp32-speaker84-r4";
+        (void)profile_recipe(bad_vt);
+    } catch (const BlockError&) {
+        threw_vt = true;
+    }
+    require(threw_vt, "S166 profile_recipe rejects missing -vt135 adaptive offline tag");
+
+    // Live vs Save BlockEngine validation (no synth invocation needed for check_input/parse_live).
+    struct StubClassifier final : PacingClassifier {
+        std::vector<std::int64_t> tokens(std::string_view) const override { return {1, 2, 3}; }
+        Logits run(std::string_view, Access, Clock::time_point, const Stop&) override { return {}; }
+    } clf;
+    alignas(holos::SpeechModel) std::byte dummy_synth_storage[sizeof(holos::SpeechModel)]{};
+    auto& dummy_synth = *reinterpret_cast<holos::SpeechModel*>(dummy_synth_storage);
+    BlockEngine live_eng(clf, dummy_synth, experiment_voices, false);
+    BlockEngine save_eng(clf, dummy_synth, experiment_voices, true);
+
+    const auto make_live_req = [&](int ver, std::string_view v, std::string_view r) {
+        return nlohmann::json{
+            {"emotionPreparedBlockVersion", ver},
+            {"textMode", "reader-prepared-v1"},
+            {"preparationRevision", "rev-1"},
+            {"emotionRecipe", recipe},
+            {"baseSpeedMilli", 1000},
+            {"chapter", 1},
+            {"block", 1},
+            {"segments", nlohmann::json::array({{
+                {"text", "Привіт."}, {"voice", v}, {"recipe", r}, {"sentenceEnd", false}
+            }})}
+        }.dump();
+    };
+
+    // Live accepts r4 for both speakers.
+    (void)parse_live(make_live_req(2, "holos-uk", "holos-fp32-speaker84-r4"), live_eng);
+    (void)parse_live(make_live_req(2, "holos-uk-speaker43", "holos-fp32-speaker43-r4"), live_eng);
+
+    // Live rejects v1, stale r2, and adaptive offline -vt135.
+    for (const auto& bad : {
+             make_live_req(1, "holos-uk", "holos-fp32-speaker84-r4"),
+             make_live_req(2, "holos-uk", "holos-fp32-speaker84-r2"),
+             make_live_req(2, "holos-uk", "holos-fp32-speaker84-r4-vt135"),
+             make_live_req(2, "holos-uk", "holos-fp32-speaker43-r4")
+         }) {
+        bool rejected = false;
+        try { (void)parse_live(bad, live_eng); } catch (const BlockError&) { rejected = true; }
+        require(rejected, "S166 live rejects v1/r2/-vt135/mismatched speaker");
+    }
+
+    // Save accepts primary single-voice r4 AND multi-voice adaptive r4-vt135, rejects r2 & mixed plain+-vt135.
+    Block b_primary;
+    b_primary.chapter = 1; b_primary.id = 1; b_primary.speed_milli = 1000;
+    b_primary.preparation_revision = "rev-1"; b_primary.emotion_recipe = recipe;
+    b_primary.pieces = {{"Привіт.", "holos-uk", "holos-fp32-speaker84-r4", false}};
+    save_eng.check_input(b_primary);
+
+    Block b_adaptive = b_primary;
+    b_adaptive.pieces = {
+        {"Привіт.", "holos-uk", "holos-fp32-speaker84-r4-vt135", true},
+        {"Вітаю.", "holos-uk-speaker43", "holos-fp32-speaker43-r4-vt135", false}
+    };
+    save_eng.check_input(b_adaptive);
+
+    Block b_mixed = b_primary;
+    b_mixed.pieces = {
+        {"Привіт.", "holos-uk", "holos-fp32-speaker84-r4", true},
+        {"Вітаю.", "holos-uk-speaker43", "holos-fp32-speaker43-r4-vt135", false}
+    };
+    bool threw_mixed = false;
+    try { save_eng.check_input(b_mixed); } catch (const BlockError&) { threw_mixed = true; }
+    require(threw_mixed, "S166 save rejects mixing plain offline recipe with -vt135 adaptive recipe");
+
+    Block b_multi_plain = b_primary;
+    b_multi_plain.pieces = {
+        {"Привіт.", "holos-uk", "holos-fp32-speaker84-r4", true},
+        {"Вітаю.", "holos-uk-speaker43", "holos-fp32-speaker43-r4", false}
+    };
+    bool threw_multi_plain = false;
+    try { save_eng.check_input(b_multi_plain); } catch (const BlockError&) { threw_multi_plain = true; }
+    require(threw_multi_plain, "S166 save rejects multi-voice block without -vt135 adaptive offline recipe");
+
+    // Wire receipt header reports X-Holos-Emotion-Version: 2.
+    Decision d{};
+    const auto hdr = wire_receipt_headers(b_primary, d, sha256("req"));
+    require(hdr.find("X-Holos-Emotion-Version: 2\r\n") != std::string::npos,
+            "S166 wire receipt header emits X-Holos-Emotion-Version: 2");
+}
+
 int main() {
     try {
         run_emotion_receipt_failure_diagnostics();
         run_s137_paced_save_retry_after_expiry();
+        run_s166_f16_v2_recipe_and_descriptor_contract();
         std::cout << "Emotion receipt diagnostics contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

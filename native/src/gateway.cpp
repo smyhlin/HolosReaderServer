@@ -1109,10 +1109,19 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
         auto eligible=private_voices.dry;
         eligible.insert(eligible.end(),private_voices.mixed.begin(),private_voices.mixed.end());
         engine=select_voice(object,catalog,mixed,eligible);
-    } else if (object.contains("recipe") ||
-        (object.contains("voice") &&
-         (!object["voice"].is_string() || object["voice"].get<std::string_view>()!=engine->voice()))) {
-        throw InvalidPayload{};
+    } else {
+        if (object.contains("voice") &&
+            (!object["voice"].is_string() || object["voice"].get<std::string_view>() != engine->voice()))
+            throw InvalidPayload{};
+        if (object.contains("recipe")) {
+            if (!object["recipe"].is_string()) throw InvalidPayload{};
+            const auto recipe = object["recipe"].get<std::string_view>();
+            if (recipe.empty() || recipe.size() > 128 ||
+                !std::all_of(recipe.begin(), recipe.end(),
+                             [](unsigned char c) { return c > 0x20 && c < 0x7f; }))
+                throw InvalidPayload{};
+            if (recipe != engine->recipe()) throw StaleRecipe{};
+        }
     }
     bool ogg_opus = false;
     if (object.contains("audioFormat")) {
@@ -3055,6 +3064,7 @@ struct GatewayState {
             const auto& catalogs = *active_gen->catalogs;
             const auto& adaptive_live = catalogs.adaptive_live;
             Json live_desc = describe(*active_live, true);
+            live_desc["recipePrecondition"] = true;
             Json result{{"apiVersion",1},{"maxTextCodePoints",max_text},{"live",std::move(live_desc)}};
             result["offline"]=nullptr;
             if (active_gen->offline) {

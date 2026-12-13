@@ -1047,6 +1047,105 @@ void test_s165_single_codepoint_lookup_and_translate() {
     server.join();
 }
 
+void test_s172_devanagari_vowel_signs_lookup_and_translate() {
+    const std::string tok = "s172-devanagari-token-0123456789abcdef";
+
+    // 1. Full pack: कल, कला, कली, कमल remain distinct in both lookup and translate, including with punctuation.
+    {
+        TempDir dir("holos_dict_s172_full");
+        {
+            std::ofstream out(dir.path / "hi_en.hdict");
+            out << "# id: s172-hi-en\n# name: S172 HI-EN\n# source_lang: hi\n# target_lang: en\n";
+            out << "कल\tकल\tadv\tTime word.\ttomorrow\n";
+            out << "कला\tकला\tnoun\tCreative work.\tart\n";
+            out << "कली\tकली\tnoun\tUnopened flower.\tbud\n";
+            out << "कमल\tकमल\tnoun\tWater flower.\tlotus\n";
+        }
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        struct Case { std::string query; std::string expected_norm; std::string expected_trans; };
+        const std::vector<Case> cases = {
+            {"कल", "कल", "tomorrow"},
+            {"कला", "कला", "art"},
+            {"«कला»", "कला", "art"},
+            {"कली", "कली", "bud"},
+            {"\"कली,\"", "कली", "bud"},
+            {"कमल", "कमल", "lotus"},
+        };
+        for (const std::string& mode : {"lookup", "translate"}) {
+            for (const auto& c : cases) {
+                const Json body = {
+                    {"text", c.query},
+                    {"source_lang", "hi"},
+                    {"target_lang", "en"},
+                    {"mode", mode},
+                    {"allow_external_transfer", false},
+                };
+                const auto res = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok, body.dump());
+                assert(res.status == 200);
+                const auto j = Json::parse(res.body);
+                assert(j["status"] == "found");
+                assert(j["normalized_query"] == c.expected_norm);
+                assert(j["entries"].size() == 1);
+                assert(j["entries"][0]["headword"] == c.expected_norm);
+                assert(j["translation"] == c.expected_trans);
+            }
+        }
+        gw.stop();
+        server.join();
+    }
+
+    // 2. Plain-only pack (कल, कमल): querying कला or कली must return not_found, not tomorrow.
+    {
+        TempDir dir("holos_dict_s172_plain");
+        {
+            std::ofstream out(dir.path / "hi_en.hdict");
+            out << "# id: s172-plain\n# source_lang: hi\n# target_lang: en\n";
+            out << "कल\tकल\tadv\tTime word.\ttomorrow\n";
+            out << "कमल\tकमल\tnoun\tWater flower.\tlotus\n";
+        }
+        holos::DictionaryService svc(dir.path);
+        for (const std::string& mode : {"lookup", "translate"}) {
+            for (const std::string& q : {"कला", "कली"}) {
+                const auto r = svc.lookup({q, "hi", "en", mode, false, std::nullopt, 0, std::nullopt});
+                assert(r.status == "not_found");
+                assert(r.entries.empty());
+            }
+            const auto lotus = svc.lookup({"कमल", "hi", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(lotus.status == "found");
+            assert(lotus.translation == "lotus");
+        }
+    }
+
+    // 3. Marked-only pack (कला, कली, कमल): querying कल must return not_found, not art/bud.
+    {
+        TempDir dir("holos_dict_s172_marked");
+        {
+            std::ofstream out(dir.path / "hi_en.hdict");
+            out << "# id: s172-marked\n# source_lang: hi\n# target_lang: en\n";
+            out << "कला\tकला\tnoun\tCreative work.\tart\n";
+            out << "कली\tकली\tnoun\tUnopened flower.\tbud\n";
+            out << "कमल\tकमल\tnoun\tWater flower.\tlotus\n";
+        }
+        holos::DictionaryService svc(dir.path);
+        for (const std::string& mode : {"lookup", "translate"}) {
+            const auto r = svc.lookup({"कल", "hi", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(r.status == "not_found");
+            assert(r.entries.empty());
+        }
+    }
+
+    // 4. Control: Ukrainian stress, apostrophe variants, NFC equivalence, and standalone marks.
+    assert(holos::DictionaryService::normalize_for_lookup("«м’яч»") == "м'яч");
+    assert(holos::DictionaryService::normalize_for_lookup("за\xCC\x81мок") == "замок");
+    assert(holos::DictionaryService::normalize_for_lookup("і\xCC\x88") == "ї");
+    assert(holos::DictionaryService::normalize_for_lookup("\xE0\xA4\xBE").empty());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1063,6 +1162,7 @@ int main(int argc, char** argv) {
     test_s121_bounded_lookup_results_over_http();
     test_s133_explicit_stress_before_monolingual_fallback();
     test_s165_single_codepoint_lookup_and_translate();
+    test_s172_devanagari_vowel_signs_lookup_and_translate();
     std::cout << "dictionary_service_contract: PASS\n";
     return 0;
 }

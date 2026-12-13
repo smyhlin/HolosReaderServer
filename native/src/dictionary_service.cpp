@@ -112,7 +112,8 @@ std::string lowercase_preserving_stress(std::string_view raw) {
     while (end > start) {
         const UChar32 cp = us.char32At(end - 1);
         const int32_t cp_len = U16_LENGTH(cp);
-        if (u_isalpha(cp) || u_charType(cp) == U_NON_SPACING_MARK) break;
+        const auto type = u_charType(cp);
+        if (u_isalnum(cp) || type == U_NON_SPACING_MARK || type == U_COMBINING_SPACING_MARK) break;
         end -= cp_len;
     }
     icu::UnicodeString trimmed;
@@ -418,13 +419,22 @@ std::string DictionaryService::normalize_for_lookup(std::string_view raw) {
         i += U16_LENGTH(cp);
     }
 
-    auto is_trim_edge = [](UChar32 cp) {
+    // S172: Preserve trailing combining/spacing vowel signs (e.g. Devanagari U+093E/U+0940)
+    // attached to a word while still trimming outer punctuation and stray leading marks.
+    auto is_word_mark = [](UChar32 cp) {
+        const auto type = u_charType(cp);
+        return type == U_NON_SPACING_MARK || type == U_COMBINING_SPACING_MARK;
+    };
+    auto is_leading_trim = [](UChar32 cp) {
         return !u_isalnum(cp) && cp != '\'' && cp != '-';
+    };
+    auto is_trailing_trim = [&](UChar32 cp) {
+        return !u_isalnum(cp) && !is_word_mark(cp) && cp != '\'' && cp != '-';
     };
     std::size_t start = 0;
     std::size_t end = cps.size();
-    while (start < end && is_trim_edge(cps[start])) ++start;
-    while (end > start && is_trim_edge(cps[end - 1])) --end;
+    while (start < end && is_leading_trim(cps[start])) ++start;
+    while (end > start && is_trailing_trim(cps[end - 1])) --end;
     while (start < end && (cps[start] == '\'' || cps[start] == '-')) ++start;
     while (end > start && (cps[end - 1] == '\'' || cps[end - 1] == '-')) --end;
 

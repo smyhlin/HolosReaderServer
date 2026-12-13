@@ -1082,6 +1082,69 @@ int main() {
         }
     }
 
+    // S158: Mixed XML character data across comments/PIs, literal CDATA, single entity decode.
+    {
+        const auto s158_dir = temp_root / "s158_xml_mixed";
+        std::filesystem::create_directories(s158_dir);
+        const std::string container =
+            R"(<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>)";
+        auto write_custom_opf = [&](const std::string& filename, const std::string& metadata_inner) {
+            const std::string opf =
+                R"(<?xml version="1.0" encoding="UTF-8"?>)"
+                R"(<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="3.0">)"
+                R"(<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">)" + metadata_inner +
+                R"(</metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>)";
+            const std::string epub = make_zip({
+                {"mimetype", "application/epub+zip", false},
+                {"META-INF/container.xml", container, true},
+                {"OEBPS/content.opf", opf, true},
+                {"OEBPS/ch1.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>hi</p></body></html>", true},
+            });
+            write_bytes(s158_dir / filename, epub);
+            return sha256_hex(epub);
+        };
+
+        const std::string h1 = write_custom_opf("01_comment.epub",
+            "<dc:identifier id=\"uid\">urn:s158:1</dc:identifier>"
+            "<dc:title>Before<!--editor note--> After</dc:title>"
+            "<dc:creator>Іван<!--editor note--> Петренко</dc:creator>");
+        write_custom_opf("02_pi.epub",
+            "<dc:identifier id=\"uid\">urn:s158:2</dc:identifier>"
+            "<dc:title>One<?edition number=\"2\"?> Two</dc:title>");
+        write_custom_opf("03_cdata_entities.epub",
+            "<dc:identifier id=\"uid\">urn:s158:3</dc:identifier>"
+            "<dc:title><![CDATA[XML &lt;Tag&gt;]]></dc:title>");
+        write_custom_opf("04_plain_entities.epub",
+            "<dc:identifier id=\"uid\">urn:s158:4</dc:identifier>"
+            "<dc:title>XML &lt;Tag&gt;</dc:title>");
+        write_custom_opf("05_cdata_numref.epub",
+            "<dc:identifier id=\"uid\">urn:s158:5</dc:identifier>"
+            "<dc:title>Letters <![CDATA[&#65;]]></dc:title>");
+        write_custom_opf("06_mixed_amp_cdata.epub",
+            "<dc:identifier id=\"uid\">urn:s158:6</dc:identifier>"
+            "<dc:title>Book &amp; <![CDATA[Rock & Roll]]></dc:title>");
+
+        holos::OpdsCatalog s158_cat(s158_dir);
+        const std::string xml = s158_cat.render_feed(1, 20);
+        require(xml.size() <= holos::OpdsCatalog::kMaxXmlBytes, "#158 feed fits within 2 MiB");
+        require(xml.find("<title>Before After</title>") != std::string::npos,
+                "#158 comment inside dc:title preserved full text");
+        require(xml.find("<name>Іван Петренко</name>") != std::string::npos,
+                "#158 comment inside dc:creator preserved full text");
+        require(xml.find("<title>One Two</title>") != std::string::npos,
+                "#158 PI inside dc:title preserved full text");
+        require(xml.find("<title>XML &amp;lt;Tag&amp;gt;</title>") != std::string::npos,
+                "#158 CDATA entity text stayed literal and double-escaped on Atom render");
+        require(xml.find("<title>XML &lt;Tag&gt;</title>") != std::string::npos,
+                "#158 ordinary entity text decoded once and re-escaped on Atom render");
+        require(xml.find("<title>Letters &amp;#65;</title>") != std::string::npos,
+                "#158 numeric char ref inside CDATA stayed literal");
+        require(xml.find("<title>Book &amp; Rock &amp; Roll</title>") != std::string::npos,
+                "#158 mixed ordinary entity + literal CDATA rendered cleanly");
+        require(xml.find("sha256=" + h1) != std::string::npos,
+                "#158 acquisition sha256 link preserved");
+    }
+
     std::cout << "opds_catalog_contract: PASS\n";
     return 0;
 }

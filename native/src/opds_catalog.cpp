@@ -532,7 +532,13 @@ std::vector<XmlElement> scan_xml_elements(std::string_view xml) {
             i = end + 3;
             continue;
         }
-        if (lt + 1 < xml.size() && (xml[lt + 1] == '?' || xml[lt + 1] == '!' || xml[lt + 1] == '/')) {
+        if (lt + 1 < xml.size() && xml[lt + 1] == '?') {
+            const auto end = xml.find("?>", lt + 2);
+            if (end == std::string_view::npos) break;
+            i = end + 2;
+            continue;
+        }
+        if (lt + 1 < xml.size() && (xml[lt + 1] == '!' || xml[lt + 1] == '/')) {
             const auto gt = xml.find('>', lt + 2);
             if (gt == std::string_view::npos) break;
             i = gt + 1;
@@ -562,10 +568,24 @@ std::vector<XmlElement> scan_xml_elements(std::string_view xml) {
             while (scan < xml.size()) {
                 const auto next_lt = xml.find('<', scan);
                 if (next_lt == std::string_view::npos) break;
-                text.append(xml.substr(scan, next_lt - scan));
+                // S158: Decode XML entities once on ordinary character data only.
+                text.append(xml_unescape(xml.substr(scan, next_lt - scan)));
+                if (xml.substr(next_lt, 4) == "<!--") {
+                    const auto cend = xml.find("-->", next_lt + 4);
+                    if (cend == std::string_view::npos) break;
+                    scan = cend + 3;
+                    continue;
+                }
+                if (next_lt + 1 < xml.size() && xml[next_lt + 1] == '?') {
+                    const auto pend = xml.find("?>", next_lt + 2);
+                    if (pend == std::string_view::npos) break;
+                    scan = pend + 2;
+                    continue;
+                }
                 if (xml.substr(next_lt, 9) == "<![CDATA[") {
                     const auto cend = xml.find("]]>", next_lt + 9);
                     if (cend == std::string_view::npos) break;
+                    // S158: Preserve CDATA payload literally without entity unescaping.
                     text.append(xml.substr(next_lt + 9, cend - (next_lt + 9)));
                     scan = cend + 3;
                     continue;
@@ -580,7 +600,7 @@ std::vector<XmlElement> scan_xml_elements(std::string_view xml) {
                 }
                 break;
             }
-            text = trim_ws(xml_unescape(text));
+            text = trim_ws(text);
         }
         result.push_back(XmlElement{lname, std::move(attrs), std::move(text)});
         i = p + 1;

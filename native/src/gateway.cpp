@@ -375,12 +375,13 @@ nlohmann::json annotation_record_to_json(const AnnotationRecord& rec) {
             {"chapterIndex", rec.locator.chapter_index},
             {"chapterId", rec.locator.chapter_id},
             {"chapterTitle", rec.locator.chapter_title},
+            {"fragment", rec.locator.fragment},
             {"blockId", rec.locator.block_id},
             {"utf16Start", rec.locator.utf16_start},
             {"utf16End", rec.locator.utf16_end},
             {"cfi", rec.locator.cfi},
             {"progression", rec.locator.progression},
-            {"anchorStatus", rec.locator.anchor_status == "unresolved" ? "unresolved" : "working"},
+            {"anchorStatus", effective_annotation_anchor_status(rec.locator)},
         }},
         {"quote", rec.quote},
         {"note", rec.note},
@@ -411,7 +412,7 @@ bool parse_book_record_json(const nlohmann::json& j, SearchBookRecord& out) {
     }
     if (j.contains("editionId")) {
         if (!j["editionId"].is_string()) return false;
-        out.edition_id = j["editionId"].get<std::string>();
+        out.edition_id = normalize_sha256_edition_id(j["editionId"].get<std::string>());
     }
     if (j.contains("title")) {
         if (!j["title"].is_string()) return false;
@@ -487,7 +488,7 @@ bool parse_annotation_record_json(const nlohmann::json& j, AnnotationRecord& out
     out.book_id = j["bookId"].get<std::string>();
     if (j.contains("editionId")) {
         if (!j["editionId"].is_string()) return false;
-        out.edition_id = j["editionId"].get<std::string>();
+        out.edition_id = normalize_sha256_edition_id(j["editionId"].get<std::string>());
     }
     if (j.contains("bookTitle")) {
         if (!j["bookTitle"].is_string()) return false;
@@ -522,6 +523,10 @@ bool parse_annotation_record_json(const nlohmann::json& j, AnnotationRecord& out
         if (lj.contains("chapterTitle")) {
             if (!lj["chapterTitle"].is_string()) return false;
             out.locator.chapter_title = lj["chapterTitle"].get<std::string>();
+        }
+        if (lj.contains("fragment")) {
+            if (!lj["fragment"].is_string()) return false;
+            out.locator.fragment = lj["fragment"].get<std::string>();
         }
         if (lj.contains("blockId")) {
             if (!lj["blockId"].is_number_integer()) return false;
@@ -1635,6 +1640,7 @@ struct GatewayState {
                         {"snippet", h.snippet},
                         {"score", h.score},
                     };
+                    if (!h.fragment.empty()) hj["fragment"] = h.fragment;
                     if (!h.anchor_status.empty()) hj["anchorStatus"] = h.anchor_status;
                     hits.push_back(std::move(hj));
                 }

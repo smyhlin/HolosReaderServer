@@ -223,7 +223,10 @@ std::vector<std::string> candidate_lemmas(std::string_view raw_surface) {
         }
     };
 
-    add(norm, 0);
+    // S165: Include the non-empty exact normalized key (including 1-code-point words
+    // such as "я", "і", "i", "a") before applying the stem length floor to derived forms.
+    best_prio.emplace(norm, 0);
+    insertion_order.push_back(norm);
 
     if (norm.find(' ') == std::string::npos) {
         const std::string lang = DictionaryService::detect_language(norm);

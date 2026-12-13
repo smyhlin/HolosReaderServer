@@ -921,6 +921,132 @@ void test_s121_bounded_lookup_results_over_http() {
     }
 }
 
+void test_s165_single_codepoint_lookup_and_translate() {
+    const std::string tok = "s165-single-cp-token-0123456789abcdef";
+    TempDir dir("holos_dict_s165");
+    {
+        std::ofstream out(dir.path / "uk_en.hdict");
+        out << "# id: s165-uk-en\n# name: S165 UK-EN\n# source_lang: uk\n# target_lang: en\n";
+        out << "я\tя\tpron\tfirst person\tI\n";
+        out << "і\tі\tconj\tconjunction\tand\n";
+        out << "ми\tми\tpron\tfirst plural\twe\n";
+        out << "книга\tкни\xCC\x81га\tnoun\tbook def\tbook\n";
+    }
+    {
+        std::ofstream out(dir.path / "en_uk.hdict");
+        out << "# id: s165-en-uk\n# name: S165 EN-UK\n# source_lang: en\n# target_lang: uk\n";
+        out << "I\tI\tpron\tfirst person\tя\n";
+        out << "a\ta\tart\tindefinite article\tодин\n";
+        out << "we\twe\tpron\tfirst plural\tми\n";
+        out << "dog\tdog\tnoun\tcanine\tсобака\n";
+    }
+
+    auto svc = std::make_shared<holos::DictionaryService>(dir.path);
+
+    // Direct native service checks: UK -> EN 1-code-point keys in both lookup and translate.
+    for (const std::string& mode : {"lookup", "translate"}) {
+        {
+            const auto r = svc->lookup({"я", "uk", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(r.status == "found");
+            assert(r.entries.size() == 1);
+            assert(r.entries[0].headword == "я");
+            assert(r.translation == "I");
+        }
+        {
+            const auto r = svc->lookup({"і", "uk", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(r.status == "found");
+            assert(r.entries.size() == 1);
+            assert(r.entries[0].headword == "і");
+            assert(r.translation == "and");
+        }
+        {
+            const auto r = svc->lookup({"ми", "uk", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(r.status == "found");
+            assert(r.entries.size() == 1);
+            assert(r.translation == "we");
+        }
+        // EN -> UK 1-code-point keys.
+        {
+            const auto r = svc->lookup({"I", "en", "uk", mode, false, std::nullopt, 0, std::nullopt});
+            assert(r.status == "found");
+            assert(r.entries.size() == 1);
+            assert(r.translation == "я");
+        }
+        {
+            const auto r = svc->lookup({"a", "en", "uk", mode, false, std::nullopt, 0, std::nullopt});
+            assert(r.status == "found");
+            assert(r.entries.size() == 1);
+            assert(r.translation == "один");
+        }
+        // Missing 1-code-point key and punctuation-only input remain not_found.
+        {
+            const auto miss = svc->lookup({"у", "uk", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(miss.status == "not_found");
+            assert(miss.entries.empty());
+        }
+        {
+            const auto punct = svc->lookup({"...", "uk", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(punct.status == "not_found");
+            assert(punct.entries.empty());
+        }
+        // Inflected multi-code-point controls remain unchanged.
+        {
+            const auto uk_inf = svc->lookup({"книги", "uk", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(uk_inf.status == "found");
+            assert(uk_inf.translation == "book");
+        }
+        {
+            const auto en_inf = svc->lookup({"dogs", "en", "uk", mode, false, std::nullopt, 0, std::nullopt});
+            assert(en_inf.status == "found");
+            assert(en_inf.translation == "собака");
+        }
+    }
+
+    // HTTP gateway checks.
+    auto engine = std::make_shared<DummyEngine>();
+    holos::AudioAddonEngines addons;
+    addons.dictionary_service = svc;
+    holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+    std::thread server([&] { gw.serve(); });
+
+    for (const std::string& mode : {"lookup", "translate"}) {
+        const auto r_ya = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"я","source_lang":"uk","target_lang":"en","mode":")" + mode + R"(","allow_external_transfer":false})");
+        assert(r_ya.status == 200);
+        const auto j_ya = Json::parse(r_ya.body);
+        assert(j_ya["status"] == "found");
+        assert(j_ya["entries"].size() == 1);
+        assert(j_ya["translation"] == "I");
+
+        const auto r_i = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"і","source_lang":"uk","target_lang":"en","mode":")" + mode + R"(","allow_external_transfer":false})");
+        assert(r_i.status == 200);
+        const auto j_i = Json::parse(r_i.body);
+        assert(j_i["status"] == "found");
+        assert(j_i["entries"].size() == 1);
+        assert(j_i["translation"] == "and");
+
+        const auto r_en_i = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"I","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+        assert(r_en_i.status == 200);
+        const auto j_en_i = Json::parse(r_en_i.body);
+        assert(j_en_i["status"] == "found");
+        assert(j_en_i["entries"].size() == 1);
+        assert(j_en_i["translation"] == "я");
+
+        const auto r_en_a = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"a","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+        assert(r_en_a.status == 200);
+        const auto j_en_a = Json::parse(r_en_a.body);
+        assert(j_en_a["status"] == "found");
+        assert(j_en_a["entries"].size() == 1);
+        assert(j_en_a["translation"] == "один");
+    }
+
+    gw.stop();
+    server.join();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -936,6 +1062,7 @@ int main(int argc, char** argv) {
     test_s120_unicode_canonical_equivalence_over_http();
     test_s121_bounded_lookup_results_over_http();
     test_s133_explicit_stress_before_monolingual_fallback();
+    test_s165_single_codepoint_lookup_and_translate();
     std::cout << "dictionary_service_contract: PASS\n";
     return 0;
 }

@@ -38,6 +38,8 @@ struct SyncAnnotationSnapshotItem {
     std::string book_sha256;
     std::string edition_group_id;
     bool deleted = false;
+    std::int64_t first_client_updated_at_ms = 0;
+    std::int64_t first_server_received_at_ms = 0;
     std::int64_t client_updated_at_ms = 0;
     std::int64_t server_received_at_ms = 0;
     std::uint64_t last_server_seq = 0;

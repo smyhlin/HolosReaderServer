@@ -1544,11 +1544,17 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
         }
         rec.id = ann_id;
         rec.deleted = item.deleted;
-        const std::int64_t ts_ms = item.client_updated_at_ms > 0
+        const std::int64_t created_ms = item.first_client_updated_at_ms > 0
+            ? item.first_client_updated_at_ms
+            : (item.first_server_received_at_ms > 0
+                ? item.first_server_received_at_ms
+                : (item.client_updated_at_ms > 0 ? item.client_updated_at_ms : item.server_received_at_ms));
+        const std::int64_t updated_ms = item.client_updated_at_ms > 0
             ? item.client_updated_at_ms : item.server_received_at_ms;
-        const std::string ts_iso = ts_ms > 0 ? format_epoch_ms_iso8601(ts_ms) : now_utc_iso8601();
-        if (rec.created_at.empty()) rec.created_at = ts_iso;
-        rec.updated_at = ts_iso;
+        const std::string created_iso = created_ms > 0 ? format_epoch_ms_iso8601(created_ms) : now_utc_iso8601();
+        const std::string updated_iso = updated_ms > 0 ? format_epoch_ms_iso8601(updated_ms) : now_utc_iso8601();
+        rec.created_at = created_iso;
+        rec.updated_at = updated_iso;
 
         Json payload = Json::parse(item.payload_json, nullptr, false);
         if (!payload.is_object()) payload = Json::object();

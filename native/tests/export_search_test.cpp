@@ -2535,6 +2535,210 @@ void test_s159_synced_paragraph_anchors_separate_from_chapter_ids() {
     std::cout << "[PASS] test_s159_synced_paragraph_anchors_separate_from_chapter_ids\n";
 }
 
+void test_s160_preserve_first_synced_creation_timestamp() {
+    TempDir tmp("s160_created_ts");
+    const std::string sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    constexpr std::int64_t jan1_ms = 1767225600000LL; // 2026-01-01T00:00:00Z
+    constexpr std::int64_t jan2_ms = 1767312000000LL; // 2026-01-02T00:00:00Z
+
+    auto push_rev = [&](holos::SyncStore& store, std::string_view owner,
+                        const std::string& sync_id, const std::string& event_id,
+                        int base_rev, std::int64_t client_ms, const std::string& note) {
+        Json ev{
+            {"eventId", event_id},
+            {"entityType", "annotation"},
+            {"syncId", sync_id},
+            {"bookSha256", sha},
+            {"editionGroupId", "work:Journal Book|Author"},
+            {"baseRevision", base_rev},
+            {"op", "upsert"},
+            {"payload", {
+                {"noteText", note},
+                {"quote", "Quoted line"},
+                {"spineIndex", 0},
+                {"blockIndex", 1},
+                {"startOffset", 0},
+                {"endOffset", 6},
+            }},
+        };
+        if (client_ms > 0) ev["clientUpdatedAtMs"] = client_ms;
+        const auto resp = store.push_events(owner, Json{
+            {"deviceId", "dev-s160"},
+            {"events", Json::array({std::move(ev)})}
+        }.dump());
+        assert(resp.status == 200);
+        const Json body = Json::parse(resp.body_json);
+        assert(body["results"][0]["status"] == "applied");
+    };
+
+    auto check_dates = [&](const holos::LibrarySearchStore& search, std::string_view owner,
+                           const std::string& expected_created, const std::string& expected_updated,
+                           const std::string& expected_note) {
+        const auto list = search.list_annotations(owner);
+        bool found = false;
+        for (const auto& r : list) {
+            if (r.id == "ann-s160") {
+                assert(r.created_at == expected_created);
+                assert(r.updated_at == expected_updated);
+                assert(r.note == expected_note);
+                found = true;
+            }
+        }
+        assert(found);
+
+        holos::AnnotationExportOptions jopt;
+        jopt.format = holos::AnnotationExportFormat::json;
+        const Json jexp = Json::parse(search.export_annotations(owner, jopt).body);
+        bool found_json = false;
+        for (const auto& a : jexp["annotations"]) {
+            if (a["id"] == "ann-s160") {
+                assert(a["createdAt"] == expected_created);
+                assert(a["updatedAt"] == expected_updated);
+                assert(a["note"] == expected_note);
+                found_json = true;
+            }
+        }
+        assert(found_json);
+
+        holos::AnnotationExportOptions mopt;
+        mopt.format = holos::AnnotationExportFormat::markdown;
+        const auto md = search.export_annotations(owner, mopt).body;
+        assert(md.find("- Created: `" + expected_created + "`") != std::string::npos);
+        assert(md.find("- Updated: `" + expected_updated + "`") != std::string::npos);
+        assert(md.find(expected_note) != std::string::npos);
+    };
+
+    // 1. Path A: Incremental projection after each push + direct API annotation + second owner isolation.
+    {
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore search(tmp.path / "search", true);
+
+        // Direct API annotation should stay untouched.
+        holos::AnnotationRecord direct;
+        direct.id = "direct-s160";
+        direct.book_id = "direct-book";
+        direct.edition_id = "direct-book";
+        direct.locator.chapter_index = 0;
+        direct.locator.block_id = 0;
+        direct.locator.utf16_start = 0;
+        direct.locator.utf16_end = 4;
+        direct.quote = "Direct quote";
+        direct.note = "Direct note";
+        direct.created_at = "2025-05-05T05:05:05Z";
+        direct.updated_at = "2025-05-06T06:06:06Z";
+        search.upsert_annotation("owner-a", direct);
+
+        push_rev(sync, "owner-a", "ann-s160", "ev-1", 0, jan1_ms, "v1 note");
+        search.sync_annotations_from("owner-a", sync);
+        push_rev(sync, "owner-a", "ann-s160", "ev-2", 1, jan2_ms, "v2 edited note");
+        search.sync_annotations_from("owner-a", sync);
+
+        // Second owner has independent annotation.
+        push_rev(sync, "owner-b", "ann-s160", "ev-b1", 0, jan2_ms, "owner-b note");
+        search.sync_annotations_from("owner-b", sync);
+
+        check_dates(search, "owner-a", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "v2 edited note");
+        check_dates(search, "owner-b", "2026-01-02T00:00:00Z", "2026-01-02T00:00:00Z", "owner-b note");
+
+        // Direct API annotation preserved.
+        const auto list_a = search.list_annotations("owner-a");
+        bool saw_direct = false;
+        for (const auto& r : list_a) {
+            if (r.id == "direct-s160") {
+                assert(r.created_at == "2025-05-05T05:05:05Z");
+                assert(r.updated_at == "2025-05-06T06:06:06Z");
+                saw_direct = true;
+            }
+        }
+        assert(saw_direct);
+    }
+
+    // 2. Path B: Fresh search store against the same completed sync journal + restart.
+    {
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore fresh_search(tmp.path / "search_fresh", true);
+        fresh_search.sync_annotations_from("owner-a", sync);
+        check_dates(fresh_search, "owner-a", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "v2 edited note");
+    }
+    // Restart fresh search store and verify persisted createdAt.
+    {
+        holos::LibrarySearchStore reopened_search(tmp.path / "search_fresh", true);
+        check_dates(reopened_search, "owner-a", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "v2 edited note");
+    }
+
+    // 3. Path C: Full rebuild via divergent checkpoint + legacy state.json (no first* fields) + journal rotation!
+    {
+        TempDir rot_tmp("s160_rot");
+        // Small max_snapshot_bytes forces segment rotation between rev 1 and rev 2.
+        {
+            holos::SyncStore rot_sync(rot_tmp.path / "sync", 8192);
+            push_rev(rot_sync, "owner-a", "ann-s160", "ev-r1", 0, jan1_ms, std::string(1000, 'a'));
+            // Repeatedly update one filler entity so log.events rotates into a cold segment without bloating entities.
+            for (int i = 0; i < 12; ++i) {
+                push_rev(rot_sync, "owner-a", "filler-0",
+                         "ev-fill-" + std::to_string(i), i, jan1_ms + i * 1000, std::string(800, 'f'));
+            }
+            push_rev(rot_sync, "owner-a", "ann-s160", "ev-r2", 1, jan2_ms, "v2 rotated edited note");
+        }
+        // Strip firstClientUpdatedAtMs / firstServerReceivedAtMs to simulate legacy state.json.
+        const auto state_path = rot_tmp.path / "sync" / "owners" / "owner-a" / "sync" / "state.json";
+        {
+            std::ifstream ifs(state_path);
+            Json st = Json::parse(ifs);
+            assert(st.contains("segments") && !st["segments"].empty());
+            for (auto& [k, ent] : st["entities"].items()) {
+                ent.erase("firstClientUpdatedAtMs");
+                ent.erase("firstServerReceivedAtMs");
+            }
+            std::ofstream ofs(state_path, std::ios::trunc);
+            ofs << st.dump();
+        }
+        // Reopen rotated legacy store and rebuild into a fresh search store.
+        holos::SyncStore rot_sync(rot_tmp.path / "sync", 8192);
+        holos::LibrarySearchStore rot_search(rot_tmp.path / "search", true);
+        rot_search.sync_annotations_from("owner-a", rot_sync);
+        check_dates(rot_search, "owner-a", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "v2 rotated edited note");
+    }
+
+    // 4. Device clock skew (journal order wins) & absent clientUpdatedAtMs fallback (original receipt time).
+    {
+        TempDir skew_tmp("s160_skew");
+        holos::SyncStore sync(skew_tmp.path / "sync");
+        // Skewed clocks: rev 1 has Jan 2, rev 2 has Jan 1 -> createdAt must stay Jan 2 (first revision).
+        push_rev(sync, "owner-a", "ann-skew", "ev-sk1", 0, jan2_ms, "rev1");
+        push_rev(sync, "owner-a", "ann-skew", "ev-sk2", 1, jan1_ms, "rev2");
+
+        // Absent client time on rev 1 -> falls back to original serverReceivedAtMs, NOT rev 2 client time.
+        push_rev(sync, "owner-a", "ann-noclient", "ev-nc1", 0, 0, "nc rev1");
+        const auto snap1 = sync.snapshot_annotations_since("owner-a", std::nullopt);
+        std::int64_t orig_receipt_ms = 0;
+        for (const auto& item : snap1.items) {
+            if (item.sync_id == "ann-noclient") orig_receipt_ms = item.first_server_received_at_ms;
+        }
+        assert(orig_receipt_ms > 0);
+        push_rev(sync, "owner-a", "ann-noclient", "ev-nc2", 1, jan2_ms, "nc rev2");
+
+        holos::LibrarySearchStore search(skew_tmp.path / "search", true);
+        search.sync_annotations_from("owner-a", sync);
+        const auto list = search.list_annotations("owner-a");
+        bool saw_skew = false, saw_nc = false;
+        for (const auto& r : list) {
+            if (r.id == "ann-skew") {
+                assert(r.created_at == "2026-01-02T00:00:00Z");
+                assert(r.updated_at == "2026-01-01T00:00:00Z");
+                saw_skew = true;
+            } else if (r.id == "ann-noclient") {
+                assert(r.updated_at == "2026-01-02T00:00:00Z");
+                assert(r.created_at != "2026-01-02T00:00:00Z");
+                saw_nc = true;
+            }
+        }
+        assert(saw_skew && saw_nc);
+    }
+
+    std::cout << "[PASS] test_s160_preserve_first_synced_creation_timestamp\n";
+}
+
 } // namespace
 
 int main() {
@@ -2557,6 +2761,7 @@ int main() {
     test_s162_sha256_edition_id_case_insensitive_matching();
     test_s155_synced_annotations_stay_out_of_different_edition();
     test_s159_synced_paragraph_anchors_separate_from_chapter_ids();
+    test_s160_preserve_first_synced_creation_timestamp();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

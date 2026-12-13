@@ -14,6 +14,7 @@
 #include <fstream>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 namespace holos {
@@ -698,6 +699,49 @@ SyncResponse SyncStore::push_events(std::string_view owner_id_sv, std::string_vi
                 const std::uint64_t seq = ++candidate.latest_seq;
                 ++candidate.generation;
 
+                std::int64_t first_client_ms = client_updated_ms;
+                std::int64_t first_server_ms = received_ms;
+                if (ent_it != candidate.entities.end()) {
+                    if (ent_it->second.contains("firstClientUpdatedAtMs") ||
+                        ent_it->second.contains("firstServerReceivedAtMs")) {
+                        first_client_ms = ent_it->second.value("firstClientUpdatedAtMs", std::int64_t{0});
+                        first_server_ms = ent_it->second.value("firstServerReceivedAtMs", std::int64_t{0});
+                    } else {
+                        // Legacy entity without persisted creation timestamps: recover from earliest journal revision (#160).
+                        bool recovered = false;
+                        const auto sync_dir = owner_sync_dir(owner_id);
+                        for (const auto& seg : candidate.segments) {
+                            const auto seg_events = read_segment_events(
+                                sync_dir / "segments" / seg.file, max_snapshot_bytes_);
+                            for (const auto& sev : seg_events) {
+                                if (sev.value("entityType", std::string{}) == entity_type &&
+                                    sev.value("syncId", std::string{}) == sync_id) {
+                                    first_client_ms = sev.value("clientUpdatedAtMs", std::int64_t{0});
+                                    first_server_ms = sev.value("serverReceivedAtMs", std::int64_t{0});
+                                    recovered = true;
+                                    break;
+                                }
+                            }
+                            if (recovered) break;
+                        }
+                        if (!recovered) {
+                            for (const auto& aev : candidate.events) {
+                                if (aev.value("entityType", std::string{}) == entity_type &&
+                                    aev.value("syncId", std::string{}) == sync_id) {
+                                    first_client_ms = aev.value("clientUpdatedAtMs", std::int64_t{0});
+                                    first_server_ms = aev.value("serverReceivedAtMs", std::int64_t{0});
+                                    recovered = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!recovered) {
+                            first_client_ms = ent_it->second.value("clientUpdatedAtMs", std::int64_t{0});
+                            first_server_ms = ent_it->second.value("serverReceivedAtMs", std::int64_t{0});
+                        }
+                    }
+                }
+
                 Json entity_record{
                     {"entityType", entity_type},
                     {"syncId", sync_id},
@@ -707,6 +751,8 @@ SyncResponse SyncStore::push_events(std::string_view owner_id_sv, std::string_vi
                     {"deleted", op == "delete"},
                     {"deviceId", device_id},
                     {"deviceLabel", device_label},
+                    {"firstClientUpdatedAtMs", first_client_ms},
+                    {"firstServerReceivedAtMs", first_server_ms},
                     {"clientUpdatedAtMs", client_updated_ms},
                     {"serverReceivedAtMs", received_ms},
                     {"lastServerSeq", seq},
@@ -833,6 +879,47 @@ SyncAnnotationDelta SyncStore::snapshot_annotations_since(
 
     const auto since_seq = delta.rebuild ? std::uint64_t{0} : checkpoint->seq;
     if (log.latest_seq == since_seq) return delta;
+
+    // Identify legacy annotation entities lacking persisted creation timestamps (#160).
+    std::unordered_map<std::string, std::pair<std::int64_t, std::int64_t>> legacy_created;
+    std::unordered_set<std::string> missing_created;
+    for (const auto& [_, ent] : log.entities) {
+        if (ent.value("entityType", std::string{}) != "annotation") continue;
+        const auto last_seq = ent.value("lastServerSeq", std::uint64_t{0});
+        if (last_seq <= since_seq) continue;
+        if (!ent.contains("firstClientUpdatedAtMs") && !ent.contains("firstServerReceivedAtMs")) {
+            missing_created.insert(ent.value("syncId", std::string{}));
+        }
+    }
+    if (!missing_created.empty()) {
+        const auto sync_dir = owner_sync_dir(owner_id);
+        for (const auto& seg : log.segments) {
+            if (legacy_created.size() == missing_created.size()) break;
+            const auto seg_events = read_segment_events(
+                sync_dir / "segments" / seg.file, max_snapshot_bytes_);
+            for (const auto& sev : seg_events) {
+                if (sev.value("entityType", std::string{}) != "annotation") continue;
+                const auto sid = sev.value("syncId", std::string{});
+                if (!missing_created.contains(sid) || legacy_created.contains(sid)) continue;
+                legacy_created.emplace(sid, std::make_pair(
+                    sev.value("clientUpdatedAtMs", std::int64_t{0}),
+                    sev.value("serverReceivedAtMs", std::int64_t{0})));
+                if (legacy_created.size() == missing_created.size()) break;
+            }
+        }
+        if (legacy_created.size() < missing_created.size()) {
+            for (const auto& aev : log.events) {
+                if (aev.value("entityType", std::string{}) != "annotation") continue;
+                const auto sid = aev.value("syncId", std::string{});
+                if (!missing_created.contains(sid) || legacy_created.contains(sid)) continue;
+                legacy_created.emplace(sid, std::make_pair(
+                    aev.value("clientUpdatedAtMs", std::int64_t{0}),
+                    aev.value("serverReceivedAtMs", std::int64_t{0})));
+                if (legacy_created.size() == missing_created.size()) break;
+            }
+        }
+    }
+
     for (const auto& [_, ent] : log.entities) {
         if (ent.value("entityType", std::string{}) != "annotation") continue;
         const auto last_seq = ent.value("lastServerSeq", std::uint64_t{0});
@@ -844,6 +931,16 @@ SyncAnnotationDelta SyncStore::snapshot_annotations_since(
         item.deleted = ent.value("deleted", false);
         item.client_updated_at_ms = ent.value("clientUpdatedAtMs", std::int64_t{0});
         item.server_received_at_ms = ent.value("serverReceivedAtMs", std::int64_t{0});
+        if (ent.contains("firstClientUpdatedAtMs") || ent.contains("firstServerReceivedAtMs")) {
+            item.first_client_updated_at_ms = ent.value("firstClientUpdatedAtMs", std::int64_t{0});
+            item.first_server_received_at_ms = ent.value("firstServerReceivedAtMs", std::int64_t{0});
+        } else if (const auto it = legacy_created.find(item.sync_id); it != legacy_created.end()) {
+            item.first_client_updated_at_ms = it->second.first;
+            item.first_server_received_at_ms = it->second.second;
+        } else {
+            item.first_client_updated_at_ms = item.client_updated_at_ms;
+            item.first_server_received_at_ms = item.server_received_at_ms;
+        }
         item.last_server_seq = last_seq;
         if (ent.contains("payload") && ent["payload"].is_object()) {
             item.payload_json = ent["payload"].dump();

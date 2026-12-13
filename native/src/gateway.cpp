@@ -405,7 +405,7 @@ bool parse_book_record_json(const nlohmann::json& j, SearchBookRecord& out) {
     }
     if (j.contains("editionId")) {
         if (!j["editionId"].is_string()) return false;
-        out.edition_id = j["editionId"].get<std::string>();
+        out.edition_id = normalize_sha256_edition_id(j["editionId"].get<std::string>());
     }
     if (j.contains("title")) {
         if (!j["title"].is_string()) return false;
@@ -481,7 +481,7 @@ bool parse_annotation_record_json(const nlohmann::json& j, AnnotationRecord& out
     out.book_id = j["bookId"].get<std::string>();
     if (j.contains("editionId")) {
         if (!j["editionId"].is_string()) return false;
-        out.edition_id = j["editionId"].get<std::string>();
+        out.edition_id = normalize_sha256_edition_id(j["editionId"].get<std::string>());
     }
     if (j.contains("bookTitle")) {
         if (!j["bookTitle"].is_string()) return false;

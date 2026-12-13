@@ -74,6 +74,8 @@ struct AnnotationExportResult {
 bool parse_export_format(std::string_view raw, AnnotationExportFormat& out) noexcept;
 std::string_view export_format_name(AnnotationExportFormat fmt) noexcept;
 bool valid_annotation_id(std::string_view id) noexcept;
+bool is_sha256_hex(std::string_view value) noexcept;
+std::string normalize_sha256_edition_id(std::string_view value);
 bool has_valid_annotation_position(const AnnotationLocator& loc) noexcept;
 std::string effective_annotation_anchor_status(const AnnotationLocator& loc);
 

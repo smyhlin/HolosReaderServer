@@ -430,6 +430,27 @@ bool valid_annotation_id(std::string_view id) noexcept {
     return true;
 }
 
+bool is_sha256_hex(std::string_view value) noexcept {
+    if (value.size() != 64) return false;
+    for (char c : value) {
+        const bool ok = (c >= '0' && c <= '9') ||
+                        (c >= 'a' && c <= 'f') ||
+                        (c >= 'A' && c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+std::string normalize_sha256_edition_id(std::string_view value) {
+    std::string out(value);
+    if (is_sha256_hex(value)) {
+        for (char& c : out) {
+            if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
+
 bool has_valid_annotation_position(const AnnotationLocator& loc) noexcept {
     if (loc.chapter_index < 0 || loc.block_id < 0) return false;
     if (loc.utf16_start < 0 || loc.utf16_end < loc.utf16_start) return false;
@@ -454,14 +475,16 @@ AnnotationExportResult render_annotations_export(
         options.annotation_ids.begin(), options.annotation_ids.end());
     const bool apply_id_filter = options.has_annotation_id_filter || !options.annotation_ids.empty();
 
+    const std::string norm_filter_edition = normalize_sha256_edition_id(options.edition_id);
     std::vector<AnnotationRecord> filtered;
     filtered.reserve(records.size());
     for (const auto& rec : records) {
         if (rec.deleted && !options.include_deleted) continue;
         if (!options.book_id.empty() && rec.book_id != options.book_id) continue;
-        if (!options.edition_id.empty()) {
-            const std::string eff = rec.edition_id.empty() ? rec.book_id : rec.edition_id;
-            if (eff != options.edition_id) continue;
+        if (!norm_filter_edition.empty()) {
+            const std::string eff = normalize_sha256_edition_id(
+                rec.edition_id.empty() ? rec.book_id : rec.edition_id);
+            if (eff != norm_filter_edition) continue;
         }
         if (apply_id_filter && id_filter.find(rec.id) == id_filter.end()) continue;
         const std::string status = effective_annotation_anchor_status(rec.locator);

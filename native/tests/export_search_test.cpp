@@ -2025,6 +2025,127 @@ void test_s170_japanese_kana_voicing_preserved_in_search() {
     std::cout << "[PASS] test_s170_japanese_kana_voicing_preserved_in_search\n";
 }
 
+void test_s162_sha256_edition_id_case_insensitive_matching() {
+    TempDir tmp("s162");
+    const std::string sha_lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const std::string sha_upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+    const std::string sha_mixed = "0123456789AbCdEf0123456789aBcDeF0123456789AbCdEf0123456789aBcDeF";
+    const std::string sha_other = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    auto check_counts = [](const auto& request, const std::string& book_id, std::size_t expected) {
+        const auto list = request("GET", "/v1/annotations?bookId=" + book_id);
+        assert(list["annotations"].size() == expected);
+        const auto srch = request("POST", "/v1/search/query", Json{
+            {"scope", "annotations"}, {"query", "synced"}, {"bookId", book_id}
+        }.dump());
+        assert(srch["hits"].size() == expected);
+        const auto exp = request(
+            "GET", "/v1/annotations/export?format=json&includeUnresolved=true&bookId=" + book_id);
+        assert(exp["annotations"].size() == expected);
+    };
+
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        // 1. Sync a Reader annotation using lowercase SHA-256.
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "reader"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-s162-1"},
+                    {"entityType", "annotation"},
+                    {"syncId", "ann-s162"},
+                    {"bookSha256", sha_lower},
+                    {"editionGroupId", "work:s162|author"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"clientUpdatedAtMs", 1733911200000LL},
+                    {"payload", {
+                        {"kind", "note"},
+                        {"noteText", "A synced note for S162."},
+                        {"quote", "Quote"},
+                        {"spineIndex", 0},
+                        {"blockIndex", 1},
+                        {"startOffset", 0},
+                        {"endOffset", 5},
+                    }},
+                }
+            })}
+        }.dump());
+
+        // 2. Single-book PUT with uppercase SHA-256 -> all 3 views return 1.
+        request("PUT", "/v1/search/books/indexed-book", Json{
+            {"editionId", sha_upper},
+            {"title", "S162 Book"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 1}, {"text", "hello"}}})}}})}
+        }.dump());
+        check_counts(request, "indexed-book", 1);
+
+        // Edition filter with uppercase/mixed SHA-256 also matches.
+        assert(request("GET", "/v1/annotations?editionId=" + sha_upper)["annotations"].size() == 1);
+        assert(request("GET", "/v1/annotations/export?format=json&editionId=" + sha_mixed)["annotations"].size() == 1);
+
+        // 3. Batch indexing with mixed-case SHA-256 -> all 3 views return 1.
+        request("POST", "/v1/search/books/batch", Json{
+            {"books", Json::array({
+                {
+                    {"bookId", "indexed-book"},
+                    {"editionId", sha_mixed},
+                    {"title", "S162 Book Mixed"},
+                    {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 1}, {"text", "hello"}}})}}})}
+                }
+            })}
+        }.dump());
+        check_counts(request, "indexed-book", 1);
+
+        // 4. Different SHA-256 -> all 3 views return 0.
+        request("PUT", "/v1/search/books/indexed-book", Json{
+            {"editionId", sha_other},
+            {"title", "Other Book"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 1}, {"text", "hello"}}})}}})}
+        }.dump());
+        check_counts(request, "indexed-book", 0);
+
+        // 5. Opaque book IDs remain case-sensitive!
+        request("PUT", "/v1/search/books/OpaqueBook", Json{
+            {"title", "Opaque Upper"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 1}, {"text", "opaquealpha"}}})}}})}
+        }.dump());
+        request("PUT", "/v1/search/books/opaquebook", Json{
+            {"title", "Opaque Lower"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 1}, {"text", "opaquebeta"}}})}}})}
+        }.dump());
+        const auto q_up = request("POST", "/v1/search/query", Json{
+            {"scope", "books"}, {"query", "opaquealpha"}, {"bookId", "OpaqueBook"}
+        }.dump());
+        assert(q_up["hits"].size() == 1 && q_up["hits"][0]["bookId"] == "OpaqueBook");
+        const auto q_miss = request("POST", "/v1/search/query", Json{
+            {"scope", "books"}, {"query", "opaquealpha"}, {"bookId", "opaquebook"}
+        }.dump());
+        assert(q_miss["hits"].empty());
+    });
+
+    // 6. Legacy books.json written before the fix with uppercase SHA-256 on disk, reopened without new sync write.
+    const auto books_file = tmp.path / "search" / "owners" / "deployment-owner-v1" / "search" / "books.json";
+    std::ofstream(books_file) << Json{
+        {"version", 1},
+        {"books", Json::array({
+            {
+                {"bookId", "legacy-indexed-book"},
+                {"editionId", sha_upper},
+                {"title", "Legacy Upper Book"},
+                {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 1}, {"text", "hello"}}})}}})}
+            }
+        })}
+    }.dump();
+
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        check_counts(request, "legacy-indexed-book", 1);
+        const auto list = request("GET", "/v1/annotations?bookId=legacy-indexed-book");
+        assert(list["annotations"][0]["bookTitle"] == "Legacy Upper Book");
+    });
+
+    std::cout << "[PASS] test_s162_sha256_edition_id_case_insensitive_matching\n";
+}
+
 } // namespace
 
 int main() {
@@ -2044,6 +2165,7 @@ int main() {
     test_s146_search_coordinates();
     test_s161_indic_spacing_marks_in_search_tokens();
     test_s170_japanese_kana_voicing_preserved_in_search();
+    test_s162_sha256_edition_id_case_insensitive_matching();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

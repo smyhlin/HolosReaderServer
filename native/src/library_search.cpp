@@ -416,7 +416,7 @@ AnnotationRecord annotation_from_json(const Json& j) {
     AnnotationRecord rec;
     rec.id = j.value("id", std::string{});
     rec.book_id = j.value("bookId", std::string{});
-    rec.edition_id = j.value("editionId", std::string{});
+    rec.edition_id = normalize_sha256_edition_id(j.value("editionId", std::string{}));
     rec.book_title = j.value("bookTitle", std::string{});
     if (j.contains("bookAuthors") && j["bookAuthors"].is_array()) {
         for (const auto& a : j["bookAuthors"]) {
@@ -511,7 +511,7 @@ void check_book_positions(SearchBookRecord& book, bool legacy = false) {
 SearchBookRecord book_from_json(const Json& j) {
     SearchBookRecord book;
     book.book_id = j.value("bookId", std::string{});
-    book.edition_id = j.value("editionId", std::string{});
+    book.edition_id = normalize_sha256_edition_id(j.value("editionId", std::string{}));
     book.title = j.value("title", std::string{});
     if (j.contains("authors") && j["authors"].is_array()) {
         for (const auto& a : j["authors"]) {
@@ -1193,6 +1193,7 @@ IndexMutationResult LibrarySearchStore::upsert_book(
     SearchBookRecord normalized = book;
     check_book_positions(normalized);
     if (normalized.edition_id.empty()) normalized.edition_id = normalized.book_id;
+    normalized.edition_id = normalize_sha256_edition_id(normalized.edition_id);
     if (normalized.updated_at.empty()) normalized.updated_at = now_utc_iso8601();
 
     const std::uint64_t next_gen = part.generation + 1;
@@ -1249,6 +1250,7 @@ IndexMutationResult LibrarySearchStore::upsert_books_batch(
         SearchBookRecord normalized = book;
         check_book_positions(normalized);
         if (normalized.edition_id.empty()) normalized.edition_id = normalized.book_id;
+        normalized.edition_id = normalize_sha256_edition_id(normalized.edition_id);
         if (normalized.updated_at.empty()) normalized.updated_at = now_utc_iso8601();
         last_id = normalized.book_id;
         last_edition = normalized.edition_id;
@@ -1368,6 +1370,7 @@ IndexMutationResult LibrarySearchStore::upsert_annotation(
 
     AnnotationRecord normalized = annotation;
     if (normalized.edition_id.empty()) normalized.edition_id = normalized.book_id;
+    normalized.edition_id = normalize_sha256_edition_id(normalized.edition_id);
     if (normalized.created_at.empty()) normalized.created_at = now_utc_iso8601();
     if (normalized.updated_at.empty()) normalized.updated_at = normalized.created_at;
     normalized.locator.anchor_status = effective_annotation_anchor_status(normalized.locator);
@@ -1490,7 +1493,7 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
             const Json lj = Json::parse(payload["locatorJson"].get<std::string>(), nullptr, false);
             if (lj.is_object()) {
                 pub_id = optional_string(lj, "pub");
-                loc_sha = optional_string(lj, "sha");
+                loc_sha = normalize_sha256_edition_id(optional_string(lj, "sha"));
                 loc_href = optional_string(lj, "href");
                 loc_frag = optional_string(lj, "frag");
                 loc_quote = optional_string(lj, "q");
@@ -1512,10 +1515,11 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
                 }
             }
 
+            const std::string norm_item_sha = normalize_sha256_edition_id(item.book_sha256);
             if (matched_book) {
                 rec.book_id = matched_book->book_id;
-                rec.edition_id = !item.book_sha256.empty()
-                    ? item.book_sha256
+                rec.edition_id = !norm_item_sha.empty()
+                    ? norm_item_sha
                     : (!loc_sha.empty() ? loc_sha : matched_book->edition_id);
                 rec.book_title = matched_book->title;
                 rec.book_authors = matched_book->authors;
@@ -1523,17 +1527,17 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
             } else {
                 if (!pub_id.empty() && valid_search_book_id(pub_id)) {
                     rec.book_id = pub_id;
-                } else if (!item.book_sha256.empty() && valid_search_book_id(item.book_sha256)) {
-                    rec.book_id = item.book_sha256;
+                } else if (!norm_item_sha.empty() && valid_search_book_id(norm_item_sha)) {
+                    rec.book_id = norm_item_sha;
                 } else if (!item.edition_group_id.empty() && valid_search_book_id(item.edition_group_id)) {
                     rec.book_id = item.edition_group_id;
                 } else {
                     const std::string seed = !item.edition_group_id.empty() ? item.edition_group_id : ann_id;
                     rec.book_id = "sync-work-" + sha256_prefix_32(seed);
                 }
-                rec.edition_id = !item.book_sha256.empty()
-                    ? item.book_sha256
-                    : (!loc_sha.empty() ? loc_sha : rec.book_id);
+                rec.edition_id = !norm_item_sha.empty()
+                    ? norm_item_sha
+                    : (!loc_sha.empty() ? loc_sha : normalize_sha256_edition_id(rec.book_id));
                 const auto [title, author] = edition_group_metadata(item.edition_group_id);
                 rec.book_title = title.empty() ? item.edition_group_id : std::string(title);
                 rec.book_authors.clear();
@@ -1604,12 +1608,14 @@ std::vector<AnnotationRecord> LibrarySearchStore::list_annotations(
     bool include_deleted) const {
     std::lock_guard<std::mutex> lock(impl_->mu);
     const auto& part = impl_->ensure_loaded_locked(owner_id);
+    const std::string norm_edition_filter = normalize_sha256_edition_id(edition_id);
     std::vector<AnnotationRecord> out;
     out.reserve(part.annotations.size());
     for (const auto& [_, row] : part.annotations) {
         const auto& rec = row.record;
         if (rec.deleted && !include_deleted) continue;
-        if (!edition_id.empty() && rec.edition_id != edition_id) continue;
+        if (!norm_edition_filter.empty() &&
+            normalize_sha256_edition_id(rec.edition_id) != norm_edition_filter) continue;
         const auto* book = part.synced_book(row);
         if (!book_id.empty() && (book ? book->book_id : rec.book_id) != book_id) continue;
         auto& result = out.emplace_back(rec);
@@ -1710,7 +1716,8 @@ SearchQueryResponse LibrarySearchStore::search(
                     if (dit == part.book_docs.end()) continue;
                     const auto& doc = dit->second;
                     if (!request.book_id.empty() && doc.book_id != request.book_id) continue;
-                    if (!request.edition_id.empty() && doc.edition_id != request.edition_id) continue;
+                    if (!request.edition_id.empty() &&
+                        normalize_sha256_edition_id(doc.edition_id) != normalize_sha256_edition_id(request.edition_id)) continue;
 
                     const auto match = locate_match_in_spans(doc.spans, q_spans, request.accent_insensitive);
                     if (!match.exact_matched) continue;
@@ -1790,7 +1797,8 @@ SearchQueryResponse LibrarySearchStore::search(
                     const auto& doc = dit->second;
                     const auto& row = part.annotations.at(ann_id);
                     const auto& rec = row.record;
-                    if (!request.edition_id.empty() && rec.edition_id != request.edition_id) continue;
+                    if (!request.edition_id.empty() &&
+                        normalize_sha256_edition_id(rec.edition_id) != normalize_sha256_edition_id(request.edition_id)) continue;
                     const auto* book = part.synced_book(row);
                     const auto& book_id = book ? book->book_id : rec.book_id;
                     if (!request.book_id.empty() && book_id != request.book_id) continue;

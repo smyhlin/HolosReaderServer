@@ -1146,6 +1146,106 @@ void test_s172_devanagari_vowel_signs_lookup_and_translate() {
     assert(holos::DictionaryService::normalize_for_lookup("\xE0\xA4\xBE").empty());
 }
 
+void test_s168_split_pack_stressed_homograph_translate() {
+    const std::string tok = "s168-split-pack-token-0123456789abcdef";
+
+    auto run_split_case = [&](const std::string& defs_file, const std::string& trans_file, bool defs_has_other_trans) {
+        TempDir dir("holos_dict_s168_" + defs_file + "_" + (defs_has_other_trans ? "mix" : "defonly"));
+        {
+            std::ofstream out(dir.path / defs_file);
+            out << "# id: s168-defs\n# name: S168 Defs\n# source_lang: uk\n# target_lang: en\n";
+            out << "замок\tза\xCC\x81мок\tnoun\tFortified castle.\t\n";
+            if (defs_has_other_trans) {
+                out << "кіт\tкі\xCC\x81т\tnoun\tDomestic cat.\tcat\n";
+            }
+        }
+        {
+            std::ofstream out(dir.path / trans_file);
+            out << "# id: s168-trans\n# name: S168 Trans\n# source_lang: uk\n# target_lang: en\n";
+            out << "замок\tзамо\xCC\x81к\tnoun\tLocking mechanism.\tlock\n";
+        }
+
+        auto svc = std::make_shared<holos::DictionaryService>(dir.path);
+        // Per-source modes must stay accurate: definition-only pack does not falsely advertise translate.
+        const auto sources = svc->sources();
+        for (const auto& s : sources) {
+            if (s.id == "s168-defs") {
+                const bool has_tr = std::find(s.modes.begin(), s.modes.end(), "translate") != s.modes.end();
+                assert(has_tr == defs_has_other_trans);
+            }
+        }
+
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = svc;
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        // Explicitly stressed за́мок in translate mode -> 200 not_found (never falls back to lock).
+        for (const std::string& q : {"за\xCC\x81мок", "«за\xCC\x81мок»"}) {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":")" + q + R"(","source_lang":"uk","target_lang":"en","mode":"translate","allow_external_transfer":false})");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["status"] == "not_found");
+            assert(j["entries"].empty());
+            assert(j["translation"].get<std::string>().empty());
+        }
+
+        // Lookup mode ranks exact stressed castle sense first.
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                "{\"text\":\"за\xCC\x81мок\",\"source_lang\":\"uk\",\"target_lang\":\"en\",\"mode\":\"lookup\",\"allow_external_transfer\":false}");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["status"] == "found");
+            assert(!j["entries"].empty());
+            assert(j["entries"][0]["definition"] == "Fortified castle.");
+        }
+
+        // Controls: замо́к and unstressed замок still translate to lock.
+        for (const std::string& q : {"замо\xCC\x81к", "замок"}) {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":")" + q + R"(","source_lang":"uk","target_lang":"en","mode":"translate","allow_external_transfer":false})");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["status"] == "found");
+            assert(j["translation"] == "lock");
+        }
+
+        gw.stop();
+        server.join();
+    };
+
+    run_split_case("01_defs.hdict", "02_trans.hdict", false);
+    run_split_case("02_defs.hdict", "01_trans.hdict", false);
+    run_split_case("01_defs.hdict", "02_trans.hdict", true);
+
+    // Control: direction with only definition-only packs still returns 422 unsupported_language_pair.
+    {
+        TempDir dir("holos_dict_s168_no_trans");
+        {
+            std::ofstream out(dir.path / "01_defs.hdict");
+            out << "# id: s168-def-only\n# source_lang: uk\n# target_lang: en\n";
+            out << "замок\tза\xCC\x81мок\tnoun\tFortified castle.\t\n";
+        }
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            "{\"text\":\"за\xCC\x81мок\",\"source_lang\":\"uk\",\"target_lang\":\"en\",\"mode\":\"translate\",\"allow_external_transfer\":false}");
+        assert(r.status == 422);
+        const auto j = Json::parse(r.body);
+        assert(j["error"] == "unsupported_language_pair");
+
+        gw.stop();
+        server.join();
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1163,6 +1263,7 @@ int main(int argc, char** argv) {
     test_s133_explicit_stress_before_monolingual_fallback();
     test_s165_single_codepoint_lookup_and_translate();
     test_s172_devanagari_vowel_signs_lookup_and_translate();
+    test_s168_split_pack_stressed_homograph_translate();
     std::cout << "dictionary_service_contract: PASS\n";
     return 0;
 }

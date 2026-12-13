@@ -725,10 +725,29 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
         return std::find(info.modes.begin(), info.modes.end(), m) != info.modes.end();
     };
     std::vector<const Pack*> matching_packs;
-    for (const auto& pack : packs_) {
-        if (pack.info.source_lang == src && pack.info.target_lang == tgt) {
-            if (mode == "translate" && (src == tgt || !pack_supports_mode(pack.info, "translate"))) continue;
-            matching_packs.push_back(&pack);
+    if (mode == "translate") {
+        // S168: Translate mode requires src != tgt and at least one (src, tgt) pack with
+        // translations, but all compatible (src, tgt) packs (including definition-only packs)
+        // must participate in exact-stress disambiguation before filtering empty translations.
+        bool direction_supports_translate = false;
+        if (src != tgt) {
+            for (const auto& pack : packs_) {
+                if (pack.info.source_lang == src && pack.info.target_lang == tgt) {
+                    matching_packs.push_back(&pack);
+                    if (pack_supports_mode(pack.info, "translate")) {
+                        direction_supports_translate = true;
+                    }
+                }
+            }
+        }
+        if (!direction_supports_translate) {
+            matching_packs.clear();
+        }
+    } else {
+        for (const auto& pack : packs_) {
+            if (pack.info.source_lang == src && pack.info.target_lang == tgt) {
+                matching_packs.push_back(&pack);
+            }
         }
     }
     if (matching_packs.empty() && mode == "lookup" && src == tgt) {

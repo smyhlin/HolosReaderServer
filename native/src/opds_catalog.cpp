@@ -791,10 +791,17 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
     std::string unique_id_ref;
     std::vector<std::pair<std::string, std::string>> identifiers;
     std::vector<std::pair<std::string, std::string>> titles;
+    struct CreatorEntry {
+        std::string id;
+        std::string attr_role;
+        std::string name;
+    };
+    std::vector<CreatorEntry> creators;
     std::vector<std::pair<std::string, std::string>> collections;
     std::string calibre_series;
     std::unordered_map<std::string, std::string> title_types;
     std::unordered_map<std::string, std::string> collection_types;
+    std::unordered_map<std::string, std::string> creator_roles;
     auto parse_refines_id = [](std::string_view raw) -> std::string {
         std::string_view t = trim_ws(raw);
         if (!t.empty() && t.front() == '#') t.remove_prefix(1);
@@ -806,7 +813,11 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
         } else if (el.name == "title" && !el.text.empty()) {
             titles.emplace_back(trim_ws(el.attrs.get("id")), el.text);
         } else if (el.name == "creator" && !el.text.empty()) {
-            if (meta.authors.size() < 16) meta.authors.push_back(el.text);
+            if (creators.size() < 256) {
+                std::string attr_role = trim_ws(el.attrs.get("opf:role"));
+                if (attr_role.empty()) attr_role = trim_ws(el.attrs.get("role"));
+                creators.push_back(CreatorEntry{trim_ws(el.attrs.get("id")), to_lower_ascii(attr_role), el.text});
+            }
         } else if (el.name == "language" && meta.language.empty() && !el.text.empty()) meta.language = el.text;
         else if (el.name == "identifier" && !el.text.empty()) {
             identifiers.emplace_back(el.attrs.get("id"), el.text);
@@ -837,6 +848,11 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
                 if (!target_id.empty()) {
                     collection_types.emplace(target_id, to_lower_ascii(trim_ws(el.text)));
                 }
+            } else if (prop == "role" && !el.text.empty()) {
+                const std::string target_id = parse_refines_id(el.attrs.get("refines"));
+                if (!target_id.empty()) {
+                    creator_roles.emplace(target_id, to_lower_ascii(trim_ws(el.text)));
+                }
             }
         } else if (el.name == "item") {
             ManifestItem item{el.attrs.get("id"), el.attrs.get("href"), el.attrs.get("media-type"), el.attrs.get("properties")};
@@ -854,6 +870,32 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
     }
     if (meta.title.empty() && !titles.empty()) {
         meta.title = titles.front().second;
+    }
+    // S179: Select authors using EPUB 3 role refinements and EPUB 2 opf:role attributes before
+    // applying the 16-author limit. Prefer explicit authors ("aut"/"author"), falling back to
+    // unqualified creators (empty role); omit creators explicitly marked as non-authors (e.g. trl/ill).
+    {
+        auto effective_role = [&](const CreatorEntry& c) -> std::string_view {
+            if (!c.id.empty()) {
+                if (auto it = creator_roles.find(c.id); it != creator_roles.end() && !it->second.empty()) {
+                    return it->second;
+                }
+            }
+            return c.attr_role;
+        };
+        for (const auto& c : creators) {
+            const std::string_view r = effective_role(c);
+            if ((r == "aut" || r == "author") && meta.authors.size() < 16) {
+                meta.authors.push_back(c.name);
+            }
+        }
+        if (meta.authors.empty()) {
+            for (const auto& c : creators) {
+                if (effective_role(c).empty() && meta.authors.size() < 16) {
+                    meta.authors.push_back(c.name);
+                }
+            }
+        }
     }
     // S164: Select belongs-to-collection refined as collection-type=series (order-independent),
     // falling back to first unrefined belongs-to-collection (never collection-type=set), then calibre:series.

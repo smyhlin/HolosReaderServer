@@ -1673,6 +1673,81 @@ int main() {
                 "#177 distinct Їжак vs Іжак do not get spurious edition labels");
     }
 
+    // S#179: Honor EPUB creator roles (EPUB 3 role refinements + EPUB 2 opf:role) before author limit
+    {
+        const auto s179_dir = temp_root / "s179_creator_roles";
+        const std::string container =
+            R"(<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>)";
+        auto make_role_epub = [&](const std::string& meta_xml) {
+            const std::string opf =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\">"
+                "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:opf=\"http://www.idpf.org/2007/opf\">"
+                + meta_xml +
+                "</metadata><manifest>"
+                "<item id=\"c1\" href=\"ch1.xhtml\" media-type=\"application/xhtml+xml\"/>"
+                "</manifest><spine><itemref idref=\"c1\"/></spine></package>";
+            return make_zip({
+                {"mimetype", "application/epub+zip", false},
+                {"META-INF/container.xml", container, true},
+                {"book.opf", opf, true},
+                {"ch1.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>ok</p></body></html>", true},
+            });
+        };
+
+        // 1. EPUB 3 role refinements (refinement before & after creator)
+        write_bytes(s179_dir / "epub3" / "b.epub", make_role_epub(
+            "<dc:title>Refined Roles</dc:title>"
+            "<meta refines=\"#translator\" property=\"role\" scheme=\"marc:relators\">trl</meta>"
+            "<dc:creator id=\"translator\">Dana Translator</dc:creator>"
+            "<dc:creator id=\"writer\">Ari Writer</dc:creator>"
+            "<meta refines=\"#writer\" property=\"role\" scheme=\"marc:relators\">aut</meta>"));
+        {
+            holos::OpdsCatalog cat(s179_dir / "epub3");
+            const std::string feed = cat.render_feed(1, 10);
+            require(feed.find("<name>Ari Writer</name>") != std::string::npos, "#179 EPUB 3 aut included");
+            require(feed.find("Dana Translator") == std::string::npos, "#179 EPUB 3 trl excluded");
+        }
+
+        // 2. EPUB 2 opf:role attribute
+        write_bytes(s179_dir / "epub2" / "b.epub", make_role_epub(
+            "<dc:title>EPUB2 Roles</dc:title>"
+            "<dc:creator opf:role=\"trl\">Dana Translator</dc:creator>"
+            "<dc:creator opf:role=\"aut\">Ari Writer</dc:creator>"));
+        {
+            holos::OpdsCatalog cat(s179_dir / "epub2");
+            const std::string feed = cat.render_feed(1, 10);
+            require(feed.find("<name>Ari Writer</name>") != std::string::npos, "#179 EPUB 2 aut included");
+            require(feed.find("Dana Translator") == std::string::npos, "#179 EPUB 2 trl excluded");
+        }
+
+        // 3. 16 illustrators before explicit author -> Ari Writer still selected, illustrators excluded
+        std::string many_ill = "<dc:title>Many Illustrators</dc:title>";
+        for (int i = 1; i <= 16; ++i) {
+            const std::string cid = "ill" + std::to_string(i);
+            many_ill += "<dc:creator id=\"" + cid + "\">Contributor " + std::to_string(i) + "</dc:creator>";
+            many_ill += "<meta refines=\"#" + cid + "\" property=\"role\">ill</meta>";
+        }
+        many_ill += "<dc:creator id=\"writer\">Ari Writer</dc:creator>"
+                    "<meta refines=\"#writer\" property=\"role\">aut</meta>";
+        write_bytes(s179_dir / "many" / "b.epub", make_role_epub(many_ill));
+        {
+            holos::OpdsCatalog cat(s179_dir / "many");
+            const std::string feed = cat.render_feed(1, 10);
+            require(feed.find("<name>Ari Writer</name>") != std::string::npos, "#179 author after 16 ill included");
+            require(feed.find("Contributor 1") == std::string::npos, "#179 illustrators excluded");
+        }
+
+        // 4. Control: unqualified creator preserved
+        write_bytes(s179_dir / "unqual" / "b.epub", make_role_epub(
+            "<dc:title>Plain Creator</dc:title><dc:creator>Sam Creator</dc:creator>"));
+        {
+            holos::OpdsCatalog cat(s179_dir / "unqual");
+            const std::string feed = cat.render_feed(1, 10);
+            require(feed.find("<name>Sam Creator</name>") != std::string::npos, "#179 unqualified creator preserved");
+        }
+    }
+
     std::cout << "opds_catalog_contract: PASS\n";
     return 0;
 }

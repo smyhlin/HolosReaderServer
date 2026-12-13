@@ -3069,6 +3069,57 @@ void test_s175_preserve_quote_context_and_spine_occurrence_in_json_export() {
     std::cout << "[PASS] test_s175_preserve_quote_context_and_spine_occurrence_in_json_export\n";
 }
 
+void test_s178_reader_locator_unit_exposed_as_offset_unit() {
+    TempDir tmp("s178");
+    const std::string sha_hex(64, 'c');
+    // Production Reader PublicationLocator JSON uses "unit":"utf16_code_unit" with supplementary emoji (UTF-16 start 3, end 17).
+    const std::string prod_loc = Json{
+        {"v", 1}, {"pub", "book-s178"}, {"sha", sha_hex},
+        {"si", 0}, {"href", "ch1.xhtml"}, {"occ", 1}, {"bi", 0},
+        {"unit", "utf16_code_unit"}, {"s", 3}, {"e", 17},
+        {"q", "Repeated line."}, {"pre", "\xF0\x9F\x99\x82 "}, {"suf", " End of this paragraph."},
+    }.dump();
+
+    auto verify = [&](const auto& request) {
+        const Json j = request("GET", "/v1/annotations/export?format=json&includeUnresolved=true");
+        bool found = false;
+        for (const auto& item : j["annotations"]) {
+            if (item["id"] == "ann-s178-prod") {
+                found = true;
+                const auto& loc = item["locator"];
+                assert(loc["offsetUnit"] == "utf16_code_unit");
+                assert(loc["utf16Start"] == 3);
+                assert(loc["utf16End"] == 17);
+                assert(loc["hrefOccurrence"] == 1);
+                assert(loc["readerLocator"]["unit"] == "utf16_code_unit");
+            }
+        }
+        assert(found);
+    };
+
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "dev-s178"}, {"deviceLabel", "Phone"},
+            {"events", Json::array({{
+                {"eventId", "ev-s178-1"}, {"entityType", "annotation"}, {"syncId", "ann-s178-prod"},
+                {"bookSha256", sha_hex}, {"editionGroupId", "work:s178"}, {"baseRevision", 0},
+                {"op", "upsert"}, {"clientUpdatedAtMs", 1700000000000LL},
+                {"payload", {
+                    {"spineIndex", 0}, {"blockIndex", 0}, {"startOffset", 3}, {"endOffset", 17},
+                    {"quote", "Repeated line."}, {"noteText", "Emoji offset note"},
+                    {"locatorJson", prod_loc},
+                }},
+            }})}
+        }.dump());
+        verify(request);
+    });
+    // Restart must preserve offsetUnit
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        verify(request);
+    });
+    std::cout << "[PASS] test_s178_reader_locator_unit_exposed_as_offset_unit\n";
+}
+
 } // namespace
 
 int main() {
@@ -3094,6 +3145,7 @@ int main() {
     test_s160_preserve_first_synced_creation_timestamp();
     test_s167_deleted_sync_annotation_consistency_across_rebuild();
     test_s175_preserve_quote_context_and_spine_occurrence_in_json_export();
+    test_s178_reader_locator_unit_exposed_as_offset_unit();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

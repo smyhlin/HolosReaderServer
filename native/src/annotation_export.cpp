@@ -306,7 +306,11 @@ std::string render_json(
                         if (parsed.contains("suf") && parsed["suf"].is_string()) {
                             loc_j["quoteSuffix"] = parsed["suf"].get<std::string>();
                         }
-                        if (parsed.contains("u") && parsed["u"].is_string()) {
+                        if (parsed.contains("unit") && parsed["unit"].is_string() &&
+                            !parsed["unit"].get_ref<const std::string&>().empty()) {
+                            loc_j["offsetUnit"] = parsed["unit"].get<std::string>();
+                        } else if (parsed.contains("u") && parsed["u"].is_string() &&
+                                   !parsed["u"].get_ref<const std::string&>().empty()) {
                             loc_j["offsetUnit"] = parsed["u"].get<std::string>();
                         }
                     }

@@ -272,11 +272,11 @@ std::optional<OwnerIdentity> authenticate_request(const Request& request, OwnerR
 std::optional<std::string_view> strip_opds_base_path(std::string_view raw_path, std::string_view base_path) {
     const auto q = raw_path.find('?');
     const auto p = (q == std::string_view::npos) ? raw_path : raw_path.substr(0, q);
-    if (p == "/v1/opds" || p.starts_with("/v1/opds/")) return p;
     if (!base_path.empty() && p.starts_with(base_path)) {
         const auto rem = p.substr(base_path.size());
         if (rem == "/v1/opds" || rem.starts_with("/v1/opds/")) return rem;
     }
+    if (p == "/v1/opds" || p.starts_with("/v1/opds/")) return p;
     return std::nullopt;
 }
 

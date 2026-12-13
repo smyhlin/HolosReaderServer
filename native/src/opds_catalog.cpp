@@ -5,6 +5,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <openssl/sha.h>
+#include <unicode/normalizer2.h>
+#include <unicode/unistr.h>
 #include <zlib.h>
 
 #include <algorithm>
@@ -150,6 +152,25 @@ bool read_at(int fd, void* data, std::size_t size, std::uint64_t offset) {
 std::string to_lower_ascii(std::string_view s) {
     std::string out(s);
     for (char& c : out) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return out;
+}
+
+std::string fold_title_key(std::string_view s) {
+    icu::UnicodeString us = icu::UnicodeString::fromUTF8(
+        icu::StringPiece(s.data(), static_cast<int32_t>(s.size())));
+    UErrorCode err = U_ZERO_ERROR;
+    if (const icu::Normalizer2* nfc = icu::Normalizer2::getNFCInstance(err); U_SUCCESS(err) && nfc) {
+        icu::UnicodeString composed = nfc->normalize(us, err);
+        if (U_SUCCESS(err)) us = std::move(composed);
+    }
+    us.foldCase();
+    err = U_ZERO_ERROR;
+    if (const icu::Normalizer2* nfc = icu::Normalizer2::getNFCInstance(err); U_SUCCESS(err) && nfc) {
+        icu::UnicodeString composed = nfc->normalize(us, err);
+        if (U_SUCCESS(err)) us = std::move(composed);
+    }
+    std::string out;
+    us.toUTF8String(out);
     return out;
 }
 
@@ -947,7 +968,7 @@ struct OpdsCatalog::BookEdition {
             meta.title = trim_ws(this->relative.stem().string());
             if (meta.title.empty()) meta.title = "Untitled";
         }
-        folded_title = to_lower_ascii(meta.title);
+        folded_title = fold_title_key(meta.title);
     }
 
     std::string id;

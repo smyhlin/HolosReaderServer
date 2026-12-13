@@ -1540,6 +1540,139 @@ int main() {
         }
     }
 
+    // S#176: Route pass-through OPDS paths when configured mount starts with /v1/opds
+    {
+        const auto s176_dir = temp_root / "s176_overlap_mount";
+        std::filesystem::create_directories(s176_dir);
+        const std::string container =
+            R"(<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>)";
+        const std::string fake_png = "\x89PNG\r\n\x1a\n" + std::string(32, 'Q');
+        for (int idx = 1; idx <= 21; ++idx) {
+            char num[8];
+            std::snprintf(num, sizeof(num), "%02d", idx);
+            std::string opf =
+                R"(<?xml version="1.0" encoding="UTF-8"?>)"
+                R"(<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="3.0">)"
+                R"(<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">)"
+                "<dc:identifier id=\"uid\">urn:s176:" + std::string(num) + "</dc:identifier>"
+                "<dc:title>Overlap Book " + std::string(num) + "</dc:title>"
+                "</metadata><manifest>"
+                "<item id=\"c1\" href=\"ch1.xhtml\" media-type=\"application/xhtml+xml\"/>";
+            std::vector<ZipInput> files = {
+                {"mimetype", "application/epub+zip", false},
+                {"META-INF/container.xml", container, true},
+                {"OEBPS/ch1.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>ok</p></body></html>", true},
+            };
+            if (idx == 1) {
+                opf += "<item id=\"cov\" href=\"cover.png\" media-type=\"image/png\" properties=\"cover-image\"/>";
+                files.push_back({"OEBPS/cover.png", fake_png, false});
+            }
+            opf += "</manifest><spine><itemref idref=\"c1\"/></spine></package>";
+            files.push_back({"OEBPS/content.opf", opf, true});
+            write_bytes(s176_dir / (std::string("b_") + num + ".epub"), make_zip(files));
+        }
+
+        auto cat = std::make_shared<holos::OpdsCatalog>(s176_dir, "/v1/opds/shelf");
+        holos::AudioAddonEngines addons;
+        addons.opds_catalog = cat;
+        TestServer srv(kToken, addons);
+        const std::string bearer_hdr = "Authorization: Bearer " + std::string(kToken) + "\r\n";
+        const std::string basic_hdr = "Authorization: Basic " + base64_encode("reader:" + std::string(kToken)) + "\r\n";
+
+        // Capabilities advertise /v1/opds/shelf/v1/opds/catalog.xml
+        const auto [hc, bc] = split_http(http_exchange(srv.gateway.port(),
+            "GET /v1/capabilities HTTP/1.1\r\nHost: 127.0.0.1\r\n" + bearer_hdr + "\r\n"));
+        require(hc.find("200 OK") != std::string::npos, "#176 capabilities 200");
+        const auto jc = nlohmann::json::parse(bc);
+        const std::string advertised = jc["opds"]["catalog"].get<std::string>();
+        require(advertised == "/v1/opds/shelf/v1/opds/catalog.xml", "#176 advertised overlapping catalog path");
+
+        // Both pass-through (/v1/opds/shelf/v1/opds/...) and strip-prefix (/v1/opds/...) work
+        const auto [hp1, bp1] = split_http(http_exchange(srv.gateway.port(),
+            "GET " + advertised + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + basic_hdr + "\r\n"));
+        require(hp1.find("200 OK") != std::string::npos, "#176 pass-through catalog 200");
+        const auto [hs1, bs1] = split_http(http_exchange(srv.gateway.port(),
+            "GET /v1/opds/catalog.xml HTTP/1.1\r\nHost: 127.0.0.1\r\n" + bearer_hdr + "\r\n"));
+        require(hs1.find("200 OK") != std::string::npos, "#176 strip-prefix catalog 200");
+
+        auto unescape_amp = [](std::string s) {
+            for (;;) {
+                const auto p = s.find("&amp;");
+                if (p == std::string::npos) break;
+                s.replace(p, 5, "&");
+            }
+            return s;
+        };
+        const std::string next_href = unescape_amp(extract_between(bp1, "rel=\"next\" href=\"", "\""));
+        const std::string cover_href = unescape_amp(extract_between(bp1, "rel=\"http://opds-spec.org/image\" href=\"", "\""));
+        const std::string acq_href = unescape_amp(extract_between(bp1, "rel=\"http://opds-spec.org/acquisition\" href=\"", "\""));
+        require(next_href.starts_with("/v1/opds/shelf/v1/opds/"), "#176 next link prefixed");
+        require(cover_href.starts_with("/v1/opds/shelf/v1/opds/"), "#176 cover link prefixed");
+        require(acq_href.starts_with("/v1/opds/shelf/v1/opds/"), "#176 acq link prefixed");
+
+        for (const auto& [label, href] : std::vector<std::pair<std::string, std::string>>{
+                 {"next", next_href}, {"cover", cover_href}, {"acq", acq_href}}) {
+            const auto [h_pass, _b1] = split_http(http_exchange(srv.gateway.port(),
+                "GET " + href + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + bearer_hdr + "\r\n"));
+            require(h_pass.find("200 OK") != std::string::npos, "#176 pass-through " + label + " 200");
+            const std::string stripped = href.substr(std::string("/v1/opds/shelf").size());
+            const auto [h_strip, _b2] = split_http(http_exchange(srv.gateway.port(),
+                "GET " + stripped + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + basic_hdr + "\r\n"));
+            require(h_strip.find("200 OK") != std::string::npos, "#176 strip-prefix " + label + " 200");
+        }
+    }
+
+    // S#177: Show OPDS edition labels when Ukrainian titles differ only by Unicode normalization
+    {
+        const auto s177_dir = temp_root / "s177_nfc_editions";
+        const std::string container =
+            R"(<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>)";
+        auto make_uk_epub = [&](const std::string& title, const std::string& id, const std::string& body_text) {
+            const std::string opf =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\">"
+                "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+                "<dc:title>" + title + "</dc:title>"
+                "<dc:creator>Леся</dc:creator>"
+                "<dc:language>uk</dc:language>"
+                "<dc:identifier>" + id + "</dc:identifier>"
+                "</metadata><manifest>"
+                "<item id=\"c1\" href=\"ch1.xhtml\" media-type=\"application/xhtml+xml\"/>"
+                "</manifest><spine><itemref idref=\"c1\"/></spine></package>";
+            return make_zip({
+                {"mimetype", "application/epub+zip", false},
+                {"META-INF/container.xml", container, true},
+                {"book.opf", opf, true},
+                {"ch1.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>" + body_text + "</p></body></html>", true},
+            });
+        };
+
+        // Case 1: NFC Їжак + NFD І\u0308жак -> both get edition labels across page boundary (page_size=1)
+        const auto d_equiv = s177_dir / "equiv";
+        write_bytes(d_equiv / "a.epub", make_uk_epub("Їжак", "urn:book:1", "Перший"));
+        write_bytes(d_equiv / "b.epub", make_uk_epub("І\xCC\x88жак", "urn:book:2", "Другий"));
+        holos::OpdsCatalog cat_equiv(d_equiv);
+        const std::string p1 = cat_equiv.render_feed(1, 1);
+        const std::string p2 = cat_equiv.render_feed(2, 1);
+        require(p1.find("<summary>Edition: ") != std::string::npos, "#177 page 1 NFC/NFD gets edition label");
+        require(p2.find("<summary>Edition: ") != std::string::npos, "#177 page 2 NFC/NFD gets edition label");
+        const std::string all_equiv = cat_equiv.render_feed(1, 10);
+        require(all_equiv.find("urn:book:1") != std::string::npos && all_equiv.find("urn:book:2") != std::string::npos,
+                "#177 both edition identifiers appear in feed");
+        require(all_equiv.find("<title>Їжак</title>") != std::string::npos &&
+                all_equiv.find("<title>І\xCC\x88жак</title>") != std::string::npos,
+                "#177 original spelling and combining marks preserved");
+
+        // Case 2: Distinct letters Їжак vs Іжак -> NOT collapsed as duplicate titles
+        const auto d_distinct = s177_dir / "distinct";
+        write_bytes(d_distinct / "a.epub", make_uk_epub("Їжак", "urn:book:1", "Перший"));
+        write_bytes(d_distinct / "b.epub", make_uk_epub("Іжак", "urn:book:2", "Другий"));
+        holos::OpdsCatalog cat_distinct(d_distinct);
+        const std::string all_distinct = cat_distinct.render_feed(1, 10);
+        require(all_distinct.find("<summary>Edition: ") == std::string::npos,
+                "#177 distinct Їжак vs Іжак do not get spurious edition labels");
+    }
+
     std::cout << "opds_catalog_contract: PASS\n";
     return 0;
 }

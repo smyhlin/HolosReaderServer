@@ -1246,6 +1246,91 @@ void test_s168_split_pack_stressed_homograph_translate() {
     }
 }
 
+void test_s169_resolved_source_language_morphology() {
+    const std::string tok = "s169-lang-morph-token-0123456789abcdef";
+
+    // 1. Spanish pack with only "me" (no "mes"): querying "mes" with source_lang="es" must NOT match "me".
+    {
+        TempDir dir("holos_dict_s169_es_only_me");
+        {
+            std::ofstream out(dir.path / "es_uk.hdict");
+            out << "# id: s169-es-uk\n# name: S169 ES-UK\n# source_lang: es\n# target_lang: uk\n";
+            out << "me\tme\tpron\tSpanish pronoun me.\tмене\n";
+        }
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        for (const std::string& mode : {"lookup", "translate"}) {
+            const auto r_mes = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"mes","source_lang":"es","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r_mes.status == 200);
+            const auto j_mes = Json::parse(r_mes.body);
+            assert(j_mes["status"] == "not_found");
+            assert(j_mes["entries"].empty());
+
+            // Exact match "me" still works.
+            const auto r_me = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"me","source_lang":"es","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r_me.status == 200);
+            const auto j_me = Json::parse(r_me.body);
+            assert(j_me["status"] == "found");
+            assert(j_me["translation"] == "мене");
+        }
+
+        gw.stop();
+        server.join();
+    }
+
+    // 2. Spanish pack with both "me" and "mes": querying "mes" must return only "mes" (found, not ambiguous).
+    {
+        TempDir dir("holos_dict_s169_es_both");
+        {
+            std::ofstream out(dir.path / "es_uk.hdict");
+            out << "# id: s169-es-uk-both\n# name: S169 ES-UK Both\n# source_lang: es\n# target_lang: uk\n";
+            out << "me\tme\tpron\tSpanish pronoun me.\tмене\n";
+            out << "mes\tmes\tnoun\tCalendar month.\tмісяць\n";
+        }
+        {
+            std::ofstream out(dir.path / "en_uk.hdict");
+            out << "# id: s169-en-uk\n# source_lang: en\n# target_lang: uk\n";
+            out << "dog\tdog\tnoun\tCanine.\tсобака\n";
+        }
+        {
+            std::ofstream out(dir.path / "uk_en.hdict");
+            out << "# id: s169-uk-en\n# source_lang: uk\n# target_lang: en\n";
+            out << "книга\tкни\xCC\x81га\tnoun\tBook.\tbook\n";
+        }
+
+        holos::DictionaryService svc(dir.path);
+        for (const std::string& mode : {"lookup", "translate"}) {
+            const auto es_mes = svc.lookup({"mes", "es", "uk", mode, false, std::nullopt, 0, std::nullopt});
+            assert(es_mes.status == "found");
+            assert(es_mes.entries.size() == 1);
+            assert(es_mes.entries[0].lemma == "mes");
+            assert(es_mes.translation == "місяць");
+
+            // Controls: English and Ukrainian morphology still work for explicit and auto source_lang.
+            for (const std::string& en_src : {"en", "auto"}) {
+                const auto en_dogs = svc.lookup({"dogs", en_src, "uk", mode, false, std::nullopt, 0, std::nullopt});
+                assert(en_dogs.status == "found");
+                assert(en_dogs.entries.size() == 1);
+                assert(en_dogs.entries[0].lemma == "dog");
+                assert(en_dogs.translation == "собака");
+            }
+            for (const std::string& uk_src : {"uk", "auto"}) {
+                const auto uk_books = svc.lookup({"книги", uk_src, "en", mode, false, std::nullopt, 0, std::nullopt});
+                assert(uk_books.status == "found");
+                assert(uk_books.entries.size() == 1);
+                assert(uk_books.entries[0].lemma == "книга");
+                assert(uk_books.translation == "book");
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1264,6 +1349,7 @@ int main(int argc, char** argv) {
     test_s165_single_codepoint_lookup_and_translate();
     test_s172_devanagari_vowel_signs_lookup_and_translate();
     test_s168_split_pack_stressed_homograph_translate();
+    test_s169_resolved_source_language_morphology();
     std::cout << "dictionary_service_contract: PASS\n";
     return 0;
 }

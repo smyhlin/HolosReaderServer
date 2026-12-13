@@ -206,7 +206,8 @@ void add_ukrainian_verb_infinitives(
     }
 }
 
-std::vector<std::string> candidate_lemmas(std::string_view raw_surface) {
+std::vector<std::string> candidate_lemmas(std::string_view raw_surface,
+                                          std::string_view resolved_source_lang) {
     const std::string norm = DictionaryService::normalize_for_lookup(raw_surface);
     if (norm.empty()) return {};
 
@@ -230,7 +231,11 @@ std::vector<std::string> candidate_lemmas(std::string_view raw_surface) {
     insertion_order.push_back(norm);
 
     if (norm.find(' ') == std::string::npos) {
-        const std::string lang = DictionaryService::detect_language(norm);
+        // S169: Use the resolved source language for morphology instead of re-detecting
+        // from script so non-English Latin-script languages (e.g. es) do not apply English rules.
+        const std::string lang = resolved_source_lang.empty()
+            ? DictionaryService::detect_language(norm)
+            : to_lower_ascii(resolved_source_lang);
         const std::u32string w32 = utf8_to_u32(norm);
 
         if (lang == "uk") {
@@ -338,7 +343,7 @@ std::vector<std::string> candidate_lemmas(std::string_view raw_surface) {
             }
 
             add_ukrainian_verb_infinitives(w32, add);
-        } else {
+        } else if (lang == "en") {
             // Basic English morphology
             if (norm.size() > 4 && norm.ends_with("ies")) add(norm.substr(0, norm.size() - 3) + "y", 10);
             if (norm.size() > 3 && norm.ends_with("es")) {
@@ -768,7 +773,7 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
         return resp;
     }
 
-    const auto candidates = candidate_lemmas(raw_query);
+    const auto candidates = candidate_lemmas(raw_query, src);
     std::vector<DictionaryEntry> matched;
     std::unordered_set<std::string> seen;
 

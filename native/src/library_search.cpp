@@ -73,7 +73,9 @@ bool is_cyrillic_cp(UChar32 cp) noexcept {
 }
 
 bool is_word_char(UChar32 cp) noexcept {
-    return u_isalnum(cp) || cp == 0x0301 || u_charType(cp) == U_NON_SPACING_MARK;
+    const auto cat = u_charType(cp);
+    return u_isalnum(cp) || cp == 0x0301 ||
+           cat == U_NON_SPACING_MARK || cat == U_COMBINING_SPACING_MARK;
 }
 
 std::string normalize_unicode_impl(const icu::UnicodeString& input, bool accent_insensitive) {

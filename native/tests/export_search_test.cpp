@@ -1792,6 +1792,104 @@ void test_s146_search_coordinates() {
     std::cout << "[PASS] test_s146_search_coordinates\n";
 }
 
+void test_s161_indic_spacing_marks_in_search_tokens() {
+    TempDir tmp("s161");
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        const std::string book_body =
+            R"({"title":"Language fixture","language":"hi","chapters":[{"index":0,"blocks":[)"
+            R"({"blockId":1,"text":"कमला"},)"
+            R"({"blockId":2,"text":"कमल"},)"
+            R"({"blockId":3,"text":"दिन"},)"
+            R"({"blockId":4,"text":"द न"},)"
+            R"({"blockId":5,"text":"Alpha"},)"
+            R"({"blockId":6,"text":"Alphas"})"
+            R"(]}]})";
+        request("PUT", "/v1/search/books/language-fixture", book_body);
+
+        // Also index annotations with the same Hindi texts to verify annotation tokenizer.
+        auto put_ann = [&](const std::string& id, const std::string& text) {
+            Json ann{
+                {"id", id},
+                {"bookId", "language-fixture"},
+                {"editionId", "language-fixture"},
+                {"bookTitle", "Language fixture"},
+                {"locator", {{"chapterIndex", 0}, {"blockId", 1}, {"utf16Start", 0}, {"utf16End", 2}}},
+                {"note", text},
+                {"quote", ""},
+            };
+            request("PUT", "/v1/annotations/" + id, ann.dump());
+        };
+        put_ann("ann-kamala", "कमला");
+        put_ann("ann-kamal", "कमल");
+        put_ann("ann-din", "दिन");
+        put_ann("ann-da-na", "द न");
+
+        for (bool accent_insensitive : {false, true}) {
+            // Trailing vowel sign U+093E: कमला must match only block 1 with UTF-16 [0, 4)
+            const auto r_kamala = request("POST", "/v1/search/query", Json{
+                {"query", "कमला"},
+                {"scope", "book"},
+                {"accentInsensitive", accent_insensitive},
+                {"bookId", "language-fixture"},
+            }.dump());
+            assert(r_kamala["hits"].size() == 1);
+            assert(r_kamala["hits"][0]["blockId"] == 1);
+            assert(r_kamala["hits"][0]["matchOffsetUtf16"] == 0);
+            assert(r_kamala["hits"][0]["matchLengthUtf16"] == 4);
+            assert(r_kamala["hits"][0]["snippet"] == "कमला");
+
+            // Medial vowel sign U+093F: दिन must match only block 3 with UTF-16 [0, 3)
+            const auto r_din = request("POST", "/v1/search/query", Json{
+                {"query", "दिन"},
+                {"scope", "book"},
+                {"accentInsensitive", accent_insensitive},
+                {"bookId", "language-fixture"},
+            }.dump());
+            assert(r_din["hits"].size() == 1);
+            assert(r_din["hits"][0]["blockId"] == 3);
+            assert(r_din["hits"][0]["matchOffsetUtf16"] == 0);
+            assert(r_din["hits"][0]["matchLengthUtf16"] == 3);
+            assert(r_din["hits"][0]["snippet"] == "दिन");
+
+            // ASCII control: Alpha matches only block 5 with [0, 5)
+            const auto r_alpha = request("POST", "/v1/search/query", Json{
+                {"query", "Alpha"},
+                {"scope", "book"},
+                {"accentInsensitive", accent_insensitive},
+                {"bookId", "language-fixture"},
+            }.dump());
+            assert(r_alpha["hits"].size() == 1);
+            assert(r_alpha["hits"][0]["blockId"] == 5);
+            assert(r_alpha["hits"][0]["matchOffsetUtf16"] == 0);
+            assert(r_alpha["hits"][0]["matchLengthUtf16"] == 5);
+
+            // Annotation scope must also keep spacing marks attached.
+            const auto a_kamala = request("POST", "/v1/search/query", Json{
+                {"query", "कमला"},
+                {"scope", "annotations"},
+                {"accentInsensitive", accent_insensitive},
+                {"bookId", "language-fixture"},
+            }.dump());
+            assert(a_kamala["hits"].size() == 1);
+            assert(a_kamala["hits"][0]["id"] == "ann-kamala");
+            assert(a_kamala["hits"][0]["matchOffsetUtf16"] == 0);
+            assert(a_kamala["hits"][0]["matchLengthUtf16"] == 4);
+
+            const auto a_din = request("POST", "/v1/search/query", Json{
+                {"query", "दिन"},
+                {"scope", "annotations"},
+                {"accentInsensitive", accent_insensitive},
+                {"bookId", "language-fixture"},
+            }.dump());
+            assert(a_din["hits"].size() == 1);
+            assert(a_din["hits"][0]["id"] == "ann-din");
+            assert(a_din["hits"][0]["matchOffsetUtf16"] == 0);
+            assert(a_din["hits"][0]["matchLengthUtf16"] == 3);
+        }
+    });
+    std::cout << "[PASS] test_s161_indic_spacing_marks_in_search_tokens\n";
+}
+
 } // namespace
 
 int main() {
@@ -1809,6 +1907,7 @@ int main() {
     test_s139_projection_reconciles_restored_history();
     test_s140_sync_catalog_order();
     test_s146_search_coordinates();
+    test_s161_indic_spacing_marks_in_search_tokens();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

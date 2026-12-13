@@ -1,4 +1,5 @@
 #include "emotion_block.hpp"
+#include "holos/recipe_identity.hpp"
 #include "ort_api.hpp"
 #include "frontend.hpp"
 
@@ -158,14 +159,20 @@ std::string Digest::hex() const {
 Digest sha256(std::string_view s) { Hash h;h.raw(s);return h.finish(); }
 std::string profile_recipe(std::span<const Voice> allowlist) {
     require(!allowlist.empty() && allowlist.size()<=2,"voice_allowlist_size");
-    Hash h; h.raw("holos-emotion-profile-v1\n"); h.framed(emotion_option);
-    h.framed(pinned_f16_graph_sha); h.framed(pinned_f16_tokenizer_sha); h.u32(emotion_rate);h.u32(emotion_token_cap);
+    Hash h; h.raw("holos-emotion-profile-v2\n"); h.framed(emotion_option);
+    h.framed(pinned_f16_graph_sha); h.framed(pinned_f16_tokenizer_sha);
+    h.u32(emotion_rate); h.u32(emotion_token_cap); h.u32(emotion_voice_transition_pause_ms);
     h.u32(allowlist.size());
     for(const auto& v:allowlist) {
-        require(identifier(v.id)&&identifier(v.recipe),"voice_identifier");
-        h.framed(v.id); h.framed(v.recipe); h.u32(v.preset==HolosPreset::speaker84?84:43);
+        require(identifier(v.id)&&identifier(v.recipe)&&identifier(v.offline_recipe)&&
+                identifier(v.adaptive_offline_recipe),"voice_identifier");
+        require(v.adaptive_offline_recipe==adaptive_offline_voice_recipe(v.offline_recipe),
+                "voice_transition_recipe_mismatch");
+        require(v.preset==HolosPreset::speaker84 || v.preset==HolosPreset::speaker43,"voice_speaker_preset");
+        h.framed(v.id); h.framed(v.recipe); h.framed(v.offline_recipe); h.framed(v.adaptive_offline_recipe);
+        h.u32(v.preset==HolosPreset::speaker84?84:43);
     }
-    return "emotion-block-f16-v1-"+h.finish().hex();
+    return "emotion-block-f16-v2-"+h.finish().hex();
 }
 std::string exact_join(const Block& block) {
     require(!block.pieces.empty() && block.pieces.size()<=emotion_segment_cap,"segment_cap");
@@ -341,24 +348,44 @@ ParagraphTempo ParagraphPacing::estimate(std::span<const std::string_view> prepa
     return {decision.speed_milli,decision.pause_ms};
 }
 
-BlockEngine::BlockEngine(PacingClassifier& classifier,SpeechModel& synth,std::span<const Voice> voices)
-   :classifier_(classifier),synth_(synth),voices_(voices.begin(),voices.end()) {
+BlockEngine::BlockEngine(PacingClassifier& classifier,SpeechModel& synth,std::span<const Voice> voices,bool offline_mode)
+   :classifier_(classifier),synth_(synth),voices_(voices.begin(),voices.end()),offline_mode_(offline_mode) {
     require(voices_.size()==1 || (voices_.size()==2 && voices_[0].id!=voices_[1].id &&
-        voices_[0].recipe!=voices_[1].recipe && voices_[0].preset!=voices_[1].preset),"duplicate_voice_profile");
+        voices_[0].recipe!=voices_[1].recipe && voices_[0].offline_recipe!=voices_[1].offline_recipe &&
+        voices_[0].adaptive_offline_recipe!=voices_[1].adaptive_offline_recipe &&
+        voices_[0].preset!=voices_[1].preset),"duplicate_voice_profile");
     (void)profile_recipe(voices_);
 }
 std::string BlockEngine::recipe() const {return profile_recipe(voices_);}
 const Voice& BlockEngine::voice(const Segment& s) const {
-    auto item=std::ranges::find_if(voices_,[&](const auto& v){return v.id==s.voice && v.recipe==s.recipe;});
-    require(item!=voices_.end(),"invalid_voice_recipe");return *item;
+    auto item=std::ranges::find_if(voices_,[&](const auto& v) {
+        if (v.id != s.voice) return false;
+        if (!offline_mode_) return v.recipe == s.recipe;
+        return v.offline_recipe == s.recipe || v.adaptive_offline_recipe == s.recipe;
+    });
+    require(item!=voices_.end(),"invalid_voice_recipe");
+    return *item;
 }
 void BlockEngine::validate(const Block& b) const {
     require(b.speed_milli>=500 && b.speed_milli<=2500 && identifier(b.preparation_revision) && b.emotion_recipe==recipe(),
             "invalid_prepared_config");
     (void)exact_join(b);
     require(!b.pieces.back().sentence_end,"final_sentence_pause");
+    bool saw_primary_offline = false;
+    bool saw_adaptive_offline = false;
+    std::string_view first_primary_voice;
     for(const auto& s:b.pieces) {
-        (void)voice(s);
+        const auto& matched = voice(s);
+        if (offline_mode_) {
+            if (s.recipe == matched.adaptive_offline_recipe) {
+                saw_adaptive_offline = true;
+            } else {
+                saw_primary_offline = true;
+                if (first_primary_voice.empty()) first_primary_voice = matched.id;
+                require(matched.id == first_primary_voice, "invalid_voice_recipe");
+            }
+            require(!(saw_primary_offline && saw_adaptive_offline), "invalid_voice_recipe");
+        }
         bool saw=false;
         UChar32 first=-1,last=-1;
         unsigned points=0;

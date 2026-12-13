@@ -94,4 +94,13 @@ inline std::string holos_private_voice_recipe(std::string_view base_recipe,
     return recipe;
 }
 
+inline constexpr std::string_view adaptive_offline_transition_tag = "-vt135";
+
+inline std::string adaptive_offline_voice_recipe(std::string_view base_recipe) {
+    if (base_recipe.ends_with(adaptive_offline_transition_tag)) {
+        return std::string(base_recipe);
+    }
+    return std::string(base_recipe) + std::string(adaptive_offline_transition_tag);
+}
+
 } // namespace holos

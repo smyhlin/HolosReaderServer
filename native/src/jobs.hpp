@@ -288,10 +288,21 @@ private:
                     if (job->cancel) break;
                     writer.begin(block.id);
                     const auto block_start = job->pcm_bytes;
-                    std::size_t block_utf16_offset = 0;
-                    std::uint64_t seg_start_frame = 0;
                     std::vector<TimedSpan> block_spans;
-                    bool all_segments_sentence = !block.segments.empty();
+                    std::vector<TimingSpan> seg_spans;
+                    bool accept_segment_spans = false;
+                    const auto utf16_units = [](std::string_view s) {
+                        std::size_t units = 0;
+                        for (std::size_t i = 0; i < s.size();) {
+                            const unsigned char b = static_cast<unsigned char>(s[i]);
+                            if (b < 0x80) { ++i; ++units; }
+                            else if ((b & 0xe0) == 0xc0) { i += 2; ++units; }
+                            else if ((b & 0xf0) == 0xe0) { i += 3; ++units; }
+                            else if ((b & 0xf8) == 0xf0) { i += 4; units += 2; }
+                            else { ++i; ++units; }
+                        }
+                        return units;
+                    };
                     failure = "synthesis_failed";
                     PcmSink sink([&]{ return job->cancel.load(); }, [&](auto pcm){
                         if (timings_ && !pcm.empty()) {
@@ -309,12 +320,7 @@ private:
                         job->pcm_bytes += pcm.size_bytes();
                         return true;
                     }, [&](TimingSpan sp) {
-                        block_spans.push_back(TimedSpan{
-                            block_utf16_offset + sp.utf16_start,
-                            block_utf16_offset + sp.utf16_end,
-                            seg_start_frame + sp.start_frame,
-                            seg_start_frame + sp.end_frame,
-                        });
+                        if (accept_segment_spans) seg_spans.push_back(sp);
                     });
                     bool complete = true;
                     auto speed=static_cast<float>(job->speed);
@@ -334,7 +340,6 @@ private:
 #endif
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
                     if(job->pacing) {
-                        all_segments_sentence = false;
                         failure="emotion_pacing_failed";
                         synth_status = TimingSynthesisStatus::failed;
                         job->pacing->render(chapter.id,block.id,[&]{return sink.cancelled();},
@@ -351,9 +356,6 @@ private:
                             if (job->cancel) { complete = false; break; }
                             if (!segment.engine || segment.engine->rate()!=job->rate)
                                 throw std::logic_error("incompatible segment engine");
-                            if (segment.engine->offline_timing_granularity() != "sentence") {
-                                all_segments_sentence = false;
-                            }
                             std::string cur_voice_key(segment.engine->voice());
                             cur_voice_key.push_back('|');
                             cur_voice_key.append(segment.engine->recipe());
@@ -366,8 +368,9 @@ private:
                                     break;
                                 }
                             }
-                            seg_start_frame = (job->pcm_bytes - block_start) / 2;
-                            block_utf16_offset = segment.start_utf16;
+                            const std::uint64_t seg_start_frame = (job->pcm_bytes - block_start) / 2;
+                            seg_spans.clear();
+                            accept_segment_spans = (segment.engine->offline_timing_granularity() == "sentence");
                             const auto before=job->pcm_bytes;
                             const float seg_speed = segment.control.has_rate
                                 ? effective_narration_speed(job->speed, segment.control)
@@ -375,6 +378,7 @@ private:
                             synth_status = TimingSynthesisStatus::failed;
                             const auto result = job->prepared ? segment.engine->synthesize_prepared(segment.text,seg_speed,sink)
                                                               : segment.engine->synthesize(segment.text,seg_speed,sink);
+                            accept_segment_spans = false;
                             if (result != EngineResult::completed) {
                                 complete = false;
                                 break;
@@ -384,6 +388,22 @@ private:
                                 failure = "no_speech";
                                 complete = false;
                                 break;
+                            }
+                            const std::uint64_t seg_end_frame = (job->pcm_bytes - block_start) / 2;
+                            const std::size_t seg_utf16_end = segment.start_utf16 + utf16_units(segment.text);
+                            for (const auto& sp : seg_spans) {
+                                if (sp.utf16_end <= sp.utf16_start) continue;
+                                const std::size_t u0 = segment.start_utf16 + sp.utf16_start;
+                                const std::size_t u1 = std::min(segment.start_utf16 + sp.utf16_end, seg_utf16_end);
+                                if (u1 <= u0) continue;
+                                const std::uint64_t f0 = seg_start_frame + sp.start_frame;
+                                const std::uint64_t f1 = std::min(seg_start_frame + sp.end_frame, seg_end_frame);
+                                if (f1 <= f0 || f0 >= seg_end_frame) continue;
+                                if (!block_spans.empty()) {
+                                    const auto& prev = block_spans.back();
+                                    if (f0 < prev.end_frame || u0 < prev.utf16_end) continue;
+                                }
+                                block_spans.push_back(TimedSpan{u0, u1, f0, f1});
                             }
                             synth_status = TimingSynthesisStatus::succeeded;
                             prev_voice_key = std::move(cur_voice_key);
@@ -408,7 +428,13 @@ private:
                     for (auto& sp : block_spans) {
                         if (sp.end_frame > speech_frames) sp.end_frame = speech_frames;
                     }
-                    const auto block_granularity = (all_segments_sentence && !block_spans.empty())
+                    const bool is_paced =
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                        static_cast<bool>(job->pacing);
+#else
+                        false;
+#endif
+                    const auto block_granularity = (!is_paced && !block_spans.empty())
                         ? TimingGranularity::sentence
                         : TimingGranularity::block;
                     failure = "artifact_write_failed";

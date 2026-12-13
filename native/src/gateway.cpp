@@ -1,4 +1,5 @@
 #include "holos/gateway.hpp"
+#include "holos/recipe_identity.hpp"
 #include "holos/library_search.hpp"
 #include "holos/opds_catalog.hpp"
 #include "holos/recipe_identity.hpp"
@@ -268,10 +269,15 @@ std::optional<OwnerIdentity> authenticate_request(const Request& request, OwnerR
     return std::nullopt;
 }
 
-bool is_opds_path(std::string_view raw_path) {
+std::optional<std::string_view> strip_opds_base_path(std::string_view raw_path, std::string_view base_path) {
     const auto q = raw_path.find('?');
     const auto p = (q == std::string_view::npos) ? raw_path : raw_path.substr(0, q);
-    return p == "/v1/opds" || p.starts_with("/v1/opds/");
+    if (p == "/v1/opds" || p.starts_with("/v1/opds/")) return p;
+    if (!base_path.empty() && p.starts_with(base_path)) {
+        const auto rem = p.substr(base_path.size());
+        if (rem == "/v1/opds" || rem.starts_with("/v1/opds/")) return rem;
+    }
+    return std::nullopt;
 }
 
 std::optional<std::string> decode_base64_strict(std::string_view input) {
@@ -369,12 +375,13 @@ nlohmann::json annotation_record_to_json(const AnnotationRecord& rec) {
             {"chapterIndex", rec.locator.chapter_index},
             {"chapterId", rec.locator.chapter_id},
             {"chapterTitle", rec.locator.chapter_title},
+            {"fragment", rec.locator.fragment},
             {"blockId", rec.locator.block_id},
             {"utf16Start", rec.locator.utf16_start},
             {"utf16End", rec.locator.utf16_end},
             {"cfi", rec.locator.cfi},
             {"progression", rec.locator.progression},
-            {"anchorStatus", rec.locator.anchor_status == "unresolved" ? "unresolved" : "working"},
+            {"anchorStatus", effective_annotation_anchor_status(rec.locator)},
         }},
         {"quote", rec.quote},
         {"note", rec.note},
@@ -405,7 +412,7 @@ bool parse_book_record_json(const nlohmann::json& j, SearchBookRecord& out) {
     }
     if (j.contains("editionId")) {
         if (!j["editionId"].is_string()) return false;
-        out.edition_id = j["editionId"].get<std::string>();
+        out.edition_id = normalize_sha256_edition_id(j["editionId"].get<std::string>());
     }
     if (j.contains("title")) {
         if (!j["title"].is_string()) return false;
@@ -481,7 +488,7 @@ bool parse_annotation_record_json(const nlohmann::json& j, AnnotationRecord& out
     out.book_id = j["bookId"].get<std::string>();
     if (j.contains("editionId")) {
         if (!j["editionId"].is_string()) return false;
-        out.edition_id = j["editionId"].get<std::string>();
+        out.edition_id = normalize_sha256_edition_id(j["editionId"].get<std::string>());
     }
     if (j.contains("bookTitle")) {
         if (!j["bookTitle"].is_string()) return false;
@@ -516,6 +523,10 @@ bool parse_annotation_record_json(const nlohmann::json& j, AnnotationRecord& out
         if (lj.contains("chapterTitle")) {
             if (!lj["chapterTitle"].is_string()) return false;
             out.locator.chapter_title = lj["chapterTitle"].get<std::string>();
+        }
+        if (lj.contains("fragment")) {
+            if (!lj["fragment"].is_string()) return false;
+            out.locator.fragment = lj["fragment"].get<std::string>();
         }
         if (lj.contains("blockId")) {
             if (!lj["blockId"].is_number_integer()) return false;
@@ -697,14 +708,6 @@ bool requests_addons(const nlohmann::json& config) {
 }
 using EngineHandle=std::shared_ptr<Engine>;
 
-constexpr std::string_view adaptive_offline_transition_tag = "-vt135";
-
-std::string adaptive_offline_voice_recipe(std::string_view base_recipe) {
-    if (base_recipe.ends_with(adaptive_offline_transition_tag)) {
-        return std::string(base_recipe);
-    }
-    return std::string(base_recipe) + std::string(adaptive_offline_transition_tag);
-}
 
 // Tags adaptive offline voice profiles with the Save worker's 135 ms inter-voice
 // transition policy (#126) so fresh adaptive saves and Reader compatibility keys
@@ -1109,10 +1112,19 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
         auto eligible=private_voices.dry;
         eligible.insert(eligible.end(),private_voices.mixed.begin(),private_voices.mixed.end());
         engine=select_voice(object,catalog,mixed,eligible);
-    } else if (object.contains("recipe") ||
-        (object.contains("voice") &&
-         (!object["voice"].is_string() || object["voice"].get<std::string_view>()!=engine->voice()))) {
-        throw InvalidPayload{};
+    } else {
+        if (object.contains("voice") &&
+            (!object["voice"].is_string() || object["voice"].get<std::string_view>() != engine->voice()))
+            throw InvalidPayload{};
+        if (object.contains("recipe")) {
+            if (!object["recipe"].is_string()) throw InvalidPayload{};
+            const auto recipe = object["recipe"].get<std::string_view>();
+            if (recipe.empty() || recipe.size() > 128 ||
+                !std::all_of(recipe.begin(), recipe.end(),
+                             [](unsigned char c) { return c > 0x20 && c < 0x7f; }))
+                throw InvalidPayload{};
+            if (recipe != engine->recipe()) throw StaleRecipe{};
+        }
     }
     bool ogg_opus = false;
     if (object.contains("audioFormat")) {
@@ -1318,6 +1330,7 @@ struct GatewayState {
             return wire.error(400, "invalid_dictionary_request");
         }
 
+        dreq.owner_scope = caller.id;
         const auto resp = addons.dictionary_service->lookup(dreq);
         if (resp.status == "unsupported_language_pair") {
             return wire.json(422, Json{
@@ -1330,6 +1343,22 @@ struct GatewayState {
                 {"external_transfer", false},
                 {"privacy_policy", resp.privacy_policy},
             }.dump());
+        }
+        auto too_large_response = [&]() {
+            return wire.json(422, Json{
+                {"error", "dictionary_response_too_large"},
+                {"mode", resp.mode},
+                {"source_lang", resp.source_lang},
+                {"target_lang", resp.target_lang},
+                {"source_id", resp.source_id},
+                {"source_version", resp.source_version},
+                {"max_response_bytes", max_dictionary_response_bytes},
+                {"external_transfer", false},
+                {"privacy_policy", resp.privacy_policy},
+            }.dump());
+        };
+        if (resp.status == "response_too_large") {
+            return too_large_response();
         }
 
         Json entries = Json::array();
@@ -1349,7 +1378,7 @@ struct GatewayState {
                 {"license", e.license},
             });
         }
-        return wire.json(200, Json{
+        const std::string response_body = Json{
             {"mode", resp.mode},
             {"status", resp.status},
             {"query", resp.query},
@@ -1367,7 +1396,11 @@ struct GatewayState {
             {"returned_matches", resp.returned_matches},
             {"truncated", resp.truncated},
             {"entries", std::move(entries)},
-        }.dump());
+        }.dump();
+        if (response_body.size() > max_dictionary_response_bytes) {
+            return too_large_response();
+        }
+        return wire.json(200, response_body);
     }
 
     void sync_search_annotations(std::string_view owner_id, bool ignore_errors = false) {
@@ -1607,6 +1640,7 @@ struct GatewayState {
                         {"snippet", h.snippet},
                         {"score", h.score},
                     };
+                    if (!h.fragment.empty()) hj["fragment"] = h.fragment;
                     if (!h.anchor_status.empty()) hj["anchorStatus"] = h.anchor_status;
                     hits.push_back(std::move(hj));
                 }
@@ -1816,7 +1850,9 @@ struct GatewayState {
         if (!addons.opds_catalog) return wire.error(404, "not_found");
         if (request.method != "GET") return wire.error(404, "not_found");
         const auto qpos = request.path.find('?');
-        const auto path = (qpos == std::string_view::npos) ? request.path : request.path.substr(0, qpos);
+        const auto stripped = strip_opds_base_path(request.path, addons.opds_catalog->base_path());
+        if (!stripped) return wire.error(404, "not_found");
+        const auto path = *stripped;
         const auto query = (qpos == std::string_view::npos) ? std::string_view{} : request.path.substr(qpos + 1);
 
         if (path == "/v1/opds" || path == "/v1/opds/" || path == "/v1/opds/catalog.xml") {
@@ -2967,7 +3003,10 @@ struct GatewayState {
             // Backend is a fixed implementation label, not request metadata.
             return wire.json(200, nlohmann::json{{"status","ready"},{"backend",profiles->active()->live->backend()}}.dump());
         }
-        if (is_opds_path(request.path)) {
+        const std::string_view opds_bp = addons.opds_catalog
+            ? std::string_view(addons.opds_catalog->base_path())
+            : std::string_view{};
+        if (strip_opds_base_path(request.path, opds_bp).has_value()) {
             if (owners && !authenticate_opds(request, *owners)) {
                 if (!addons.opds_catalog)
                     return wire.error(401, "unauthorized", "WWW-Authenticate: Bearer\r\n");
@@ -3055,6 +3094,7 @@ struct GatewayState {
             const auto& catalogs = *active_gen->catalogs;
             const auto& adaptive_live = catalogs.adaptive_live;
             Json live_desc = describe(*active_live, true);
+            live_desc["recipePrecondition"] = true;
             Json result{{"apiVersion",1},{"maxTextCodePoints",max_text},{"live",std::move(live_desc)}};
             result["offline"]=nullptr;
             if (active_gen->offline) {
@@ -3063,12 +3103,17 @@ struct GatewayState {
                                              {"maxChapters",256},{"maxBlocksPerChapter",1024},{"maxSegmentsPerBlock",16}});
             }
             if (addons.opds_catalog) {
-                result["opds"] = {
+                const auto& bp = addons.opds_catalog->base_path();
+                Json opds_cap = {
                     {"version", 1},
-                    {"catalog", "/v1/opds/catalog.xml"},
+                    {"catalog", bp + "/v1/opds/catalog.xml"},
                     {"mediaType", "application/atom+xml;profile=opds-catalog;kind=acquisition"},
                     {"readOnly", true}
                 };
+                if (!bp.empty()) {
+                    opds_cap["basePath"] = bp;
+                }
+                result["opds"] = std::move(opds_cap);
             }
             if (addons.dictionary_service) {
                 Json sources = Json::array();
@@ -3284,8 +3329,38 @@ struct GatewayState {
             if (addons.paragraph_pacing)
                 result["emotionPacing"]={{"version",1},{"recipe",research::paragraph_pacing_recipe},
                     {"textMode",prepared_text_mode},{"scope","paragraph"},{"precision","int8"}};
-            if(addons.emotion && addons.emotion->local() && addons.emotion->available())
-                result["emotionPreparedBlock"]=research::emotion_descriptor(addons.emotion->live.recipe(),true);
+            if (addons.emotion && addons.emotion->local() && addons.emotion->available()) {
+                const auto& primary = research::experiment_voices[0];
+                const auto has_voice = [](const VoiceCatalog& cat, std::string_view id, std::string_view recipe) {
+                    return std::ranges::any_of(cat, [&](const EngineHandle& e) {
+                        return e && e->voice() == id && e->recipe() == recipe &&
+                               e->rate() == static_cast<int>(research::emotion_rate);
+                    });
+                };
+                bool compatible = active_live && active_live->voice() == primary.id &&
+                                  active_live->recipe() == primary.recipe &&
+                                  active_live->rate() == static_cast<int>(research::emotion_rate);
+                if (compatible && active_gen->offline) {
+                    compatible = active_gen->offline->voice() == primary.id &&
+                                 active_gen->offline->recipe() == primary.offline_recipe &&
+                                 active_gen->offline->rate() == static_cast<int>(research::emotion_rate);
+                }
+                if (compatible && !adaptive_live.empty()) {
+                    for (const auto& v : research::experiment_voices) {
+                        if (!has_voice(adaptive_live, v.id, v.recipe)) { compatible = false; break; }
+                    }
+                }
+                if (compatible && !catalogs.adaptive_offline.empty()) {
+                    for (const auto& v : research::experiment_voices) {
+                        if (!has_voice(catalogs.adaptive_offline, v.id, v.adaptive_offline_recipe)) {
+                            compatible = false;
+                            break;
+                        }
+                    }
+                }
+                if (compatible)
+                    result["emotionPreparedBlock"] = research::emotion_descriptor(addons.emotion->live.recipe(), true);
+            }
 #endif
             return wire.json(200,result.dump());
         }

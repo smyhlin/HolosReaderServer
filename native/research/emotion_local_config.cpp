@@ -79,7 +79,9 @@ bool string_has_https_terms_source(std::string_view raw) {
 LocalEmotionManifest open_local_emotion_manifest(const fs::path& file) {
     const auto j=strict_parse(small_read(fixed_file(file),8192));
     shape(j,{"schemaVersion","profile","source","graph","tokenizer","terms","resources"});
-    affirm(unsigned_field(j.at("schemaVersion"),1)==1 && j.at("profile")==local_emotion_profile,"emotion_local_manifest_version");
+    affirm(unsigned_field(j.at("schemaVersion"),1)==1 &&
+           (j.at("profile")==local_emotion_profile || j.at("profile")==local_emotion_profile_legacy),
+           "emotion_local_manifest_version");
     const auto& source=j.at("source");
     shape(source,{"repository","revision","licenseTag"});
     affirm(source.at("repository")==pinned_f16_source && source.at("revision")==pinned_f16_source_revision &&

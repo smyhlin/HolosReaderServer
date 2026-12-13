@@ -2433,6 +2433,204 @@ void run_s137_http_retry_after_expiry_contract() {
     status(Client(gw.port(), req("/v1/jobs/" + retried_id + "/chapters/1/chapter.wav")).rest(), 404);
 }
 
+void run_s173_mixed_holos_supertonic_timing_contract() {
+    struct MixedTimingEngine final : holos::Engine {
+        std::string voice_, recipe_, model_, gran_;
+        int rate_;
+        std::size_t frames_per_call_;
+        bool multi_span_;
+        MixedTimingEngine(std::string voice, std::string recipe, std::string model,
+                          int rate, std::string gran, std::size_t frames, bool multi_span = false)
+            : voice_(std::move(voice)), recipe_(std::move(recipe)), model_(std::move(model)),
+              gran_(std::move(gran)), rate_(rate), frames_per_call_(frames), multi_span_(multi_span) {}
+        std::string_view backend() const noexcept override { return "test-s173"; }
+        std::string_view model_id() const noexcept override { return model_; }
+        std::string_view voice() const noexcept override { return voice_; }
+        std::string_view recipe() const noexcept override { return recipe_; }
+        int rate() const noexcept override { return rate_; }
+        std::string_view offline_timing_granularity() const noexcept override { return gran_; }
+        bool supports_prepared_text() const noexcept override { return true; }
+        bool valid_prepared_text(std::string_view text) const override { return !text.empty(); }
+        holos::EngineResult synthesize(std::string_view text, float speed, holos::PcmSink& sink) override {
+            return synthesize_prepared(text, speed, sink);
+        }
+        holos::EngineResult synthesize_prepared(std::string_view text, float, holos::PcmSink& sink) override {
+            std::size_t u16 = 0;
+            for (std::size_t i = 0; i < text.size();) {
+                const unsigned char b = static_cast<unsigned char>(text[i]);
+                if (b < 0x80) { ++i; ++u16; }
+                else if ((b & 0xe0) == 0xc0) { i += 2; ++u16; }
+                else if ((b & 0xf0) == 0xe0) { i += 3; ++u16; }
+                else if ((b & 0xf8) == 0xf0) { i += 4; u16 += 2; }
+                else { ++i; ++u16; }
+            }
+            if (multi_span_ && u16 >= 4) {
+                const std::size_t half_f = frames_per_call_ / 2;
+                const std::size_t half_u = u16 / 2;
+                std::vector<std::int16_t> p1(half_f, 111);
+                std::vector<std::int16_t> p2(frames_per_call_ - half_f, 222);
+                if (!sink.send(p1)) return holos::EngineResult::cancelled;
+                if (gran_ == "sentence") sink.emit_span({0, half_u, 0, half_f});
+                if (!sink.send(p2)) return holos::EngineResult::cancelled;
+                if (gran_ == "sentence") sink.emit_span({half_u, u16, half_f, frames_per_call_});
+                return holos::EngineResult::completed;
+            }
+            std::vector<std::int16_t> pcm(frames_per_call_, 333);
+            if (!sink.send(pcm)) return holos::EngineResult::cancelled;
+            if (gran_ == "sentence") sink.emit_span({0, u16, 0, frames_per_call_});
+            return holos::EngineResult::completed;
+        }
+    };
+
+    auto holos24 = std::make_shared<MixedTimingEngine>(
+        "holos-uk", "holos-fp32-speaker84-r4", "holos-tts", 24000, "sentence", 2400); // 100ms -> 4800 @ 48kHz
+    auto st_block44 = std::make_shared<MixedTimingEngine>(
+        "supertonic-3-f1", "supertonic-3-f1-uk-5step-r2", "supertonic-3", 44100, "block", 4410); // 100ms -> 4800 @ 48kHz
+    auto st_sent44 = std::make_shared<MixedTimingEngine>(
+        "supertonic-3-f2", "supertonic-3-f2-uk-5step-prepared-r2", "supertonic-3", 44100, "sentence", 8820, true); // 200ms -> 9600 @ 48kHz
+
+    holos::AdaptiveEngines adaptive;
+    adaptive.live = {st_block44, st_sent44};
+    adaptive.offline = {st_block44, st_sent44};
+
+    holos::Gateway gw("127.0.0.1", 0, key, holos24, holos24, std::move(adaptive));
+    std::thread worker([&] { gw.serve(); });
+    struct StopGuard {
+        holos::Gateway& g;
+        std::thread& t;
+        ~StopGuard() { g.stop(); t.join(); }
+    } stop{gw, worker};
+
+    // Discover mixedVoiceCatalog (48 kHz) via x-holos-voice-catalog: mixed-pcm-v1
+    const std::string cap_req =
+        "GET /v1/capabilities HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + std::string(key) +
+        "\r\nx-holos-voice-catalog: mixed-pcm-v1\r\nConnection: close\r\n\r\n";
+    auto cap_resp = Client(gw.port(), cap_req).rest();
+    status(cap_resp, 200);
+    const auto caps = nlohmann::json::parse(json_body(cap_resp));
+    const auto& mixed = caps.at("mixedVoiceCatalog");
+    const std::string mixed_off_recipe = mixed.at("offlineRecipe").get<std::string>();
+    std::string r_holos, r_st_block, r_st_sent;
+    for (const auto& v : mixed.at("offline")) {
+        const auto vid = v.at("voice").get<std::string>();
+        const auto rec = v.at("recipe").get<std::string>();
+        if (vid == "holos-uk") r_holos = rec;
+        if (vid == "supertonic-3-f1") {
+            r_st_block = rec;
+            require(v.at("timing").at("granularity") == "block", "S173 block-only supertonic advertises block");
+        }
+        if (vid == "supertonic-3-f2") {
+            r_st_sent = rec;
+            require(v.at("timing").at("granularity") == "sentence", "S173 prepared supertonic advertises sentence");
+        }
+    }
+    require(!r_holos.empty() && !r_st_block.empty() && !r_st_sent.empty(), "S173 mixed offline voices discovered");
+
+    auto submit_and_fetch_timing = [&](const std::string& job_key, const nlohmann::json& body) {
+        const std::string payload = body.dump();
+        const std::string put_req =
+            "PUT /v1/jobs/" + job_key + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " +
+            std::string(key) + "\r\nContent-Type: application/json\r\nContent-Length: " +
+            std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
+        auto sub = Client(gw.port(), put_req).rest();
+        status(sub, 202);
+        for (int i = 0; i < 200; ++i) {
+            auto st = Client(gw.port(), req("/v1/jobs/" + job_key)).rest();
+            status(st, 200);
+            auto sj = nlohmann::json::parse(json_body(st));
+            if (sj.at("state") == "ready") break;
+            require(sj.at("state") != "failed", "S173 mixed job failed: " + sj.dump());
+            std::this_thread::sleep_for(10ms);
+        }
+        auto sidecar_resp = Client(gw.port(), req("/v1/jobs/" + job_key + "/chapters/1/chapter.wav.timing.v1.json")).rest();
+        status(sidecar_resp, 200);
+        const auto parsed = holos::parse_chapter_timing_json(json_body(sidecar_resp));
+        require(parsed.has_value(), "S173 timing sidecar parses cleanly");
+        return *parsed;
+    };
+
+    // Case A: Block 1 = [Holos(sentence, breakMs=250), Supertonic(block), Holos(sentence)];
+    //         Block 2 = [Supertonic(block)] prose-only control.
+    const auto timing_a = submit_and_fetch_timing("17300000000000000000000000000001", {
+        {"config", {
+            {"recipe", mixed_off_recipe},
+            {"speed", 1.0},
+            {"textMode", "reader-prepared-v1"},
+            {"adaptiveVoiceVersion", 1},
+            {"narrationControlsVersion", 1},
+            {"narrationControlsRecipe", "narration-controls-v1"}
+        }},
+        {"chapters", nlohmann::json::array({{
+            {"id", 1},
+            {"blocks", nlohmann::json::array({
+                {{"id", 10}, {"segments", nlohmann::json::array({
+                    {{"text", "Перше речення."}, {"voice", "holos-uk"}, {"recipe", r_holos}, {"narrationControl", {{"breakMs", 250}}}},
+                    {{"text", "Системне повідомлення."}, {"voice", "supertonic-3-f1"}, {"recipe", r_st_block}},
+                    {{"text", "Третє речення."}, {"voice", "holos-uk"}, {"recipe", r_holos}}
+                })}},
+                {{"id", 20}, {"segments", nlohmann::json::array({
+                    {{"text", "Лише блок."}, {"voice", "supertonic-3-f1"}, {"recipe", r_st_block}}
+                })}}
+            })}
+        }})}
+    });
+    require(timing_a.sample_rate == 48000, "S173 Case A sampleRate 48000");
+    require(timing_a.blocks.size() == 2, "S173 Case A has 2 blocks");
+
+    // Block 10: Holos spans preserved across block-only Supertonic without fabricating segment 1 spans.
+    const auto& b10 = timing_a.blocks[0];
+    require(b10.granularity == holos::TimingGranularity::sentence, "S173 block 10 preserves sentence granularity");
+    require(b10.spans.size() == 2, "S173 block 10 has exactly 2 verified Holos spans (no fabricated Supertonic span)");
+    // Seg 0 (Holos): [0, 4800) @ 48kHz, followed by breakMs=250 (12000 frames >= 135ms transition).
+    require(b10.spans[0].start_frame == 0 && b10.spans[0].end_frame == 4800, "S173 seg 0 Holos frames exact");
+    require(b10.spans[0].utf16_start == 0 && b10.spans[0].utf16_end == 14, "S173 seg 0 Holos UTF-16 exact");
+    // Seg 1 (block-only Supertonic): starts at 4800 + 12000 = 16800, 100ms resampled -> ~4800 frames, then 135ms (6480 frames) transition.
+    // Seg 2 (Holos): starts after seg 1 + 6480 transition gap, strictly monotonic in frames and UTF-16!
+    require(b10.spans[1].start_frame >= 16800 + 4700 + 6480, "S173 seg 2 Holos preserves break + Supertonic + 135ms transition");
+    require(b10.spans[1].end_frame == b10.spans[1].start_frame + 4800, "S173 seg 2 Holos duration exact");
+    require(b10.spans[1].utf16_start > b10.spans[0].utf16_end &&
+            b10.spans[1].utf16_end - b10.spans[1].utf16_start == 14,
+            "S173 seg 2 Holos authored UTF-16 range monotonic and exact");
+
+    // Block 20: prose-only block engine stays block granularity with 0 spans.
+    const auto& b20 = timing_a.blocks[1];
+    require(b20.granularity == holos::TimingGranularity::block && b20.spans.empty(),
+            "S173 prose-only block engine emits block granularity with 0 spans");
+
+    // Case B: [Holos(sentence), Prepared Supertonic(sentence, 2 spans @ 44.1 -> 48 kHz)]
+    const auto timing_b = submit_and_fetch_timing("17300000000000000000000000000002", {
+        {"config", {
+            {"recipe", mixed_off_recipe},
+            {"speed", 1.0},
+            {"textMode", "reader-prepared-v1"},
+            {"adaptiveVoiceVersion", 1}
+        }},
+        {"chapters", nlohmann::json::array({{
+            {"id", 1},
+            {"blocks", nlohmann::json::array({
+                {{"id", 30}, {"segments", nlohmann::json::array({
+                    {{"text", "Вступ."}, {"voice", "holos-uk"}, {"recipe", r_holos}},
+                    {{"text", "Перша фраза. Друга фраза."}, {"voice", "supertonic-3-f2"}, {"recipe", r_st_sent}}
+                })}}
+            })}
+        }})}
+    });
+    require(timing_b.blocks.size() == 1, "S173 Case B has 1 block");
+    const auto& b30 = timing_b.blocks[0];
+    require(b30.granularity == holos::TimingGranularity::sentence && b30.spans.size() == 3,
+            "S173 Case B preserves Holos + both 44.1->48kHz prepared Supertonic spans");
+    require(b30.spans[0].start_frame == 0 && b30.spans[0].end_frame == 4800, "S173 Case B Holos span exact");
+    // 135 ms @ 48 kHz = 6480 frames transition silence before Supertonic starts at 11280.
+    require(b30.spans[1].start_frame == 4800 + 6480, "S173 Case B Supertonic span 1 starts after 135ms transition");
+    require(b30.spans[1].end_frame > b30.spans[1].start_frame &&
+            b30.spans[2].start_frame >= b30.spans[1].end_frame &&
+            b30.spans[2].end_frame <= b30.speech_frames,
+            "S173 Case B Supertonic 44.1->48kHz spans monotonic and bounded");
+    require(b30.spans[0].utf16_end < b30.spans[1].utf16_start &&
+            b30.spans[1].utf16_end <= b30.spans[2].utf16_start,
+            "S173 Case B authored UTF-16 spans monotonic");
+}
+
 int main() {
     try {
         run_contract();
@@ -2450,6 +2648,7 @@ int main() {
         run_bounded_timing_sidecar_contract();
         run_adaptive_transition_recipe_contract();
         run_s137_http_retry_after_expiry_contract();
+        run_s173_mixed_holos_supertonic_timing_contract();
         std::cout << "Gateway socket contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

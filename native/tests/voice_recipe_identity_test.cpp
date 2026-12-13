@@ -527,6 +527,20 @@ int main() {
         test_distinct_runtimes_and_private_caps();
         test_private_precision_switch();
         test_gateway_voice_provider_and_cache_contract();
+        {
+            require(holos::adaptive_offline_transition_tag == "-vt135", "S166 transition tag is -vt135");
+            const auto r84 = holos::holos_preset_recipe(holos::HolosPreset::speaker84, "ort-cpu", false, false, false);
+            const auto r43 = holos::holos_preset_recipe(holos::HolosPreset::speaker43, "ort-cpu", false, false, false);
+            require(r84 == "holos-fp32-speaker84-r4", "S166 speaker84 live/offline recipe is r4");
+            require(r43 == "holos-fp32-speaker43-r4", "S166 speaker43 live/offline recipe is r4");
+            require(holos::adaptive_offline_voice_recipe(r84) == "holos-fp32-speaker84-r4-vt135",
+                    "S166 speaker84 adaptive offline recipe appends -vt135");
+            require(holos::adaptive_offline_voice_recipe(r43) == "holos-fp32-speaker43-r4-vt135",
+                    "S166 speaker43 adaptive offline recipe appends -vt135");
+            require(holos::adaptive_offline_voice_recipe("holos-fp32-speaker84-r4-vt135") ==
+                        "holos-fp32-speaker84-r4-vt135",
+                    "S166 adaptive_offline_voice_recipe is idempotent");
+        }
         std::cout << "Voice provider & recipe identity contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

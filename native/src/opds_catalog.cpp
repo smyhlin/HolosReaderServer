@@ -672,11 +672,22 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
     std::string epub2_cover_id;
     std::string unique_id_ref;
     std::vector<std::pair<std::string, std::string>> identifiers;
+    std::vector<std::pair<std::string, std::string>> titles;
+    std::vector<std::pair<std::string, std::string>> collections;
+    std::string calibre_series;
+    std::unordered_map<std::string, std::string> title_types;
+    std::unordered_map<std::string, std::string> collection_types;
+    auto parse_refines_id = [](std::string_view raw) -> std::string {
+        std::string_view t = trim_ws(raw);
+        if (!t.empty() && t.front() == '#') t.remove_prefix(1);
+        return std::string(trim_ws(t));
+    };
     for (const auto& el : scan_xml_elements(*opf_xml)) {
         if (el.name == "package" && unique_id_ref.empty()) {
             unique_id_ref = el.attrs.get("unique-identifier");
-        } else if (el.name == "title" && meta.title.empty() && !el.text.empty()) meta.title = el.text;
-        else if (el.name == "creator" && !el.text.empty()) {
+        } else if (el.name == "title" && !el.text.empty()) {
+            titles.emplace_back(trim_ws(el.attrs.get("id")), el.text);
+        } else if (el.name == "creator" && !el.text.empty()) {
             if (meta.authors.size() < 16) meta.authors.push_back(el.text);
         } else if (el.name == "language" && meta.language.empty() && !el.text.empty()) meta.language = el.text;
         else if (el.name == "identifier" && !el.text.empty()) {
@@ -694,12 +705,58 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
             const auto name = to_lower_ascii(el.attrs.get("name"));
             const auto prop = to_lower_ascii(el.attrs.get("property"));
             if (name == "cover" && epub2_cover_id.empty()) epub2_cover_id = el.attrs.get("content");
-            else if (name == "calibre:series" && meta.series.empty()) meta.series = el.attrs.get("content");
-            else if (prop == "belongs-to-collection" && meta.series.empty() && !el.text.empty()) meta.series = el.text;
+            else if (name == "calibre:series" && calibre_series.empty()) {
+                calibre_series = trim_ws(el.attrs.get("content"));
+            } else if (prop == "belongs-to-collection" && !el.text.empty()) {
+                collections.emplace_back(trim_ws(el.attrs.get("id")), el.text);
+            } else if (prop == "title-type" && !el.text.empty()) {
+                const std::string target_id = parse_refines_id(el.attrs.get("refines"));
+                if (!target_id.empty()) {
+                    title_types.emplace(target_id, to_lower_ascii(trim_ws(el.text)));
+                }
+            } else if (prop == "collection-type" && !el.text.empty()) {
+                const std::string target_id = parse_refines_id(el.attrs.get("refines"));
+                if (!target_id.empty()) {
+                    collection_types.emplace(target_id, to_lower_ascii(trim_ws(el.text)));
+                }
+            }
         } else if (el.name == "item") {
             ManifestItem item{el.attrs.get("id"), el.attrs.get("href"), el.attrs.get("media-type"), el.attrs.get("properties")};
             if (!item.href.empty()) manifest.push_back(std::move(item));
         }
+    }
+    // S164: Select dc:title refined as title-type=main (order-independent), falling back to first dc:title.
+    for (const auto& [id_attr, text] : titles) {
+        if (!id_attr.empty()) {
+            if (auto it = title_types.find(id_attr); it != title_types.end() && it->second == "main") {
+                meta.title = text;
+                break;
+            }
+        }
+    }
+    if (meta.title.empty() && !titles.empty()) {
+        meta.title = titles.front().second;
+    }
+    // S164: Select belongs-to-collection refined as collection-type=series (order-independent),
+    // falling back to first unrefined belongs-to-collection (never collection-type=set), then calibre:series.
+    for (const auto& [id_attr, text] : collections) {
+        if (!id_attr.empty()) {
+            if (auto it = collection_types.find(id_attr); it != collection_types.end() && it->second == "series") {
+                meta.series = text;
+                break;
+            }
+        }
+    }
+    if (meta.series.empty()) {
+        for (const auto& [id_attr, text] : collections) {
+            if (id_attr.empty() || collection_types.find(id_attr) == collection_types.end()) {
+                meta.series = text;
+                break;
+            }
+        }
+    }
+    if (meta.series.empty() && !calibre_series.empty()) {
+        meta.series = calibre_series;
     }
     // S85: Select dc:identifier matching package unique-identifier, falling back to first non-empty identifier.
     if (!unique_id_ref.empty()) {

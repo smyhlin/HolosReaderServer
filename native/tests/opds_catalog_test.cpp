@@ -1145,6 +1145,100 @@ int main() {
                 "#158 acquisition sha256 link preserved");
     }
 
+    // S164: Order-independent EPUB 3 refines for title-type=main and collection-type=series (excluding set).
+    {
+        const auto s164_dir = temp_root / "s164_epub3_refines";
+        std::filesystem::create_directories(s164_dir);
+        const std::string container =
+            R"(<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>)";
+        auto write_s164_epub = [&](const std::string& filename, const std::string& metadata_inner) {
+            const std::string opf =
+                R"(<?xml version="1.0" encoding="UTF-8"?>)"
+                R"(<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="3.0">)"
+                R"(<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">)" + metadata_inner +
+                R"(</metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>)";
+            const std::string epub = make_zip({
+                {"mimetype", "application/epub+zip", false},
+                {"META-INF/container.xml", container, true},
+                {"OEBPS/content.opf", opf, true},
+                {"OEBPS/ch1.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>hi</p></body></html>", true},
+            });
+            write_bytes(s164_dir / filename, epub);
+        };
+
+        // 1. Subtitle before main title; set before series (refines after targets).
+        write_s164_epub("01_refines_after.epub",
+            "<dc:identifier id=\"uid\">urn:s164:1</dc:identifier>"
+            "<dc:title id=\"t1\">Northern Nights</dc:title>"
+            "<meta refines=\"#t1\" property=\"title-type\">subtitle</meta>"
+            "<dc:title id=\"t2\">The Glass Sea</dc:title>"
+            "<meta refines=\"#t2\" property=\"title-type\">main</meta>"
+            "<meta id=\"c1\" property=\"belongs-to-collection\">Blue Editions</meta>"
+            "<meta refines=\"#c1\" property=\"collection-type\">set</meta>"
+            "<meta id=\"c2\" property=\"belongs-to-collection\">Tide Cycle</meta>"
+            "<meta refines=\"#c2\" property=\"collection-type\">series</meta>");
+
+        // 2. Refines BEFORE their targets (order-independent).
+        write_s164_epub("02_refines_before.epub",
+            "<dc:identifier id=\"uid\">urn:s164:2</dc:identifier>"
+            "<meta refines=\"#t_main\" property=\"title-type\">main</meta>"
+            "<meta refines=\"#t_sub\" property=\"title-type\">subtitle</meta>"
+            "<meta refines=\"#c_set\" property=\"collection-type\">set</meta>"
+            "<meta refines=\"#c_ser\" property=\"collection-type\">series</meta>"
+            "<dc:title id=\"t_sub\">A Prologue</dc:title>"
+            "<dc:title id=\"t_main\">Starlight Harbor</dc:title>"
+            "<meta id=\"c_set\" property=\"belongs-to-collection\">Collector Box</meta>"
+            "<meta id=\"c_ser\" property=\"belongs-to-collection\">Harbor Chronicles</meta>");
+
+        // 3. Only collection-type=set -> series must be omitted (not Blue Box).
+        write_s164_epub("03_set_only.epub",
+            "<dc:identifier id=\"uid\">urn:s164:3</dc:identifier>"
+            "<dc:title id=\"t1\">Standalone Novel</dc:title>"
+            "<meta id=\"c1\" property=\"belongs-to-collection\">Blue Box</meta>"
+            "<meta refines=\"#c1\" property=\"collection-type\">set</meta>");
+
+        // 4. Dangling refines -> fallback to first dc:title and first unrefined collection.
+        write_s164_epub("04_dangling_fallback.epub",
+            "<dc:identifier id=\"uid\">urn:s164:4</dc:identifier>"
+            "<meta refines=\"#missing_t\" property=\"title-type\">main</meta>"
+            "<meta refines=\"#missing_c\" property=\"collection-type\">series</meta>"
+            "<dc:title id=\"t1\">Fallback Main</dc:title>"
+            "<dc:title id=\"t2\">Second Title</dc:title>"
+            "<meta id=\"c1\" property=\"belongs-to-collection\">Unrefined Saga</meta>");
+
+        // 5. EPUB 2 / Calibre series control.
+        write_s164_epub("05_calibre.epub",
+            "<dc:identifier id=\"uid\">urn:s164:5</dc:identifier>"
+            "<dc:title>Classic Book</dc:title>"
+            "<meta name=\"calibre:series\" content=\"Calibre Trilogy\"/>");
+
+        holos::OpdsCatalog s164_cat(s164_dir);
+        const std::string xml = s164_cat.render_feed(1, 20);
+        require(xml.find("<title>The Glass Sea</title>") != std::string::npos,
+                "#164 selected title-type=main over earlier subtitle");
+        require(xml.find("<title>Northern Nights</title>") == std::string::npos,
+                "#164 did not select subtitle as main title");
+        require(xml.find("<dc:isPartOf>Tide Cycle</dc:isPartOf>") != std::string::npos,
+                "#164 selected collection-type=series over earlier set");
+        require(xml.find("Blue Editions") == std::string::npos,
+                "#164 did not emit collection-type=set as series");
+        require(xml.find("<title>Starlight Harbor</title>") != std::string::npos,
+                "#164 order-independent refines before title worked");
+        require(xml.find("<dc:isPartOf>Harbor Chronicles</dc:isPartOf>") != std::string::npos,
+                "#164 order-independent refines before collection worked");
+        require(xml.find("Collector Box") == std::string::npos,
+                "#164 order-independent set excluded");
+        require(xml.find("<title>Standalone Novel</title>") != std::string::npos &&
+                xml.find("Blue Box") == std::string::npos,
+                "#164 set-only collection omitted");
+        require(xml.find("<title>Fallback Main</title>") != std::string::npos &&
+                xml.find("<dc:isPartOf>Unrefined Saga</dc:isPartOf>") != std::string::npos,
+                "#164 dangling refines fell back cleanly");
+        require(xml.find("<title>Classic Book</title>") != std::string::npos &&
+                xml.find("<dc:isPartOf>Calibre Trilogy</dc:isPartOf>") != std::string::npos,
+                "#164 calibre:series control preserved");
+    }
+
     std::cout << "opds_catalog_contract: PASS\n";
     return 0;
 }

@@ -245,6 +245,9 @@ public:
     std::string_view voice() const noexcept override { return voice_; }
     std::string_view recipe() const noexcept override { return recipe_; }
     int rate() const noexcept override { return 44100; }
+    std::string_view offline_timing_granularity() const noexcept override {
+        return prepared_ ? "sentence" : "block";
+    }
     bool supports_prepared_text() const noexcept override { return prepared_; }
     bool valid_prepared_text(std::string_view text) const override {
         return !frontend::has_literal_digits(text);
@@ -257,12 +260,22 @@ public:
         // smaller window to stay within the model's duration and memory budget.
         const auto limit=static_cast<std::size_t>(std::clamp(180.f*speed,90.f,240.f));
         const auto spans=frontend::plan_speech_spans(text,limit,true);
+        std::uint64_t rendered_frames=0;
+        PcmSink counted([&]{ return sink.cancelled(); }, [&](std::span<const std::int16_t> pcm) {
+            if (!sink.send(pcm)) return false;
+            rendered_frames += pcm.size();
+            return true;
+        });
         bool emitted=false;
         for (std::size_t i=0; i<spans.size(); ++i) {
             if (sink.cancelled()) return EngineResult::cancelled;
             const bool terminal = (i + 1 == spans.size()) || (spans[i + 1].break_before == frontend::SpanBreak::Sentence);
-            const auto result=model_->render(spans[i].text,speed,sink,duration_,style_,terminal,false);
+            const std::uint64_t span_start = rendered_frames;
+            const auto result=model_->render(spans[i].text,speed,counted,duration_,style_,terminal,false);
             if (result!=EngineResult::completed) return result;
+            if (rendered_frames > span_start && spans[i].utf16_end > spans[i].utf16_start) {
+                sink.emit_span({spans[i].utf16_start, spans[i].utf16_end, span_start, rendered_frames});
+            }
             emitted=true;
         }
         return emitted ? EngineResult::completed : EngineResult::failed;

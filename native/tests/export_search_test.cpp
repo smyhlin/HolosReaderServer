@@ -2146,6 +2146,146 @@ void test_s162_sha256_edition_id_case_insensitive_matching() {
     std::cout << "[PASS] test_s162_sha256_edition_id_case_insensitive_matching\n";
 }
 
+void test_s155_synced_annotations_stay_out_of_different_edition() {
+    TempDir tmp("s155");
+    const std::string sha_a(64, 'a');
+    const std::string sha_b(64, 'b');
+
+    auto check_book_scoped_empty = [](const auto& request, const std::string& bid) {
+        assert(request("GET", "/v1/annotations?bookId=" + bid)["annotations"].empty());
+        assert(request("GET", "/v1/annotations/export?format=json&includeUnresolved=true&bookId=" + bid)["annotations"].empty());
+        assert(request("POST", "/v1/search/query", Json{
+            {"query", "synced"}, {"scope", "annotations"}, {"bookId", bid}
+        }.dump())["hits"].empty());
+    };
+
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        // 1. Index Edition A under SHA-shaped book ID /{A}.
+        request("PUT", "/v1/search/books/" + sha_a, Json{
+            {"editionId", sha_a},
+            {"title", "Edition A"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 2}, {"text", "A passage."}}})}}})}
+        }.dump());
+
+        // Also index Edition B under an opaque book ID matching Reader locatorJson.pub BEFORE push.
+        request("PUT", "/v1/search/books/opaque-pub-1", Json{
+            {"editionId", sha_b},
+            {"title", "Edition B Opaque"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 2}, {"text", "B passage."}}})}}})}
+        }.dump());
+
+        // 2. Push two Reader annotations for Edition A:
+        //    - ann-plain (no locatorJson.pub, falls back to SHA-shaped book ID A)
+        //    - ann-pub (locatorJson.pub == "opaque-pub-1", which currently holds Edition B)
+        const std::string locator_pub = Json{
+            {"v", 1}, {"pub", "opaque-pub-1"}, {"sha", sha_a}, {"href", "ch1.xhtml"}, {"si", 0}, {"bi", 2}
+        }.dump();
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "peer"},
+            {"deviceLabel", "Peer"},
+            {"events", Json::array({
+                {
+                    {"eventId", "note-plain"},
+                    {"entityType", "annotation"},
+                    {"syncId", "ann-plain"},
+                    {"bookSha256", sha_a},
+                    {"editionGroupId", "work:книга том|автор"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"clientUpdatedAtMs", 1733911200000LL},
+                    {"payload", {
+                        {"kind", "note"},
+                        {"colorHex", "#FDE047"},
+                        {"noteText", "A synced note plain."},
+                        {"quote", "Quote A"},
+                        {"spineIndex", 0},
+                        {"blockIndex", 2},
+                        {"startOffset", 0},
+                        {"endOffset", 5},
+                    }},
+                },
+                {
+                    {"eventId", "note-pub"},
+                    {"entityType", "annotation"},
+                    {"syncId", "ann-pub"},
+                    {"bookSha256", sha_a},
+                    {"editionGroupId", "work:книга том|автор"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"clientUpdatedAtMs", 1733911200001LL},
+                    {"payload", {
+                        {"kind", "note"},
+                        {"colorHex", "#FDE047"},
+                        {"noteText", "A synced note pub."},
+                        {"quote", "Quote Pub"},
+                        {"spineIndex", 0},
+                        {"blockIndex", 2},
+                        {"startOffset", 0},
+                        {"endOffset", 5},
+                        {"locatorJson", locator_pub},
+                    }},
+                },
+            })}
+        }.dump());
+
+        // 3. Replace /{A} with Edition B!
+        request("PUT", "/v1/search/books/" + sha_a, Json{
+            {"editionId", sha_b},
+            {"title", "Edition B"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 2}, {"text", "B passage."}}})}}})}
+        }.dump());
+
+        // Neither /{A} nor /opaque-pub-1 (both serving Edition B) may include Edition A's notes.
+        check_book_scoped_empty(request, sha_a);
+        check_book_scoped_empty(request, "opaque-pub-1");
+
+        // Unfiltered and editionId=A views still preserve both notes without Edition B's title!
+        const auto ed_a = request("GET", "/v1/annotations?editionId=" + sha_a);
+        assert(ed_a["annotations"].size() == 2);
+        for (const auto& a : ed_a["annotations"]) {
+            assert(a["editionId"] == sha_a);
+            assert(a["bookTitle"] != "Edition B" && a["bookTitle"] != "Edition B Opaque");
+        }
+    });
+
+    // 4. Reopen store (restart) and verify exclusion and preservation still hold,
+    //    then index exact Edition A under a different book ID and verify exact relink!
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        check_book_scoped_empty(request, sha_a);
+        check_book_scoped_empty(request, "opaque-pub-1");
+
+        const auto ed_a = request("GET", "/v1/annotations?editionId=" + sha_a);
+        assert(ed_a["annotations"].size() == 2);
+
+        request("PUT", "/v1/search/books/relinked-a", Json{
+            {"editionId", sha_a},
+            {"title", "Edition A Relinked"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 2}, {"text", "A passage."}}})}}})}
+        }.dump());
+
+        const auto relinked_list = request("GET", "/v1/annotations?bookId=relinked-a");
+        assert(relinked_list["annotations"].size() == 2);
+        for (const auto& a : relinked_list["annotations"]) {
+            assert(a["bookId"] == "relinked-a");
+            assert(a["editionId"] == sha_a);
+            assert(a["bookTitle"] == "Edition A Relinked");
+        }
+        const auto relinked_search = request("POST", "/v1/search/query", Json{
+            {"query", "synced"}, {"scope", "annotations"}, {"bookId", "relinked-a"}
+        }.dump());
+        assert(relinked_search["hits"].size() == 2);
+        const auto relinked_export = request(
+            "GET", "/v1/annotations/export?format=json&includeUnresolved=true&bookId=relinked-a");
+        assert(relinked_export["annotations"].size() == 2);
+
+        // Book IDs serving Edition B still exclude Edition A's notes.
+        check_book_scoped_empty(request, sha_a);
+        check_book_scoped_empty(request, "opaque-pub-1");
+    });
+
+    std::cout << "[PASS] test_s155_synced_annotations_stay_out_of_different_edition\n";
+}
+
 } // namespace
 
 int main() {
@@ -2166,6 +2306,7 @@ int main() {
     test_s161_indic_spacing_marks_in_search_tokens();
     test_s170_japanese_kana_voicing_preserved_in_search();
     test_s162_sha256_edition_id_case_insensitive_matching();
+    test_s155_synced_annotations_stay_out_of_different_edition();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

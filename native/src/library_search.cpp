@@ -770,9 +770,28 @@ struct OwnerPartition {
             for (const auto& [_, book] : books) by_edition.try_emplace(book.edition_id, &book);
         }
         const auto& edition = row.record.edition_id;
+        if (edition.empty()) return nullptr;
         if (const auto it = by_edition.find(edition); it != by_edition.end()) return it->second;
-        const auto it = books.find(edition);
-        return it == books.end() ? nullptr : &it->second;
+        return nullptr;
+    }
+
+    bool matches_book_filter(
+        const StoredAnnotation& row,
+        const SearchBookRecord* matched_book,
+        std::string_view filter_book_id) const {
+        if (filter_book_id.empty()) return true;
+        if (matched_book) return matched_book->book_id == filter_book_id;
+        if (row.record.book_id != filter_book_id) return false;
+        if (row.source == AnnotationSource::sync) {
+            // Do not attach a synced annotation to an indexed book that currently serves a
+            // different edition under the same book ID (#155).
+            if (const auto bit = books.find(std::string(filter_book_id)); bit != books.end()) {
+                if (!row.record.edition_id.empty() && bit->second.edition_id != row.record.edition_id) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     // Book inverted index (separate from annotations per #29)
@@ -1503,19 +1522,28 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
         if (!item.deleted || rec.book_id.empty()) {
             // Persist the fallback independently of exact edition matches, which
             // can appear or disappear without another Reader event.
+            const std::string norm_item_sha = normalize_sha256_edition_id(item.book_sha256);
+            const std::string known_sha = !norm_item_sha.empty()
+                ? norm_item_sha
+                : (is_sha256_hex(loc_sha) ? loc_sha : std::string{});
+            auto edition_compatible = [&](const SearchBookRecord& candidate) {
+                return known_sha.empty() || candidate.edition_id == known_sha;
+            };
+
             const SearchBookRecord* matched_book = nullptr;
             if (!pub_id.empty()) {
-                if (const auto bit = part.books.find(pub_id); bit != part.books.end()) {
+                if (const auto bit = part.books.find(pub_id);
+                    bit != part.books.end() && edition_compatible(bit->second)) {
                     matched_book = &bit->second;
                 }
             }
             if (!matched_book && !item.edition_group_id.empty()) {
-                if (const auto bit = part.books.find(item.edition_group_id); bit != part.books.end()) {
+                if (const auto bit = part.books.find(item.edition_group_id);
+                    bit != part.books.end() && edition_compatible(bit->second)) {
                     matched_book = &bit->second;
                 }
             }
 
-            const std::string norm_item_sha = normalize_sha256_edition_id(item.book_sha256);
             if (matched_book) {
                 rec.book_id = matched_book->book_id;
                 rec.edition_id = !norm_item_sha.empty()
@@ -1617,7 +1645,7 @@ std::vector<AnnotationRecord> LibrarySearchStore::list_annotations(
         if (!norm_edition_filter.empty() &&
             normalize_sha256_edition_id(rec.edition_id) != norm_edition_filter) continue;
         const auto* book = part.synced_book(row);
-        if (!book_id.empty() && (book ? book->book_id : rec.book_id) != book_id) continue;
+        if (!part.matches_book_filter(row, book, book_id)) continue;
         auto& result = out.emplace_back(rec);
         if (book) {
             result.book_id = book->book_id;
@@ -1800,8 +1828,8 @@ SearchQueryResponse LibrarySearchStore::search(
                     if (!request.edition_id.empty() &&
                         normalize_sha256_edition_id(rec.edition_id) != normalize_sha256_edition_id(request.edition_id)) continue;
                     const auto* book = part.synced_book(row);
+                    if (!part.matches_book_filter(row, book, request.book_id)) continue;
                     const auto& book_id = book ? book->book_id : rec.book_id;
-                    if (!request.book_id.empty() && book_id != request.book_id) continue;
 
                     const auto match = locate_match_in_spans(doc.spans, q_spans, request.accent_insensitive);
                     if (!match.exact_matched) continue;

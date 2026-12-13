@@ -653,8 +653,103 @@ struct BookMetadata {
     std::vector<CoverCandidateInfo> cover_candidates;
 };
 
+// S174: Decode UTF-16LE/BE (BOM-prefixed or BOM-less XML starting with '<') and UTF-8 BOM
+// into validated, size-bounded UTF-8 before byte-oriented XML scanning.
+std::optional<std::string> decode_xml_to_utf8(std::string_view raw, std::size_t max_decoded_bytes) {
+    if (raw.empty()) return std::string{};
+    const auto b0 = static_cast<unsigned char>(raw[0]);
+    if (raw.size() >= 3 && b0 == 0xEF &&
+        static_cast<unsigned char>(raw[1]) == 0xBB &&
+        static_cast<unsigned char>(raw[2]) == 0xBF) {
+        return std::string(raw.substr(3));
+    }
+    bool is_utf16 = false;
+    bool little_endian = true;
+    std::size_t offset = 0;
+    if (raw.size() >= 2) {
+        const auto b1 = static_cast<unsigned char>(raw[1]);
+        if (b0 == 0xFF && b1 == 0xFE) {
+            is_utf16 = true;
+            little_endian = true;
+            offset = 2;
+        } else if (b0 == 0xFE && b1 == 0xFF) {
+            is_utf16 = true;
+            little_endian = false;
+            offset = 2;
+        } else if (b0 == '<' && b1 == 0x00) {
+            is_utf16 = true;
+            little_endian = true;
+            offset = 0;
+        } else if (b0 == 0x00 && b1 == '<') {
+            is_utf16 = true;
+            little_endian = false;
+            offset = 0;
+        }
+    }
+    if (!is_utf16) {
+        return std::string(raw);
+    }
+    const std::size_t payload_bytes = raw.size() - offset;
+    if ((payload_bytes & 1u) != 0) {
+        return std::nullopt; // Truncated UTF-16 byte stream
+    }
+    std::string out;
+    out.reserve(std::min<std::size_t>(payload_bytes, max_decoded_bytes));
+    auto read_u16 = [&](std::size_t pos) -> std::uint16_t {
+        const auto c0 = static_cast<unsigned char>(raw[pos]);
+        const auto c1 = static_cast<unsigned char>(raw[pos + 1]);
+        return little_endian
+            ? static_cast<std::uint16_t>(c0 | (c1 << 8))
+            : static_cast<std::uint16_t>((c0 << 8) | c1);
+    };
+    auto append_utf8 = [&](std::uint32_t cp) -> bool {
+        if (cp <= 0x7Fu) {
+            if (out.size() + 1 > max_decoded_bytes) return false;
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FFu) {
+            if (out.size() + 2 > max_decoded_bytes) return false;
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            if (out.size() + 3 > max_decoded_bytes) return false;
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0x10FFFFu) {
+            if (out.size() + 4 > max_decoded_bytes) return false;
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            return false;
+        }
+        return true;
+    };
+    for (std::size_t pos = offset; pos < raw.size(); pos += 2) {
+        const std::uint16_t u1 = read_u16(pos);
+        if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+            if (pos + 2 >= raw.size()) return std::nullopt; // Truncated surrogate pair
+            const std::uint16_t u2 = read_u16(pos + 2);
+            if (u2 < 0xDC00u || u2 > 0xDFFFu) return std::nullopt; // Invalid low surrogate
+            pos += 2;
+            const std::uint32_t cp = 0x10000u +
+                ((static_cast<std::uint32_t>(u1 - 0xD800u) << 10) |
+                 static_cast<std::uint32_t>(u2 - 0xDC00u));
+            if (!append_utf8(cp)) return std::nullopt;
+        } else if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
+            return std::nullopt; // Unpaired low surrogate
+        } else {
+            if (!append_utf8(u1)) return std::nullopt;
+        }
+    }
+    return out;
+}
+
 void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
-    const auto container_xml = zip.read_entry("META-INF/container.xml", OpdsCatalog::kMaxXmlBytes);
+    const auto container_raw = zip.read_entry("META-INF/container.xml", OpdsCatalog::kMaxXmlBytes);
+    if (!container_raw) return;
+    const auto container_xml = decode_xml_to_utf8(*container_raw, OpdsCatalog::kMaxXmlBytes);
     if (!container_xml) return;
     std::string opf_rel;
     for (const auto& el : scan_xml_elements(*container_xml)) {
@@ -665,7 +760,9 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
     }
     const auto opf_zip_path = normalize_zip_path({}, opf_rel);
     if (!opf_zip_path) return;
-    const auto opf_xml = zip.read_entry(*opf_zip_path, OpdsCatalog::kMaxXmlBytes);
+    const auto opf_raw = zip.read_entry(*opf_zip_path, OpdsCatalog::kMaxXmlBytes);
+    if (!opf_raw) return;
+    const auto opf_xml = decode_xml_to_utf8(*opf_raw, OpdsCatalog::kMaxXmlBytes);
     if (!opf_xml) return;
     struct ManifestItem { std::string id, href, media_type, properties; };
     std::vector<ManifestItem> manifest;

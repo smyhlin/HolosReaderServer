@@ -1423,6 +1423,123 @@ int main() {
         }
     }
 
+    // S174: UTF-16LE/BE OPF and container.xml decode cleanly to UTF-8 with supplementary chars and graceful truncation fallback.
+    {
+        auto encode_utf16 = [](std::string_view utf8, bool little_endian, bool with_bom) -> std::string {
+            std::string out;
+            if (with_bom) {
+                out.push_back(static_cast<char>(little_endian ? 0xFF : 0xFE));
+                out.push_back(static_cast<char>(little_endian ? 0xFE : 0xFF));
+            }
+            auto emit_u16 = [&](std::uint16_t u) {
+                if (little_endian) {
+                    out.push_back(static_cast<char>(u & 0xFFu));
+                    out.push_back(static_cast<char>((u >> 8) & 0xFFu));
+                } else {
+                    out.push_back(static_cast<char>((u >> 8) & 0xFFu));
+                    out.push_back(static_cast<char>(u & 0xFFu));
+                }
+            };
+            std::size_t i = 0;
+            while (i < utf8.size()) {
+                std::uint32_t cp = 0;
+                const auto c0 = static_cast<unsigned char>(utf8[i]);
+                if (c0 < 0x80u) { cp = c0; i += 1; }
+                else if ((c0 & 0xE0u) == 0xC0u) {
+                    cp = ((c0 & 0x1Fu) << 6) | (static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu);
+                    i += 2;
+                } else if ((c0 & 0xF0u) == 0xE0u) {
+                    cp = ((c0 & 0x0Fu) << 12) |
+                         ((static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu) << 6) |
+                         (static_cast<unsigned char>(utf8[i + 2]) & 0x3Fu);
+                    i += 3;
+                } else {
+                    cp = ((c0 & 0x07u) << 18) |
+                         ((static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu) << 12) |
+                         ((static_cast<unsigned char>(utf8[i + 2]) & 0x3Fu) << 6) |
+                         (static_cast<unsigned char>(utf8[i + 3]) & 0x3Fu);
+                    i += 4;
+                }
+                if (cp <= 0xFFFFu) {
+                    emit_u16(static_cast<std::uint16_t>(cp));
+                } else {
+                    cp -= 0x10000u;
+                    emit_u16(static_cast<std::uint16_t>(0xD800u + (cp >> 10)));
+                    emit_u16(static_cast<std::uint16_t>(0xDC00u + (cp & 0x3FFu)));
+                }
+            }
+            return out;
+        };
+
+        const std::string container_utf8 =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            "<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+            "<rootfiles><rootfile full-path=\"book.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles>"
+            "</container>";
+        const std::string opf_utf8 =
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>"
+            "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\">"
+            "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+            "<dc:title>Київські історії \xF0\x9D\x84\x9E</dc:title>"
+            "<dc:creator>Леся Українка</dc:creator>"
+            "<dc:language>uk</dc:language>"
+            "<dc:identifier>urn:holos:s174</dc:identifier>"
+            "</metadata><manifest>"
+            "<item id=\"c1\" href=\"ch1.xhtml\" media-type=\"application/xhtml+xml\"/>"
+            "<item id=\"cov\" href=\"cover.png\" media-type=\"image/png\" properties=\"cover-image\"/>"
+            "</manifest><spine><itemref idref=\"c1\"/></spine></package>";
+
+        auto make_utf16_case = [&](const std::string& container_bytes, const std::string& opf_bytes) {
+            return make_zip({
+                {"mimetype", "application/epub+zip", false},
+                {"META-INF/container.xml", container_bytes, true},
+                {"book.opf", opf_bytes, true},
+                {"cover.png", png_bytes, true},
+                {"ch1.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Текст</p></body></html>", true},
+            });
+        };
+
+        const std::filesystem::path s174_dir = temp_root / "s174_utf16";
+        const std::vector<std::pair<std::string, std::string>> cases = {
+            {"utf8", make_utf16_case(container_utf8, opf_utf8)},
+            {"utf16le_opf", make_utf16_case(container_utf8, encode_utf16(opf_utf8, true, true))},
+            {"utf16be_opf", make_utf16_case(container_utf8, encode_utf16(opf_utf8, false, true))},
+            {"utf16le_container", make_utf16_case(encode_utf16(container_utf8, true, true), opf_utf8)},
+        };
+        for (const auto& [name, epub_bytes] : cases) {
+            const auto d = s174_dir / name;
+            write_bytes(d / "001.epub", epub_bytes);
+            const std::string expected_sha = sha256_hex(epub_bytes);
+            holos::OpdsCatalog cat(d);
+            const std::string body = cat.render_feed(1, 50);
+            require(body.find("<title>Київські історії \xF0\x9D\x84\x9E</title>") != std::string::npos,
+                    "#174 " + name + " preserves title + supplementary char");
+            require(body.find("<name>Леся Українка</name>") != std::string::npos,
+                    "#174 " + name + " preserves author");
+            require(body.find("<dc:language>uk</dc:language>") != std::string::npos,
+                    "#174 " + name + " preserves language");
+            require(body.find("urn:holos:s174") != std::string::npos,
+                    "#174 " + name + " preserves identifier");
+            require(body.find("rel=\"http://opds-spec.org/image\"") != std::string::npos,
+                    "#174 " + name + " preserves cover link");
+            require(body.find("?sha256=" + expected_sha) != std::string::npos,
+                    "#174 " + name + " preserves original-file sha256");
+        }
+
+        // Truncated UTF-16 OPF (odd byte count) falls back gracefully to filename "001".
+        {
+            std::string trunc = encode_utf16(opf_utf8, true, true);
+            trunc.pop_back();
+            const auto d = s174_dir / "truncated";
+            const auto epub_bytes = make_utf16_case(container_utf8, trunc);
+            write_bytes(d / "001.epub", epub_bytes);
+            holos::OpdsCatalog cat(d);
+            const std::string body = cat.render_feed(1, 50);
+            require(body.find("<title>001</title>") != std::string::npos,
+                    "#174 truncated UTF-16 fails gracefully to filename fallback");
+        }
+    }
+
     std::cout << "opds_catalog_contract: PASS\n";
     return 0;
 }

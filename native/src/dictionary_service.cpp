@@ -112,7 +112,8 @@ std::string lowercase_preserving_stress(std::string_view raw) {
     while (end > start) {
         const UChar32 cp = us.char32At(end - 1);
         const int32_t cp_len = U16_LENGTH(cp);
-        if (u_isalpha(cp) || u_charType(cp) == U_NON_SPACING_MARK) break;
+        const auto type = u_charType(cp);
+        if (u_isalnum(cp) || type == U_NON_SPACING_MARK || type == U_COMBINING_SPACING_MARK) break;
         end -= cp_len;
     }
     icu::UnicodeString trimmed;
@@ -205,7 +206,8 @@ void add_ukrainian_verb_infinitives(
     }
 }
 
-std::vector<std::string> candidate_lemmas(std::string_view raw_surface) {
+std::vector<std::string> candidate_lemmas(std::string_view raw_surface,
+                                          std::string_view resolved_source_lang) {
     const std::string norm = DictionaryService::normalize_for_lookup(raw_surface);
     if (norm.empty()) return {};
 
@@ -223,10 +225,17 @@ std::vector<std::string> candidate_lemmas(std::string_view raw_surface) {
         }
     };
 
-    add(norm, 0);
+    // S165: Include the non-empty exact normalized key (including 1-code-point words
+    // such as "я", "і", "i", "a") before applying the stem length floor to derived forms.
+    best_prio.emplace(norm, 0);
+    insertion_order.push_back(norm);
 
     if (norm.find(' ') == std::string::npos) {
-        const std::string lang = DictionaryService::detect_language(norm);
+        // S169: Use the resolved source language for morphology instead of re-detecting
+        // from script so non-English Latin-script languages (e.g. es) do not apply English rules.
+        const std::string lang = resolved_source_lang.empty()
+            ? DictionaryService::detect_language(norm)
+            : to_lower_ascii(resolved_source_lang);
         const std::u32string w32 = utf8_to_u32(norm);
 
         if (lang == "uk") {
@@ -334,7 +343,7 @@ std::vector<std::string> candidate_lemmas(std::string_view raw_surface) {
             }
 
             add_ukrainian_verb_infinitives(w32, add);
-        } else {
+        } else if (lang == "en") {
             // Basic English morphology
             if (norm.size() > 4 && norm.ends_with("ies")) add(norm.substr(0, norm.size() - 3) + "y", 10);
             if (norm.size() > 3 && norm.ends_with("es")) {
@@ -415,13 +424,22 @@ std::string DictionaryService::normalize_for_lookup(std::string_view raw) {
         i += U16_LENGTH(cp);
     }
 
-    auto is_trim_edge = [](UChar32 cp) {
+    // S172: Preserve trailing combining/spacing vowel signs (e.g. Devanagari U+093E/U+0940)
+    // attached to a word while still trimming outer punctuation and stray leading marks.
+    auto is_word_mark = [](UChar32 cp) {
+        const auto type = u_charType(cp);
+        return type == U_NON_SPACING_MARK || type == U_COMBINING_SPACING_MARK;
+    };
+    auto is_leading_trim = [](UChar32 cp) {
         return !u_isalnum(cp) && cp != '\'' && cp != '-';
+    };
+    auto is_trailing_trim = [&](UChar32 cp) {
+        return !u_isalnum(cp) && !is_word_mark(cp) && cp != '\'' && cp != '-';
     };
     std::size_t start = 0;
     std::size_t end = cps.size();
-    while (start < end && is_trim_edge(cps[start])) ++start;
-    while (end > start && is_trim_edge(cps[end - 1])) --end;
+    while (start < end && is_leading_trim(cps[start])) ++start;
+    while (end > start && is_trailing_trim(cps[end - 1])) --end;
     while (start < end && (cps[start] == '\'' || cps[start] == '-')) ++start;
     while (end > start && (cps[end - 1] == '\'' || cps[end - 1] == '-')) --end;
 
@@ -712,10 +730,29 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
         return std::find(info.modes.begin(), info.modes.end(), m) != info.modes.end();
     };
     std::vector<const Pack*> matching_packs;
-    for (const auto& pack : packs_) {
-        if (pack.info.source_lang == src && pack.info.target_lang == tgt) {
-            if (mode == "translate" && (src == tgt || !pack_supports_mode(pack.info, "translate"))) continue;
-            matching_packs.push_back(&pack);
+    if (mode == "translate") {
+        // S168: Translate mode requires src != tgt and at least one (src, tgt) pack with
+        // translations, but all compatible (src, tgt) packs (including definition-only packs)
+        // must participate in exact-stress disambiguation before filtering empty translations.
+        bool direction_supports_translate = false;
+        if (src != tgt) {
+            for (const auto& pack : packs_) {
+                if (pack.info.source_lang == src && pack.info.target_lang == tgt) {
+                    matching_packs.push_back(&pack);
+                    if (pack_supports_mode(pack.info, "translate")) {
+                        direction_supports_translate = true;
+                    }
+                }
+            }
+        }
+        if (!direction_supports_translate) {
+            matching_packs.clear();
+        }
+    } else {
+        for (const auto& pack : packs_) {
+            if (pack.info.source_lang == src && pack.info.target_lang == tgt) {
+                matching_packs.push_back(&pack);
+            }
         }
     }
     if (matching_packs.empty() && mode == "lookup" && src == tgt) {
@@ -736,9 +773,22 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
         return resp;
     }
 
-    const auto candidates = candidate_lemmas(raw_query);
+    const auto candidates = candidate_lemmas(raw_query, src);
     std::vector<DictionaryEntry> matched;
-    std::unordered_set<std::string> seen;
+    // S156: Use a structured field-by-field key (including example) rather than
+    // pipe-delimited string concatenation so literal '|' in fields cannot collide
+    // and rows differing only in example are preserved.
+    struct EntryDedupKey {
+        std::string_view source_id;
+        std::string_view lemma;
+        std::string_view stressed;
+        std::string_view pos;
+        std::string_view definition;
+        std::string_view translation;
+        std::string_view example;
+        auto operator<=>(const EntryDedupKey&) const = default;
+    };
+    std::set<EntryDedupKey> seen;
 
     auto collect_from_packs = [&](const std::vector<const Pack*>& packs_to_search) {
         for (const auto& cand : candidates) {
@@ -746,10 +796,16 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
                 auto it = pack->index.find(cand);
                 if (it == pack->index.end()) continue;
                 for (const auto& entry : it->second) {
-                    // S77: Preserve distinct translations when rows share a definition.
-                    const std::string key = entry.source_id + "|" + entry.lemma + "|" +
-                                            entry.stressed + "|" + entry.pos + "|" +
-                                            entry.definition + "|" + entry.translation;
+                    // S77 / S156: Preserve distinct translations and examples without delimiter collisions.
+                    const EntryDedupKey key{
+                        entry.source_id,
+                        entry.lemma,
+                        entry.stressed,
+                        entry.pos,
+                        entry.definition,
+                        entry.translation,
+                        entry.example,
+                    };
                     if (seen.insert(key).second) {
                         matched.push_back(entry);
                     }
@@ -853,7 +909,11 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
         : max_dictionary_result_entries;
     const std::size_t start_idx = std::min(request.offset, matched.size());
 
-    // Measure serialized envelope overhead (plus generous headroom for gateway owner_scope).
+    // S157: Measure serialized envelope overhead using the actual owner_scope when provided
+    // (or headroom for direct calls) and worst-case 5-byte "false" for truncated.
+    const std::string measured_owner_scope = request.owner_scope.empty()
+        ? std::string(128, 'x')
+        : request.owner_scope;
     const std::size_t envelope_bytes = Json{
         {"mode", resp.mode},
         {"status", resp.status},
@@ -866,11 +926,11 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
         {"external_transfer", resp.external_transfer},
         {"privacy_policy", resp.privacy_policy},
         {"context_used", resp.context_used},
-        {"owner_scope", std::string(128, 'x')},
+        {"owner_scope", measured_owner_scope},
         {"translation", resp.translation},
         {"total_matches", resp.total_matches},
         {"returned_matches", resp.total_matches},
-        {"truncated", true},
+        {"truncated", false},
         {"entries", Json::array()},
     }.dump().size();
 
@@ -892,11 +952,21 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
             {"source_name", e.source_name},
             {"license", e.license},
         }.dump().size() + (bounded.empty() ? 0 : 1);
-        if (!bounded.empty() && used_bytes + entry_bytes > max_dictionary_response_bytes) {
+        // S157: Enforce max_dictionary_response_bytes on every row including the first row.
+        if (used_bytes + entry_bytes > max_dictionary_response_bytes) {
             break;
         }
         used_bytes += entry_bytes;
         bounded.push_back(std::move(matched[idx]));
+    }
+
+    if (start_idx < matched.size() && entry_limit > 0 && bounded.empty()) {
+        resp.status = "response_too_large";
+        resp.translation.clear();
+        resp.returned_matches = 0;
+        resp.truncated = false;
+        resp.entries.clear();
+        return resp;
     }
 
     resp.returned_matches = bounded.size();

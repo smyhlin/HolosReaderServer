@@ -532,7 +532,13 @@ std::vector<XmlElement> scan_xml_elements(std::string_view xml) {
             i = end + 3;
             continue;
         }
-        if (lt + 1 < xml.size() && (xml[lt + 1] == '?' || xml[lt + 1] == '!' || xml[lt + 1] == '/')) {
+        if (lt + 1 < xml.size() && xml[lt + 1] == '?') {
+            const auto end = xml.find("?>", lt + 2);
+            if (end == std::string_view::npos) break;
+            i = end + 2;
+            continue;
+        }
+        if (lt + 1 < xml.size() && (xml[lt + 1] == '!' || xml[lt + 1] == '/')) {
             const auto gt = xml.find('>', lt + 2);
             if (gt == std::string_view::npos) break;
             i = gt + 1;
@@ -562,10 +568,24 @@ std::vector<XmlElement> scan_xml_elements(std::string_view xml) {
             while (scan < xml.size()) {
                 const auto next_lt = xml.find('<', scan);
                 if (next_lt == std::string_view::npos) break;
-                text.append(xml.substr(scan, next_lt - scan));
+                // S158: Decode XML entities once on ordinary character data only.
+                text.append(xml_unescape(xml.substr(scan, next_lt - scan)));
+                if (xml.substr(next_lt, 4) == "<!--") {
+                    const auto cend = xml.find("-->", next_lt + 4);
+                    if (cend == std::string_view::npos) break;
+                    scan = cend + 3;
+                    continue;
+                }
+                if (next_lt + 1 < xml.size() && xml[next_lt + 1] == '?') {
+                    const auto pend = xml.find("?>", next_lt + 2);
+                    if (pend == std::string_view::npos) break;
+                    scan = pend + 2;
+                    continue;
+                }
                 if (xml.substr(next_lt, 9) == "<![CDATA[") {
                     const auto cend = xml.find("]]>", next_lt + 9);
                     if (cend == std::string_view::npos) break;
+                    // S158: Preserve CDATA payload literally without entity unescaping.
                     text.append(xml.substr(next_lt + 9, cend - (next_lt + 9)));
                     scan = cend + 3;
                     continue;
@@ -580,7 +600,7 @@ std::vector<XmlElement> scan_xml_elements(std::string_view xml) {
                 }
                 break;
             }
-            text = trim_ws(xml_unescape(text));
+            text = trim_ws(text);
         }
         result.push_back(XmlElement{lname, std::move(attrs), std::move(text)});
         i = p + 1;
@@ -652,11 +672,22 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
     std::string epub2_cover_id;
     std::string unique_id_ref;
     std::vector<std::pair<std::string, std::string>> identifiers;
+    std::vector<std::pair<std::string, std::string>> titles;
+    std::vector<std::pair<std::string, std::string>> collections;
+    std::string calibre_series;
+    std::unordered_map<std::string, std::string> title_types;
+    std::unordered_map<std::string, std::string> collection_types;
+    auto parse_refines_id = [](std::string_view raw) -> std::string {
+        std::string_view t = trim_ws(raw);
+        if (!t.empty() && t.front() == '#') t.remove_prefix(1);
+        return std::string(trim_ws(t));
+    };
     for (const auto& el : scan_xml_elements(*opf_xml)) {
         if (el.name == "package" && unique_id_ref.empty()) {
             unique_id_ref = el.attrs.get("unique-identifier");
-        } else if (el.name == "title" && meta.title.empty() && !el.text.empty()) meta.title = el.text;
-        else if (el.name == "creator" && !el.text.empty()) {
+        } else if (el.name == "title" && !el.text.empty()) {
+            titles.emplace_back(trim_ws(el.attrs.get("id")), el.text);
+        } else if (el.name == "creator" && !el.text.empty()) {
             if (meta.authors.size() < 16) meta.authors.push_back(el.text);
         } else if (el.name == "language" && meta.language.empty() && !el.text.empty()) meta.language = el.text;
         else if (el.name == "identifier" && !el.text.empty()) {
@@ -674,12 +705,58 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
             const auto name = to_lower_ascii(el.attrs.get("name"));
             const auto prop = to_lower_ascii(el.attrs.get("property"));
             if (name == "cover" && epub2_cover_id.empty()) epub2_cover_id = el.attrs.get("content");
-            else if (name == "calibre:series" && meta.series.empty()) meta.series = el.attrs.get("content");
-            else if (prop == "belongs-to-collection" && meta.series.empty() && !el.text.empty()) meta.series = el.text;
+            else if (name == "calibre:series" && calibre_series.empty()) {
+                calibre_series = trim_ws(el.attrs.get("content"));
+            } else if (prop == "belongs-to-collection" && !el.text.empty()) {
+                collections.emplace_back(trim_ws(el.attrs.get("id")), el.text);
+            } else if (prop == "title-type" && !el.text.empty()) {
+                const std::string target_id = parse_refines_id(el.attrs.get("refines"));
+                if (!target_id.empty()) {
+                    title_types.emplace(target_id, to_lower_ascii(trim_ws(el.text)));
+                }
+            } else if (prop == "collection-type" && !el.text.empty()) {
+                const std::string target_id = parse_refines_id(el.attrs.get("refines"));
+                if (!target_id.empty()) {
+                    collection_types.emplace(target_id, to_lower_ascii(trim_ws(el.text)));
+                }
+            }
         } else if (el.name == "item") {
             ManifestItem item{el.attrs.get("id"), el.attrs.get("href"), el.attrs.get("media-type"), el.attrs.get("properties")};
             if (!item.href.empty()) manifest.push_back(std::move(item));
         }
+    }
+    // S164: Select dc:title refined as title-type=main (order-independent), falling back to first dc:title.
+    for (const auto& [id_attr, text] : titles) {
+        if (!id_attr.empty()) {
+            if (auto it = title_types.find(id_attr); it != title_types.end() && it->second == "main") {
+                meta.title = text;
+                break;
+            }
+        }
+    }
+    if (meta.title.empty() && !titles.empty()) {
+        meta.title = titles.front().second;
+    }
+    // S164: Select belongs-to-collection refined as collection-type=series (order-independent),
+    // falling back to first unrefined belongs-to-collection (never collection-type=set), then calibre:series.
+    for (const auto& [id_attr, text] : collections) {
+        if (!id_attr.empty()) {
+            if (auto it = collection_types.find(id_attr); it != collection_types.end() && it->second == "series") {
+                meta.series = text;
+                break;
+            }
+        }
+    }
+    if (meta.series.empty()) {
+        for (const auto& [id_attr, text] : collections) {
+            if (id_attr.empty() || collection_types.find(id_attr) == collection_types.end()) {
+                meta.series = text;
+                break;
+            }
+        }
+    }
+    if (meta.series.empty() && !calibre_series.empty()) {
+        meta.series = calibre_series;
     }
     // S85: Select dc:identifier matching package unique-identifier, falling back to first non-empty identifier.
     if (!unique_id_ref.empty()) {
@@ -801,7 +878,45 @@ struct OpdsCatalog::SnapshotEntry {
     std::chrono::steady_clock::time_point last_used_at;
 };
 
-OpdsCatalog::OpdsCatalog(std::filesystem::path library_dir) {
+std::string OpdsCatalog::normalize_base_path(std::string_view raw) {
+    if (raw.empty() || raw == "/") return {};
+    if (raw.size() > 256 || raw.front() != '/') {
+        throw RuntimeError("invalid_opds_base_path");
+    }
+    std::string_view trimmed = raw;
+    if (trimmed.size() > 1 && trimmed.back() == '/') {
+        trimmed.remove_suffix(1);
+    }
+    if (trimmed.empty() || trimmed == "/") {
+        throw RuntimeError("invalid_opds_base_path");
+    }
+    for (char c : trimmed) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        const bool ok = (uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z') ||
+                        (uc >= '0' && uc <= '9') || c == '/' || c == '-' ||
+                        c == '_' || c == '.' || c == '~';
+        if (!ok) {
+            throw RuntimeError("invalid_opds_base_path");
+        }
+    }
+    // Reject empty segments ("//"), "." and ".." segments.
+    std::size_t pos = 1;
+    while (pos <= trimmed.size()) {
+        const std::size_t slash = trimmed.find('/', pos);
+        const std::string_view seg = (slash == std::string_view::npos)
+            ? trimmed.substr(pos)
+            : trimmed.substr(pos, slash - pos);
+        if (seg.empty() || seg == "." || seg == "..") {
+            throw RuntimeError("invalid_opds_base_path");
+        }
+        if (slash == std::string_view::npos) break;
+        pos = slash + 1;
+    }
+    return std::string(trimmed);
+}
+
+OpdsCatalog::OpdsCatalog(std::filesystem::path library_dir, std::string base_path)
+    : base_path_(normalize_base_path(base_path)) {
     std::error_code ec;
     if (library_dir.empty() || !std::filesystem::exists(library_dir, ec) ||
         !std::filesystem::is_directory(library_dir, ec)) {
@@ -1105,20 +1220,20 @@ std::string OpdsCatalog::format_feed_xml(const FeedSnapshot& snapshot, std::size
         << "  <id>urn:holos:opds:catalog</id>\n"
         << "  <title>Holos Library</title>\n"
         << "  <updated>" << format_rfc3339_utc(snapshot.latest_mtime) << "</updated>\n"
-        << "  <link rel=\"self\" href=\"/v1/opds/catalog.xml?page=" << page
+        << "  <link rel=\"self\" href=\"" << base_path_ << "/v1/opds/catalog.xml?page=" << page
         << "&amp;page_size=" << page_size
         << "&amp;rev=" << rev
         << "\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n"
-        << "  <link rel=\"start\" href=\"/v1/opds/catalog.xml\""
+        << "  <link rel=\"start\" href=\"" << base_path_ << "/v1/opds/catalog.xml\""
         << " type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n";
     if (has_prev) {
-        xml << "  <link rel=\"previous\" href=\"/v1/opds/catalog.xml?page=" << (page - 1)
+        xml << "  <link rel=\"previous\" href=\"" << base_path_ << "/v1/opds/catalog.xml?page=" << (page - 1)
             << "&amp;page_size=" << page_size
             << "&amp;rev=" << rev
             << "\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n";
     }
     if (has_next) {
-        xml << "  <link rel=\"next\" href=\"/v1/opds/catalog.xml?page=" << (page + 1)
+        xml << "  <link rel=\"next\" href=\"" << base_path_ << "/v1/opds/catalog.xml?page=" << (page + 1)
             << "&amp;page_size=" << page_size
             << "&amp;rev=" << rev
             << "\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n";
@@ -1148,12 +1263,12 @@ std::string OpdsCatalog::format_feed_xml(const FeedSnapshot& snapshot, std::size
         std::ostringstream tail_ss;
         tail_ss << "    <updated>" << format_rfc3339_utc(book.version.mtime_sec) << "</updated>\n";
         if (has_cover) {
-            tail_ss << "    <link rel=\"http://opds-spec.org/image\" href=\"/v1/opds/books/"
+            tail_ss << "    <link rel=\"http://opds-spec.org/image\" href=\"" << base_path_ << "/v1/opds/books/"
                     << book.id << "/cover?edition=" << edition << "\" type=\"" << xml_escape(cover->mime) << "\"/>\n"
-                    << "    <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"/v1/opds/books/"
+                    << "    <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"" << base_path_ << "/v1/opds/books/"
                     << book.id << "/cover?edition=" << edition << "\" type=\"" << xml_escape(cover->mime) << "\"/>\n";
         }
-        tail_ss << "    <link rel=\"http://opds-spec.org/acquisition\" href=\"/v1/opds/books/"
+        tail_ss << "    <link rel=\"http://opds-spec.org/acquisition\" href=\"" << base_path_ << "/v1/opds/books/"
                 << book.id << "/download"
                 << (digest.empty() ? "?edition=" : "?sha256=") << (digest.empty() ? std::string_view(edition) : digest)
                 << "\" type=\"application/epub+zip\" length=\""

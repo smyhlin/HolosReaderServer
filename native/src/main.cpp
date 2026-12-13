@@ -196,6 +196,7 @@ int main(int argc,char** argv) {
             threads=env("HOLOS_THREADS","4"), triton_url=env("HOLOS_TRITON_URL"),
             triton_decoder_batch=env("HOLOS_TRITON_DECODER_BATCH","1"),
             opds_library_dir=env("HOLOS_OPDS_LIBRARY_DIR"),
+            opds_base_path=env("HOLOS_OPDS_BASE_PATH"),
             sync_state_dir=env("HOLOS_SYNC_STATE_DIR"),
             search_store_dir=env("HOLOS_SEARCH_STORE"),
             device_id_raw=env("HOLOS_DEVICE_ID","0"),
@@ -223,7 +224,7 @@ int main(int argc,char** argv) {
                          <<" [--device-id n] [--openvino-device GPU[.n]]"
                          <<" [--triton-url http://host:8000] [--triton-decoder-batch 1..8] [--stress] [--probe]"
                          <<" [--allow-private-lan-http] [--adaptive-voices] [--all-holos-voices] [--flashsr]"
-                         <<" [--opds-library-dir path] [--sync-state-dir path] [--search-store path] [--disable-annotation-indexing]"
+                         <<" [--opds-library-dir path] [--opds-base-path prefix] [--sync-state-dir path] [--search-store path] [--disable-annotation-indexing]"
                          <<" [--dictionary-dir path] [--timing-diagnostics]"
                          <<" [--openai-speech-adapter] [--no-warmup] [--memory-budget-mb n]"
                          <<" [--migrate-voice-store dir [--migrate-owner id]]\n";
@@ -262,6 +263,7 @@ int main(int argc,char** argv) {
             else if(arg=="--triton-url") triton_url=value;
             else if(arg=="--triton-decoder-batch") triton_decoder_batch=value;
             else if(arg=="--opds-library-dir") opds_library_dir=value;
+            else if(arg=="--opds-base-path") opds_base_path=value;
             else if(arg=="--sync-state-dir") sync_state_dir=value;
             else if(arg=="--search-store") search_store_dir=value;
             else if(arg=="--dictionary-dir") dictionary_dir=value;
@@ -364,8 +366,11 @@ int main(int argc,char** argv) {
         addons.owners = owners_registry;
         addons.timing_diagnostics = timing_diagnostics;
         addons.openai_speech_adapter = openai_speech_adapter;
+        if (!opds_base_path.empty()) {
+            opds_base_path = holos::OpdsCatalog::normalize_base_path(opds_base_path);
+        }
         if (!opds_library_dir.empty()) {
-            addons.opds_catalog = std::make_shared<holos::OpdsCatalog>(opds_library_dir);
+            addons.opds_catalog = std::make_shared<holos::OpdsCatalog>(opds_library_dir, opds_base_path);
         }
         if (!sync_state_dir.empty()) {
             if (!has_auth) throw holos::RuntimeError("sync_token_required");

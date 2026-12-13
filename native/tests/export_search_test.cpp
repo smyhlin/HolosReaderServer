@@ -2916,6 +2916,159 @@ void test_s167_deleted_sync_annotation_consistency_across_rebuild() {
     std::cout << "[PASS] test_s167_deleted_sync_annotation_consistency_across_rebuild\n";
 }
 
+void test_s175_preserve_quote_context_and_spine_occurrence_in_json_export() {
+    TempDir tmp("s175_locator_export");
+    const std::string sha_hex(64, 'a');
+    const std::string quote_loc_json = Json{
+        {"v", 1},
+        {"pub", "pub-s175"},
+        {"sha", sha_hex},
+        {"href", "Text/ch1.xhtml"},
+        {"occ", 0},
+        {"b", 2},
+        {"u", "utf16"},
+        {"s", 14},
+        {"e", 28},
+        {"q", "Repeated line."},
+        {"pre", "A clear lead. "},
+        {"suf", " End of this paragraph."},
+    }.dump();
+    const std::string occ_loc_json = Json{
+        {"v", 1},
+        {"pub", "pub-s175"},
+        {"sha", sha_hex},
+        {"href", "Text/chapter.xhtml"},
+        {"occ", 1},
+        {"b", 0},
+        {"u", "utf16"},
+        {"s", 0},
+        {"e", 11},
+        {"q", "Second copy"},
+    }.dump();
+
+    auto verify_export = [&](const auto& request) {
+        const Json doc = request("GET", "/v1/annotations/export?format=json");
+        assert(doc["annotations"].size() >= 3u);
+        bool saw_quote = false;
+        bool saw_occ = false;
+        bool saw_direct = false;
+        for (const auto& ann : doc["annotations"]) {
+            const std::string id = ann["id"].get<std::string>();
+            const auto& loc = ann["locator"];
+            if (id == "ann-s175-quote") {
+                saw_quote = true;
+                assert(loc["chapterHref"] == "Text/ch1.xhtml");
+                assert(loc["blockId"] == 2);
+                assert(loc["quotePrefix"] == "A clear lead. ");
+                assert(loc["quoteSuffix"] == " End of this paragraph.");
+                assert(loc["offsetUnit"] == "utf16");
+                assert(loc["hrefOccurrence"] == 0);
+                assert(loc["readerLocator"]["pre"] == "A clear lead. ");
+                assert(loc["readerLocator"]["suf"] == " End of this paragraph.");
+                assert(loc["readerLocator"]["sha"] == sha_hex);
+                assert(loc["readerLocatorJson"].get<std::string>() == quote_loc_json);
+            } else if (id == "ann-s175-occ") {
+                saw_occ = true;
+                assert(loc["chapterHref"] == "Text/chapter.xhtml");
+                assert(loc["chapterIndex"] == 1);
+                assert(loc["hrefOccurrence"] == 1);
+                assert(loc["readerLocator"]["occ"] == 1);
+                assert(loc["readerLocatorJson"].get<std::string>() == occ_loc_json);
+            } else if (id == "ann-s175-direct") {
+                saw_direct = true;
+                assert(!loc.contains("readerLocator"));
+                assert(!loc.contains("readerLocatorJson"));
+            }
+        }
+        assert(saw_quote && saw_occ && saw_direct);
+    };
+
+    // 1. Initial sync + direct annotation + export before restart
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "dev-s175"},
+            {"events", Json::array({
+                Json{
+                    {"eventId", "ev-s175-1"},
+                    {"entityType", "annotation"},
+                    {"syncId", "ann-s175-quote"},
+                    {"editionGroupId", "book-s175"},
+                    {"bookSha256", sha_hex},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"clientUpdatedAtMs", 1710000001000LL},
+                    {"payload", {
+                        {"spineIndex", 0},
+                        {"blockIndex", 2},
+                        {"startOffset", 14},
+                        {"endOffset", 28},
+                        {"quote", "Repeated line."},
+                        {"noteText", "Quote note"},
+                        {"locatorJson", quote_loc_json},
+                    }},
+                },
+                Json{
+                    {"eventId", "ev-s175-2"},
+                    {"entityType", "annotation"},
+                    {"syncId", "ann-s175-occ"},
+                    {"editionGroupId", "book-s175"},
+                    {"bookSha256", sha_hex},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"clientUpdatedAtMs", 1710000002000LL},
+                    {"payload", {
+                        {"spineIndex", 1},
+                        {"blockIndex", 0},
+                        {"startOffset", 0},
+                        {"endOffset", 11},
+                        {"quote", "Second copy"},
+                        {"noteText", "Occ note"},
+                        {"locatorJson", occ_loc_json},
+                    }},
+                },
+            })}
+        }.dump());
+        request("PUT", "/v1/annotations/ann-s175-direct", Json{
+            {"bookId", "book-s175"},
+            {"editionId", sha_hex},
+            {"quote", "Direct quote"},
+            {"note", "Direct note"},
+            {"locator", {{"chapterIndex", 0}, {"blockId", 0}, {"utf16Start", 0}, {"utf16End", 5}}},
+        }.dump());
+        verify_export(request);
+    });
+
+    // 2. Restart preserves readerLocator evidence from persisted annotations.json
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        verify_export(request);
+    });
+
+    // 3. Simulate pre-v2 projection on disk (strip syncProjectionVersion & readerLocatorJson);
+    //    restart must recover readerLocator evidence from the sync journal without a new Reader edit.
+    bool stripped_any = false;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(tmp.path / "search")) {
+        if (!entry.is_regular_file() || entry.path().filename() != "annotations.json") continue;
+        const auto& ann_path = entry.path();
+        std::ifstream ifs(ann_path);
+        Json persisted = Json::parse(ifs);
+        persisted.erase("syncProjectionVersion");
+        for (auto& a : persisted["annotations"]) {
+            if (a.contains("locator") && a["locator"].is_object()) {
+                a["locator"].erase("readerLocatorJson");
+            }
+        }
+        std::ofstream ofs(ann_path, std::ios::trunc);
+        ofs << persisted.dump(2);
+        stripped_any = true;
+    }
+    assert(stripped_any);
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        verify_export(request);
+    });
+
+    std::cout << "[PASS] test_s175_preserve_quote_context_and_spine_occurrence_in_json_export\n";
+}
+
 } // namespace
 
 int main() {
@@ -2940,6 +3093,7 @@ int main() {
     test_s159_synced_paragraph_anchors_separate_from_chapter_ids();
     test_s160_preserve_first_synced_creation_timestamp();
     test_s167_deleted_sync_annotation_consistency_across_rebuild();
+    test_s175_preserve_quote_context_and_spine_occurrence_in_json_export();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

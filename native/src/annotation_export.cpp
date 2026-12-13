@@ -278,19 +278,41 @@ std::string render_json(
             {"bookTitle", item.book_title},
             {"bookAuthors", item.book_authors},
             {"bookLanguage", item.book_language},
-            {"locator", {
-                {"chapterHref", item.locator.chapter_href},
-                {"chapterIndex", item.locator.chapter_index},
-                {"chapterId", item.locator.chapter_id},
-                {"chapterTitle", item.locator.chapter_title},
-                {"fragment", item.locator.fragment},
-                {"blockId", item.locator.block_id},
-                {"utf16Start", item.locator.utf16_start},
-                {"utf16End", item.locator.utf16_end},
-                {"cfi", item.locator.cfi},
-                {"progression", item.locator.progression},
-                {"anchorStatus", effective_annotation_anchor_status(item.locator)},
-            }},
+            {"locator", [&]() {
+                Json loc_j{
+                    {"chapterHref", item.locator.chapter_href},
+                    {"chapterIndex", item.locator.chapter_index},
+                    {"chapterId", item.locator.chapter_id},
+                    {"chapterTitle", item.locator.chapter_title},
+                    {"fragment", item.locator.fragment},
+                    {"blockId", item.locator.block_id},
+                    {"utf16Start", item.locator.utf16_start},
+                    {"utf16End", item.locator.utf16_end},
+                    {"cfi", item.locator.cfi},
+                    {"progression", item.locator.progression},
+                    {"anchorStatus", effective_annotation_anchor_status(item.locator)},
+                };
+                if (!item.locator.reader_locator_json.empty()) {
+                    const Json parsed = Json::parse(item.locator.reader_locator_json, nullptr, false);
+                    if (parsed.is_object()) {
+                        loc_j["readerLocatorJson"] = item.locator.reader_locator_json;
+                        loc_j["readerLocator"] = parsed;
+                        if (parsed.contains("occ") && parsed["occ"].is_number_integer()) {
+                            loc_j["hrefOccurrence"] = parsed["occ"].get<std::int32_t>();
+                        }
+                        if (parsed.contains("pre") && parsed["pre"].is_string()) {
+                            loc_j["quotePrefix"] = parsed["pre"].get<std::string>();
+                        }
+                        if (parsed.contains("suf") && parsed["suf"].is_string()) {
+                            loc_j["quoteSuffix"] = parsed["suf"].get<std::string>();
+                        }
+                        if (parsed.contains("u") && parsed["u"].is_string()) {
+                            loc_j["offsetUnit"] = parsed["u"].get<std::string>();
+                        }
+                    }
+                }
+                return loc_j;
+            }()},
             {"quote", item.quote},
             {"note", item.note},
             {"color", item.color},

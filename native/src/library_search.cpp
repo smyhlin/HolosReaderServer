@@ -356,7 +356,7 @@ std::optional<std::string> read_file_nofollow(const std::filesystem::path& path)
 using Json = nlohmann::json;
 
 Json locator_to_json(const AnnotationLocator& loc) {
-    return Json{
+    Json j{
         {"chapterHref", loc.chapter_href},
         {"chapterIndex", loc.chapter_index},
         {"chapterId", loc.chapter_id},
@@ -369,6 +369,10 @@ Json locator_to_json(const AnnotationLocator& loc) {
         {"progression", loc.progression},
         {"anchorStatus", effective_annotation_anchor_status(loc)},
     };
+    if (!loc.reader_locator_json.empty()) {
+        j["readerLocatorJson"] = loc.reader_locator_json;
+    }
+    return j;
 }
 
 AnnotationLocator locator_from_json(const Json& j) {
@@ -392,6 +396,9 @@ AnnotationLocator locator_from_json(const Json& j) {
     loc.anchor_status = j.value("anchorStatus", std::string{"working"}) == "unresolved"
         ? "unresolved" : "working";
     loc.anchor_status = effective_annotation_anchor_status(loc);
+    if (j.contains("readerLocatorJson") && j["readerLocatorJson"].is_string()) {
+        loc.reader_locator_json = j["readerLocatorJson"].get<std::string>();
+    }
     return loc;
 }
 
@@ -1103,6 +1110,8 @@ struct LibrarySearchStore::Impl {
                 if (root.is_object()) {
                     ann_gen = root.value("generation", std::uint64_t{0});
                     legacy_projection = root.value("syncedSeq", std::uint64_t{0}) != 0;
+                    const std::uint32_t projection_version =
+                        root.value("syncProjectionVersion", std::uint32_t{1});
                     if (const auto checkpoint = root.find("syncCheckpoint"); checkpoint != root.end()) {
                         if (checkpoint->is_null()) {
                             part.synced_checkpoint.reset();
@@ -1112,6 +1121,12 @@ struct LibrarySearchStore::Impl {
                                 checkpoint->at("eventSha256").get<std::string>()};
                         }
                     } else if (legacy_projection) {
+                        part.synced_checkpoint.reset();
+                    }
+                    // S175: Replay from the sync journal once when upgrading pre-v2 projections
+                    // so existing synced rows recover full Reader locator evidence without a new edit.
+                    if (projection_version < 2 &&
+                        part.synced_checkpoint && part.synced_checkpoint->seq > 0) {
                         part.synced_checkpoint.reset();
                     }
                     part.checked_sync_checkpoint = part.synced_checkpoint;
@@ -1217,6 +1232,7 @@ struct LibrarySearchStore::Impl {
         }
         Json root{
             {"version", 1},
+            {"syncProjectionVersion", 2},
             {"ownerId", std::string(owner_id)},
             {"generation", next_gen},
             {"syncCheckpoint", checkpoint ? Json{{"seq", checkpoint->seq},
@@ -1566,9 +1582,12 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
         std::string loc_href;
         std::string loc_frag;
         std::string loc_quote;
+        std::string raw_reader_locator_json;
         if (payload.contains("locatorJson") && payload["locatorJson"].is_string()) {
-            const Json lj = Json::parse(payload["locatorJson"].get<std::string>(), nullptr, false);
+            const std::string candidate = payload["locatorJson"].get<std::string>();
+            const Json lj = Json::parse(candidate, nullptr, false);
             if (lj.is_object()) {
+                raw_reader_locator_json = candidate;
                 pub_id = optional_string(lj, "pub");
                 loc_sha = normalize_sha256_edition_id(optional_string(lj, "sha"));
                 loc_href = optional_string(lj, "href");
@@ -1650,6 +1669,7 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
             loc.utf16_end = payload.contains("endOffset") && payload["endOffset"].is_number_integer()
                 ? payload["endOffset"].get<std::int32_t>() : 0;
             loc.anchor_status = effective_annotation_anchor_status(loc);
+            loc.reader_locator_json = std::move(raw_reader_locator_json);
             rec.locator = std::move(loc);
         }
 

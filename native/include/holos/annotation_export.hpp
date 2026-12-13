@@ -21,6 +21,8 @@ struct AnnotationLocator {
     double progression = 0.0;
     // "working" or "unresolved"
     std::string anchor_status = "working";
+    // S175: Verbatim serialized Reader locatorJson object (preserves occ, pre, suf, u, sha, pub, etc.)
+    std::string reader_locator_json;
 };
 
 struct AnnotationRecord {

@@ -909,7 +909,11 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
         : max_dictionary_result_entries;
     const std::size_t start_idx = std::min(request.offset, matched.size());
 
-    // Measure serialized envelope overhead (plus generous headroom for gateway owner_scope).
+    // S157: Measure serialized envelope overhead using the actual owner_scope when provided
+    // (or headroom for direct calls) and worst-case 5-byte "false" for truncated.
+    const std::string measured_owner_scope = request.owner_scope.empty()
+        ? std::string(128, 'x')
+        : request.owner_scope;
     const std::size_t envelope_bytes = Json{
         {"mode", resp.mode},
         {"status", resp.status},
@@ -922,11 +926,11 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
         {"external_transfer", resp.external_transfer},
         {"privacy_policy", resp.privacy_policy},
         {"context_used", resp.context_used},
-        {"owner_scope", std::string(128, 'x')},
+        {"owner_scope", measured_owner_scope},
         {"translation", resp.translation},
         {"total_matches", resp.total_matches},
         {"returned_matches", resp.total_matches},
-        {"truncated", true},
+        {"truncated", false},
         {"entries", Json::array()},
     }.dump().size();
 
@@ -948,11 +952,21 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
             {"source_name", e.source_name},
             {"license", e.license},
         }.dump().size() + (bounded.empty() ? 0 : 1);
-        if (!bounded.empty() && used_bytes + entry_bytes > max_dictionary_response_bytes) {
+        // S157: Enforce max_dictionary_response_bytes on every row including the first row.
+        if (used_bytes + entry_bytes > max_dictionary_response_bytes) {
             break;
         }
         used_bytes += entry_bytes;
         bounded.push_back(std::move(matched[idx]));
+    }
+
+    if (start_idx < matched.size() && entry_limit > 0 && bounded.empty()) {
+        resp.status = "response_too_large";
+        resp.translation.clear();
+        resp.returned_matches = 0;
+        resp.truncated = false;
+        resp.entries.clear();
+        return resp;
     }
 
     resp.returned_matches = bounded.size();

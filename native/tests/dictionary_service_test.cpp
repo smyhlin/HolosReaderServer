@@ -1404,6 +1404,90 @@ void test_s156_structured_entry_dedup_key() {
     server.join();
 }
 
+void test_s157_response_byte_cap_enforced_including_first_row() {
+    const std::string tok = "s157-byte-cap-token-0123456789abcdef";
+    TempDir dir("holos_dict_s157_cap");
+    {
+        std::ofstream out(dir.path / "en_uk.hdict");
+        out << "# id: s157-en-uk\n# name: S157 EN-UK\n# source_lang: en\n# target_lang: uk\n";
+        // 1. Single entry with 131,072-byte definition -> exceeds 128 KiB once envelope is included.
+        out << "quay\tquay\tnoun\t" << std::string(131072, 'a') << "\tпричал\t\n";
+        // 2. Entry with 65,536-byte translation -> doubled across top-level translation + entries[0].translation.
+        out << "berth\tberth\tnoun\tdock\t" << std::string(65536, 'b') << "\t\n";
+        // 3. Multi-entry: row 0 fits, row 1 exceeds 128 KiB -> offset=0 returns row 0, offset=1 returns 422.
+        out << "pier\tpier\tnoun\tShort pier definition.\tпірс\t\n";
+        out << "pier\tpier\tnoun\t" << std::string(131072, 'c') << "\tпристань\t\n";
+        // 4. JSON escaping expansion: 70,000 '"' chars -> 140,000 serialized bytes.
+        out << "quote\tquote\tnoun\t" << std::string(70000, '"') << "\tцитата\t\n";
+        // 5. Control: 10 KiB definition fits comfortably under 128 KiB.
+        out << "harbor\tharbor\tnoun\t" << std::string(10240, 'h') << "\tгавань\t\n";
+    }
+
+    auto engine = std::make_shared<DummyEngine>();
+    holos::AudioAddonEngines addons;
+    addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+    holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+    std::thread server([&] { gw.serve(); });
+
+    for (const std::string& mode : {"lookup", "translate"}) {
+        for (const std::string& word : {"quay", "berth", "quote"}) {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":")" + word + R"(","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r.status == 422);
+            assert(r.body.size() <= holos::max_dictionary_response_bytes);
+            const auto j = Json::parse(r.body);
+            assert(j["error"] == "dictionary_response_too_large");
+            assert(j["max_response_bytes"] == holos::max_dictionary_response_bytes);
+            assert(j["external_transfer"] == false);
+        }
+
+        // pier offset=0 returns 200 with row 0 only (truncated=true, <= 128 KiB).
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"pier","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","offset":0,"allow_external_transfer":false})");
+            assert(r.status == 200);
+            assert(r.body.size() <= holos::max_dictionary_response_bytes);
+            const auto j = Json::parse(r.body);
+            assert(j["returned_matches"] == 1);
+            assert(j["total_matches"] == 2);
+            assert(j["truncated"] == true);
+            assert(j["entries"].size() == 1);
+            assert(j["entries"][0]["definition"] == "Short pier definition.");
+        }
+        // pier offset=1 lands on oversized row -> bounded 422 dictionary_response_too_large.
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"pier","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","offset":1,"allow_external_transfer":false})");
+            assert(r.status == 422);
+            assert(r.body.size() <= holos::max_dictionary_response_bytes);
+            const auto j = Json::parse(r.body);
+            assert(j["error"] == "dictionary_response_too_large");
+        }
+        // harbor control: 10 KiB row returns 200 found.
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"harbor","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r.status == 200);
+            assert(r.body.size() <= holos::max_dictionary_response_bytes);
+            const auto j = Json::parse(r.body);
+            assert(j["status"] == "found");
+            assert(j["entries"].size() == 1);
+            assert(j["translation"] == "гавань");
+        }
+        // Miss control remains 200 not_found (distinct from 422 dictionary_response_too_large).
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"missingword","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["status"] == "not_found");
+        }
+    }
+
+    gw.stop();
+    server.join();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1424,6 +1508,7 @@ int main(int argc, char** argv) {
     test_s168_split_pack_stressed_homograph_translate();
     test_s169_resolved_source_language_morphology();
     test_s156_structured_entry_dedup_key();
+    test_s157_response_byte_cap_enforced_including_first_row();
     std::cout << "dictionary_service_contract: PASS\n";
     return 0;
 }

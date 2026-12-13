@@ -60,11 +60,12 @@ struct DictionaryLookupRequest {
     std::optional<std::string> approved_context;
     std::size_t offset = 0;
     std::optional<std::size_t> limit;
+    std::string owner_scope;
 };
 
 struct DictionaryLookupResponse {
     std::string mode;
-    // "found", "ambiguous", "not_found", "unsupported_language_pair"
+    // "found", "ambiguous", "not_found", "unsupported_language_pair", "response_too_large"
     std::string status;
     std::string query;
     std::string normalized_query;

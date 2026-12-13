@@ -1318,6 +1318,7 @@ struct GatewayState {
             return wire.error(400, "invalid_dictionary_request");
         }
 
+        dreq.owner_scope = caller.id;
         const auto resp = addons.dictionary_service->lookup(dreq);
         if (resp.status == "unsupported_language_pair") {
             return wire.json(422, Json{
@@ -1330,6 +1331,22 @@ struct GatewayState {
                 {"external_transfer", false},
                 {"privacy_policy", resp.privacy_policy},
             }.dump());
+        }
+        auto too_large_response = [&]() {
+            return wire.json(422, Json{
+                {"error", "dictionary_response_too_large"},
+                {"mode", resp.mode},
+                {"source_lang", resp.source_lang},
+                {"target_lang", resp.target_lang},
+                {"source_id", resp.source_id},
+                {"source_version", resp.source_version},
+                {"max_response_bytes", max_dictionary_response_bytes},
+                {"external_transfer", false},
+                {"privacy_policy", resp.privacy_policy},
+            }.dump());
+        };
+        if (resp.status == "response_too_large") {
+            return too_large_response();
         }
 
         Json entries = Json::array();
@@ -1349,7 +1366,7 @@ struct GatewayState {
                 {"license", e.license},
             });
         }
-        return wire.json(200, Json{
+        const std::string response_body = Json{
             {"mode", resp.mode},
             {"status", resp.status},
             {"query", resp.query},
@@ -1367,7 +1384,11 @@ struct GatewayState {
             {"returned_matches", resp.returned_matches},
             {"truncated", resp.truncated},
             {"entries", std::move(entries)},
-        }.dump());
+        }.dump();
+        if (response_body.size() > max_dictionary_response_bytes) {
+            return too_large_response();
+        }
+        return wire.json(200, response_body);
     }
 
     void sync_search_annotations(std::string_view owner_id, bool ignore_errors = false) {

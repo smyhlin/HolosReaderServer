@@ -31,6 +31,7 @@ class LifecycleEngine final : public holos::Engine {
     std::string voice_;
     int rate_;
 public:
+    std::atomic<int> calls{0};
     LifecycleEngine(std::string recipe, std::int16_t sample_value, Gate* gate = nullptr,
                     std::string_view voice = holos::voice_id, int rate = holos::sample_rate)
         : recipe_(std::move(recipe)), sample_value_(sample_value), gate_(gate), voice_(voice), rate_(rate) {}
@@ -45,6 +46,7 @@ public:
         return synthesize(text, speed, sink);
     }
     holos::EngineResult synthesize(std::string_view, float, holos::PcmSink& sink) override {
+        calls.fetch_add(1, std::memory_order_relaxed);
         if (gate_) {
             std::unique_lock lock(gate_->mu);
             gate_->entered = true;
@@ -386,10 +388,11 @@ int main() {
     }
 
     // Activate gen2 while gen1 Play & Save are mid-flight
-    auto gen2 = gw.stage_and_activate([]() -> holos::ProfileGeneration {
+    auto live2 = std::make_shared<LifecycleEngine>("holos-int8-gen2", 2222);
+    auto gen2 = gw.stage_and_activate([&]() -> holos::ProfileGeneration {
         holos::ProfileGeneration g;
         g.profile_id = "holos-int8";
-        g.live = std::make_shared<LifecycleEngine>("holos-int8-gen2", 2222);
+        g.live = live2;
         g.offline = std::make_shared<LifecycleEngine>("holos-int8-gen2", 2222);
         g.adaptive = alternates("alt-gen2", 3333, 4444);
         g.warmed = true;
@@ -449,7 +452,47 @@ int main() {
     reject_topology_change(gw, token, true);
     check_adaptive(port, token, old_catalog, new_catalog);
 
-    // Verify new Play and Save after swap use gen2
+    // Verify new Play and Save after swap use gen2, and test S163 single-voice recipe precondition
+    {
+        auto caps_after = http_request(port, make_request("GET", "/v1/capabilities", token));
+        require(caps_after.status == 200, "post-swap capabilities 200");
+        const auto cap_j = Json::parse(caps_after.body);
+        require(cap_j.at("live").value("recipePrecondition", false),
+                "S163 capabilities advertises live.recipePrecondition=true");
+
+        const int before_stale = live2->calls.load();
+        auto stale_play = http_request(
+            port, make_request("POST", "/v1/synthesize", token,
+                               R"({"text":"Привіт","speed":1.0,"recipe":"holos-fp32-gen1"})"));
+        require(stale_play.status == 412 && Json::parse(stale_play.body).at("error") == "recipe_changed",
+                "S163 stale single-voice recipe returns 412 recipe_changed");
+        require(live2->calls.load() == before_stale,
+                "S163 stale single-voice recipe executes 0 engine invocations");
+
+        for (const std::string& bad_body : {
+                 std::string(R"({"text":"Привіт","speed":1.0,"recipe":123})"),
+                 std::string(R"({"text":"Привіт","speed":1.0,"recipe":""})"),
+                 std::string(R"({"text":"Привіт","speed":1.0,"recipe":"bad recipe"})"),
+                 std::string(R"({"text":"Привіт","speed":1.0,"recipe":")") + std::string(129, 'a') + "\"}"
+             }) {
+            auto bad_play = http_request(port, make_request("POST", "/v1/synthesize", token, bad_body));
+            require(bad_play.status == 400 &&
+                        Json::parse(bad_play.body).at("error") == "invalid_synthesis_request",
+                    "S163 malformed single-voice recipe returns 400");
+        }
+        require(live2->calls.load() == before_stale,
+                "S163 malformed single-voice recipes execute 0 engine invocations");
+
+        auto matched_play = http_request(
+            port, make_request("POST", "/v1/synthesize", token,
+                               R"({"text":"Привіт","speed":1.0,"recipe":"holos-int8-gen2"})"));
+        check_pcm(matched_play, false, 2222);
+        require(matched_play.headers.find("X-Holos-Recipe: holos-int8-gen2") != std::string::npos,
+                "S163 matching single-voice recipe succeeds");
+        require(live2->calls.load() == before_stale + 1,
+                "S163 matching single-voice recipe invokes active engine once");
+    }
+
     auto gen2_play = http_request(
         port, make_request("POST", "/v1/synthesize", token, R"({"text":"Привіт","speed":1.0})"));
     check_pcm(gen2_play, false, 2222);
@@ -492,6 +535,28 @@ int main() {
         reject_topology_change(gw2, token, false);
         gw2.stop();
         s2.join();
+    }
+
+    // S163: uppercase Supertonic preset recipe precondition works and mismatch returns 412 with 0 calls.
+    {
+        auto st_live = std::make_shared<LifecycleEngine>("supertonic-3-F1-uk-5step-r2", 3333, nullptr, "supertonic-3-F1", 44100);
+        holos::Gateway gw3("127.0.0.1", 0, token, st_live);
+        std::thread s3([&] { gw3.serve(); });
+        auto ok = http_request(
+            gw3.port(), make_request("POST", "/v1/synthesize", token,
+                                     R"({"text":"Привіт","voice":"supertonic-3-F1","recipe":"supertonic-3-F1-uk-5step-r2"})"));
+        check_pcm(ok, false, 3333);
+        require(ok.headers.find("X-Holos-Recipe: supertonic-3-F1-uk-5step-r2") != std::string::npos,
+                "S163 uppercase Supertonic recipe precondition accepted");
+        require(st_live->calls.load() == 1, "S163 uppercase Supertonic invoked once");
+        auto mismatch = http_request(
+            gw3.port(), make_request("POST", "/v1/synthesize", token,
+                                     R"({"text":"Привіт","voice":"supertonic-3-F1","recipe":"supertonic-3-F2-uk-5step-r2"})"));
+        require(mismatch.status == 412 && Json::parse(mismatch.body).at("error") == "recipe_changed",
+                "S163 uppercase Supertonic mismatch returns 412 recipe_changed");
+        require(st_live->calls.load() == 1, "S163 uppercase Supertonic mismatch executes 0 calls");
+        gw3.stop();
+        s3.join();
     }
 
     std::cout << "profile_lifecycle_contract: ALL PASSED\n";

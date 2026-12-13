@@ -1,4 +1,5 @@
 #include "holos/gateway.hpp"
+#include "holos/recipe_identity.hpp"
 #include "holos/library_search.hpp"
 #include "holos/opds_catalog.hpp"
 #include "holos/recipe_identity.hpp"
@@ -702,14 +703,6 @@ bool requests_addons(const nlohmann::json& config) {
 }
 using EngineHandle=std::shared_ptr<Engine>;
 
-constexpr std::string_view adaptive_offline_transition_tag = "-vt135";
-
-std::string adaptive_offline_voice_recipe(std::string_view base_recipe) {
-    if (base_recipe.ends_with(adaptive_offline_transition_tag)) {
-        return std::string(base_recipe);
-    }
-    return std::string(base_recipe) + std::string(adaptive_offline_transition_tag);
-}
 
 // Tags adaptive offline voice profiles with the Save worker's 135 ms inter-voice
 // transition policy (#126) so fresh adaptive saves and Reader compatibility keys
@@ -1114,10 +1107,19 @@ Payload parse_payload(const std::string& raw, const std::shared_ptr<Engine>& pri
         auto eligible=private_voices.dry;
         eligible.insert(eligible.end(),private_voices.mixed.begin(),private_voices.mixed.end());
         engine=select_voice(object,catalog,mixed,eligible);
-    } else if (object.contains("recipe") ||
-        (object.contains("voice") &&
-         (!object["voice"].is_string() || object["voice"].get<std::string_view>()!=engine->voice()))) {
-        throw InvalidPayload{};
+    } else {
+        if (object.contains("voice") &&
+            (!object["voice"].is_string() || object["voice"].get<std::string_view>() != engine->voice()))
+            throw InvalidPayload{};
+        if (object.contains("recipe")) {
+            if (!object["recipe"].is_string()) throw InvalidPayload{};
+            const auto recipe = object["recipe"].get<std::string_view>();
+            if (recipe.empty() || recipe.size() > 128 ||
+                !std::all_of(recipe.begin(), recipe.end(),
+                             [](unsigned char c) { return c > 0x20 && c < 0x7f; }))
+                throw InvalidPayload{};
+            if (recipe != engine->recipe()) throw StaleRecipe{};
+        }
     }
     bool ogg_opus = false;
     if (object.contains("audioFormat")) {
@@ -3086,6 +3088,7 @@ struct GatewayState {
             const auto& catalogs = *active_gen->catalogs;
             const auto& adaptive_live = catalogs.adaptive_live;
             Json live_desc = describe(*active_live, true);
+            live_desc["recipePrecondition"] = true;
             Json result{{"apiVersion",1},{"maxTextCodePoints",max_text},{"live",std::move(live_desc)}};
             result["offline"]=nullptr;
             if (active_gen->offline) {
@@ -3320,8 +3323,38 @@ struct GatewayState {
             if (addons.paragraph_pacing)
                 result["emotionPacing"]={{"version",1},{"recipe",research::paragraph_pacing_recipe},
                     {"textMode",prepared_text_mode},{"scope","paragraph"},{"precision","int8"}};
-            if(addons.emotion && addons.emotion->local() && addons.emotion->available())
-                result["emotionPreparedBlock"]=research::emotion_descriptor(addons.emotion->live.recipe(),true);
+            if (addons.emotion && addons.emotion->local() && addons.emotion->available()) {
+                const auto& primary = research::experiment_voices[0];
+                const auto has_voice = [](const VoiceCatalog& cat, std::string_view id, std::string_view recipe) {
+                    return std::ranges::any_of(cat, [&](const EngineHandle& e) {
+                        return e && e->voice() == id && e->recipe() == recipe &&
+                               e->rate() == static_cast<int>(research::emotion_rate);
+                    });
+                };
+                bool compatible = active_live && active_live->voice() == primary.id &&
+                                  active_live->recipe() == primary.recipe &&
+                                  active_live->rate() == static_cast<int>(research::emotion_rate);
+                if (compatible && active_gen->offline) {
+                    compatible = active_gen->offline->voice() == primary.id &&
+                                 active_gen->offline->recipe() == primary.offline_recipe &&
+                                 active_gen->offline->rate() == static_cast<int>(research::emotion_rate);
+                }
+                if (compatible && !adaptive_live.empty()) {
+                    for (const auto& v : research::experiment_voices) {
+                        if (!has_voice(adaptive_live, v.id, v.recipe)) { compatible = false; break; }
+                    }
+                }
+                if (compatible && !catalogs.adaptive_offline.empty()) {
+                    for (const auto& v : research::experiment_voices) {
+                        if (!has_voice(catalogs.adaptive_offline, v.id, v.adaptive_offline_recipe)) {
+                            compatible = false;
+                            break;
+                        }
+                    }
+                }
+                if (compatible)
+                    result["emotionPreparedBlock"] = research::emotion_descriptor(addons.emotion->live.recipe(), true);
+            }
 #endif
             return wire.json(200,result.dump());
         }

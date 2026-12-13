@@ -23,7 +23,7 @@ Maximum 8 KiB, exact keys, duplicate keys rejected. All paths must already be ab
 ```json
 {
   "schemaVersion": 1,
-  "profile": "operator-local-f16-v1",
+  "profile": "operator-local-f16-v2",
   "source": {
     "repository": "ukr-detect/ukr-emotions-classifier",
     "revision": "8cf6200a552858dddfd7867762a16614cb9b6749",
@@ -52,7 +52,7 @@ Maximum 8 KiB, exact keys, duplicate keys rejected. All paths must already be ab
 
 ## Reader API
 
-After authentication and successful readiness only, a normal GET `/v1/capabilities` adds `emotionPreparedBlock`. It contains the common lab v1 PCM, recipe, voices and bounds fields, plus the required fields `profile: "operator-local-f16-v1"`, `scope: "reader-prepared-block"`, `modelPrecision: "float16"` and `qualityLimitations: ["anger","disgust","surprise"]`. There is no `experimental` key and no normal probe to the laboratory endpoint. Only then may a deliberately opted-in Reader select the exact prepared-block Play and keyed Save/Retry methods in the [verified wire contract](emotion-pacing-block-proposal.md). Client consent and user preference remain independent switches. Ordinary byte-level metadata and synthesis remain unchanged without the manifest.
+After authentication, successful readiness, and verification that the active live/offline/adaptive HolosTTS catalog matches the F16 v2 voice recipes (`holos-fp32-speaker84-r4`, `holos-fp32-speaker43-r4`, and their `-vt135` adaptive offline recipes), a normal GET `/v1/capabilities` adds `emotionPreparedBlock`. It contains `emotionPreparedBlockVersion: 2`, `option: "emotion-pacing-f16-block-v2"`, `emotionRecipe: "emotion-block-f16-v2-<sha256>"`, `voiceTransitionPauseMs: 135`, PCM and bounds fields, `voices` entries with `voice`, `recipe`, `offlineRecipe`, `adaptiveOfflineRecipe`, `speaker`, and `backend`, plus `profile: "operator-local-f16-v2"`, `scope: "reader-prepared-block"`, `modelPrecision: "float16"` and `qualityLimitations: ["anger","disgust","surprise"]`. Existing on-disk operator manifests with `profile: "operator-local-f16-v1"` remain accepted for backward compatibility. There is no `experimental` key and no normal probe to the laboratory endpoint. Only then may a deliberately opted-in Reader select the exact prepared-block Play and keyed Save/Retry methods in the [verified wire contract](emotion-pacing-block-proposal.md). Client consent and user preference remain independent switches. Ordinary byte-level metadata and synthesis remain unchanged without the manifest.
 
 This is one decision on Reader-final normalized prepared logical text per block, not local role-by-role classification. The original model's unquantized F16 weights are not FP32; the dry Holos synthesis engine remains FP32. Author-intent evaluation found 0/6 Anger and 0/6 Disgust, with weaker Surprise. Users should be told the classifier may misread emotions including these categories; the feature must not imply high accuracy. Do not silently substitute another model, reclassify raw text, or send dry PCM as paced success. No mixed add-ons, automatic whole-book batching beyond proven limits, real-telephone qualification or live service change is claimed.
 

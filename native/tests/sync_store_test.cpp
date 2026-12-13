@@ -1134,6 +1134,130 @@ void test_s123_history_rotation_boundary_and_capacity_exhaustion() {
     std::filesystem::remove_all(tmp);
 }
 
+void test_s154_pull_final_page_exact_byte_budget() {
+    auto run_case = [](int delta_from_budget, std::size_t expected_first_page_events, bool expected_first_has_more) {
+        const auto tmp = make_temp_dir("s154");
+        {
+            auto store_ptr = std::make_shared<SyncStore>(tmp);
+            SyncStore& store = *store_ptr;
+            const std::string note_31500(31500, 'a');
+            auto make_batch = [](int idx, const std::string& note) {
+                return Json{
+                    {"deviceId", "reader"},
+                    {"events", Json::array({
+                        {
+                            {"eventId", "e" + std::to_string(idx)},
+                            {"syncId", "s" + std::to_string(idx)},
+                            {"op", "upsert"},
+                            {"baseRevision", 0},
+                            {"editionGroupId", "work:test|author"},
+                            {"clientUpdatedAtMs", 1234567890123LL},
+                            {"entityType", "annotation"},
+                            {"payload", {{"noteText", note}}},
+                        }
+                    })}
+                };
+            };
+
+            for (int i = 0; i < 12; ++i) {
+                require(store.push_events(holos::default_sync_owner_id, make_batch(i, note_31500).dump()).status == 200,
+                        "s154 seed first 12 events");
+            }
+            // Measure exact serialized size of the 12 events + empty 13th event dynamically
+            // so serverReceivedAtMs width never makes the boundary brittle.
+            auto probe12 = store.pull_events(holos::default_sync_owner_id, 0, 100);
+            require(probe12.status == 200, "s154 probe12");
+            // Push a temporary probe in a sibling dir to measure event 13 overhead with empty noteText,
+            // or compute from event 11's serialized JSON (same schema, 2-digit serverSeq=13 vs 12,
+            // same length eventId/syncId "e12"/"s12" vs "e11"/"s11").
+            const auto jp12 = Json::parse(probe12.body_json);
+            const auto& ev11 = jp12["events"].at(11);
+            Json ev12_empty = ev11;
+            ev12_empty["serverSeq"] = 13;
+            ev12_empty["eventId"] = "e12";
+            ev12_empty["syncId"] = "s12";
+            ev12_empty["payload"]["noteText"] = "";
+            // Envelope for 13 events with latestSeq=13 (same 2-digit width as 12) and hasMore=false:
+            // probe12.body_json already has latestSeq=12 (2 digits) and hasMore=false.
+            const std::size_t base_13_bytes = probe12.body_json.size() + 1u + ev12_empty.dump().size();
+            require(base_13_bytes < sync_max_pull_response_bytes, "s154 base_13_bytes < budget");
+            const std::size_t pad_len =
+                static_cast<std::size_t>(static_cast<std::int64_t>(sync_max_pull_response_bytes - base_13_bytes) + delta_from_budget);
+
+            require(store.push_events(holos::default_sync_owner_id, make_batch(12, std::string(pad_len, 'a')).dump()).status == 200,
+                    "s154 seed 13th boundary event");
+
+            // Native SyncStore check
+            auto status_res = store.status(holos::default_sync_owner_id);
+            require(status_res.status == 200, "s154 status 200");
+            const auto advertised_max = Json::parse(status_res.body_json).value("maxPullResponseBytes", std::size_t{0});
+            require(advertised_max == sync_max_pull_response_bytes, "s154 advertised maxPullResponseBytes");
+
+            auto p1 = store.pull_events(holos::default_sync_owner_id, 0, 100);
+            require(p1.status == 200, "s154 native pull page 1");
+            require(p1.body_json.size() <= advertised_max,
+                    "s154 native page 1 exceeds budget: " + std::to_string(p1.body_json.size()));
+            auto jp1 = Json::parse(p1.body_json);
+            require(jp1["events"].size() == expected_first_page_events, "s154 native page 1 event count");
+            require(jp1.value("hasMore", false) == expected_first_has_more, "s154 native page 1 hasMore");
+            if (delta_from_budget == 0) {
+                require(p1.body_json.size() == advertised_max, "s154 exact 393216 final page fits");
+            }
+
+            // HTTP transport check via Gateway
+            auto engine = std::make_shared<DummyEngine>();
+            const std::string token = "s154-token-0123456789abcdef0123456789abcdef";
+            holos::AudioAddonEngines addons;
+            addons.sync_store = store_ptr;
+            holos::Gateway gw("127.0.0.1", 0, token, engine, {}, {}, std::move(addons));
+            std::thread srv([&]() { gw.serve(); });
+            const auto port = gw.port();
+
+            auto http_status = http_request(port, "GET", "/v1/sync/status", token);
+            require(http_status.status == 200, "s154 HTTP status 200");
+            const auto http_max = Json::parse(http_status.body).value("maxPullResponseBytes", std::size_t{0});
+            require(http_max == sync_max_pull_response_bytes, "s154 HTTP advertised maxPullResponseBytes");
+
+            std::uint64_t cursor = 0;
+            std::size_t total_events = 0;
+            bool has_more = true;
+            std::size_t page = 0;
+            while (has_more) {
+                auto resp = http_request(
+                    port, "GET", "/v1/sync/events?since=" + std::to_string(cursor) + "&limit=100", token);
+                require(resp.status == 200, "s154 HTTP pull 200");
+                require(resp.body.size() <= http_max,
+                        "s154 HTTP uncompressed body exceeds advertised max: " + std::to_string(resp.body.size()));
+                auto j = Json::parse(resp.body);
+                if (page == 0) {
+                    require(j["events"].size() == expected_first_page_events, "s154 HTTP page 1 event count");
+                    require(j.value("hasMore", false) == expected_first_has_more, "s154 HTTP page 1 hasMore");
+                } else {
+                    require(j["events"].size() == 1, "s154 HTTP page 2 returns only event 13");
+                    require(!j.value("hasMore", true), "s154 HTTP page 2 hasMore=false");
+                }
+                for (const auto& ev : j["events"]) {
+                    const auto seq = ev.value("serverSeq", std::uint64_t{0});
+                    require(seq == cursor + 1, "s154 strict sequential delivery");
+                    cursor = seq;
+                    ++total_events;
+                }
+                has_more = j.value("hasMore", false);
+                ++page;
+            }
+            require(total_events == 13 && cursor == 13, "s154 final cursor reaches 13");
+
+            gw.stop();
+            srv.join();
+        }
+        std::filesystem::remove_all(tmp);
+    };
+
+    run_case(0, 13, false);   // 393,216 bytes -> fits on 1 page
+    run_case(1, 12, true);    // 393,217 bytes -> 12 events + hasMore=true, then event 13
+    run_case(2, 12, true);    // 393,218 bytes -> 12 events + hasMore=true, then event 13
+}
+
 int main() {
     ::signal(SIGPIPE, SIG_IGN);
     test_store_owner_isolation_conflicts_and_restart();
@@ -1146,6 +1270,7 @@ int main() {
     test_s74_byte_bounded_pull_pages_and_max_single_event();
     test_s122_generation_marker_failure_after_commit();
     test_s123_history_rotation_boundary_and_capacity_exhaustion();
+    test_s154_pull_final_page_exact_byte_budget();
     std::cout << "sync_store_test: PASS\n";
     return 0;
 }

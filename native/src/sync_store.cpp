@@ -523,10 +523,12 @@ SyncResponse SyncStore::pull_events(
         // Compute exact JSON envelope overhead so the serialized page never exceeds
         // max_response_bytes when returning > 1 event (while always allowing at least
         // 1 valid event so forward progress is guaranteed, #74).
+        // Budget with hasMore=false (1 byte longer than true) so a final page at the
+        // exact byte ceiling never overflows (#154).
         const Json empty_envelope{
             {"since", since_seq},
             {"latestSeq", log.latest_seq},
-            {"hasMore", true},
+            {"hasMore", false},
             {"events", Json::array()},
         };
         std::size_t current_bytes = empty_envelope.dump().size();

@@ -758,6 +758,17 @@ SyncResponse SyncStore::push_events(std::string_view owner_id_sv, std::string_vi
                     {"lastServerSeq", seq},
                     {"payload", payload},
                 };
+                if (op == "delete" && payload.empty() && ent_it != candidate.entities.end()) {
+                    if (ent_it->second.contains("lastLivePayload") &&
+                        ent_it->second["lastLivePayload"].is_object() &&
+                        !ent_it->second["lastLivePayload"].empty()) {
+                        entity_record["lastLivePayload"] = ent_it->second["lastLivePayload"];
+                    } else if (ent_it->second.contains("payload") &&
+                               ent_it->second["payload"].is_object() &&
+                               !ent_it->second["payload"].empty()) {
+                        entity_record["lastLivePayload"] = ent_it->second["payload"];
+                    }
+                }
                 candidate.entities[entity_key] = entity_record;
 
                 Json log_event{
@@ -880,15 +891,26 @@ SyncAnnotationDelta SyncStore::snapshot_annotations_since(
     const auto since_seq = delta.rebuild ? std::uint64_t{0} : checkpoint->seq;
     if (log.latest_seq == since_seq) return delta;
 
-    // Identify legacy annotation entities lacking persisted creation timestamps (#160).
+    // Identify legacy annotation entities lacking persisted creation timestamps (#160)
+    // or deleted entities lacking persisted lastLivePayload (#167).
     std::unordered_map<std::string, std::pair<std::int64_t, std::int64_t>> legacy_created;
     std::unordered_set<std::string> missing_created;
+    std::unordered_map<std::string, std::string> legacy_deleted_payload;
+    std::unordered_set<std::string> missing_deleted_payload;
     for (const auto& [_, ent] : log.entities) {
         if (ent.value("entityType", std::string{}) != "annotation") continue;
         const auto last_seq = ent.value("lastServerSeq", std::uint64_t{0});
         if (last_seq <= since_seq) continue;
+        const auto sid = ent.value("syncId", std::string{});
         if (!ent.contains("firstClientUpdatedAtMs") && !ent.contains("firstServerReceivedAtMs")) {
-            missing_created.insert(ent.value("syncId", std::string{}));
+            missing_created.insert(sid);
+        }
+        const bool is_del = ent.value("deleted", false);
+        const bool has_payload = ent.contains("payload") && ent["payload"].is_object() && !ent["payload"].empty();
+        const bool has_last_live = ent.contains("lastLivePayload") && ent["lastLivePayload"].is_object() &&
+            !ent["lastLivePayload"].empty();
+        if (is_del && !has_payload && !has_last_live) {
+            missing_deleted_payload.insert(sid);
         }
     }
     if (!missing_created.empty()) {
@@ -919,6 +941,32 @@ SyncAnnotationDelta SyncStore::snapshot_annotations_since(
             }
         }
     }
+    if (!missing_deleted_payload.empty()) {
+        const auto sync_dir = owner_sync_dir(owner_id);
+        for (auto it = log.events.rbegin(); it != log.events.rend(); ++it) {
+            if (legacy_deleted_payload.size() == missing_deleted_payload.size()) break;
+            if (it->value("entityType", std::string{}) != "annotation") continue;
+            const auto sid = it->value("syncId", std::string{});
+            if (!missing_deleted_payload.contains(sid) || legacy_deleted_payload.contains(sid)) continue;
+            if (it->contains("payload") && (*it)["payload"].is_object() && !(*it)["payload"].empty()) {
+                legacy_deleted_payload.emplace(sid, (*it)["payload"].dump());
+            }
+        }
+        for (auto sit = log.segments.rbegin(); sit != log.segments.rend(); ++sit) {
+            if (legacy_deleted_payload.size() == missing_deleted_payload.size()) break;
+            const auto seg_events = read_segment_events(
+                sync_dir / "segments" / sit->file, max_snapshot_bytes_);
+            for (auto it = seg_events.rbegin(); it != seg_events.rend(); ++it) {
+                if (legacy_deleted_payload.size() == missing_deleted_payload.size()) break;
+                if (it->value("entityType", std::string{}) != "annotation") continue;
+                const auto sid = it->value("syncId", std::string{});
+                if (!missing_deleted_payload.contains(sid) || legacy_deleted_payload.contains(sid)) continue;
+                if (it->contains("payload") && (*it)["payload"].is_object() && !(*it)["payload"].empty()) {
+                    legacy_deleted_payload.emplace(sid, (*it)["payload"].dump());
+                }
+            }
+        }
+    }
 
     for (const auto& [_, ent] : log.entities) {
         if (ent.value("entityType", std::string{}) != "annotation") continue;
@@ -942,8 +990,18 @@ SyncAnnotationDelta SyncStore::snapshot_annotations_since(
             item.first_server_received_at_ms = item.server_received_at_ms;
         }
         item.last_server_seq = last_seq;
-        if (ent.contains("payload") && ent["payload"].is_object()) {
+        if (ent.contains("payload") && ent["payload"].is_object() && !ent["payload"].empty()) {
             item.payload_json = ent["payload"].dump();
+        } else if (item.deleted && ent.contains("lastLivePayload") &&
+                   ent["lastLivePayload"].is_object() && !ent["lastLivePayload"].empty()) {
+            item.payload_json = ent["lastLivePayload"].dump();
+        } else if (item.deleted) {
+            if (const auto pit = legacy_deleted_payload.find(item.sync_id);
+                pit != legacy_deleted_payload.end()) {
+                item.payload_json = pit->second;
+            } else {
+                item.payload_json = "{}";
+            }
         } else {
             item.payload_json = "{}";
         }

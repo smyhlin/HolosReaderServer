@@ -375,7 +375,7 @@ nlohmann::json annotation_record_to_json(const AnnotationRecord& rec) {
             {"utf16End", rec.locator.utf16_end},
             {"cfi", rec.locator.cfi},
             {"progression", rec.locator.progression},
-            {"anchorStatus", rec.locator.anchor_status == "unresolved" ? "unresolved" : "working"},
+            {"anchorStatus", effective_annotation_anchor_status(rec.locator)},
         }},
         {"quote", rec.quote},
         {"note", rec.note},

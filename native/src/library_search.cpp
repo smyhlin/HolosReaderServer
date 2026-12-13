@@ -1535,12 +1535,14 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
             : ("sync-" + sha256_prefix_32(item.sync_id));
 
         AnnotationRecord rec;
+        rec.locator.chapter_index = -1;
+        rec.locator.block_id = -1;
+        rec.locator.anchor_status = "unresolved";
         if (const auto existing = part.annotations.find(ann_id); existing != part.annotations.end()) {
             const auto source = existing->second.source;
             // Only the first replay can infer provenance for overlapping legacy rows.
             if (source == AnnotationSource::direct ||
                 (source == AnnotationSource::legacy && part.synced_checkpoint)) continue;
-            if (!delta.rebuild) rec = existing->second.record;
         }
         rec.id = ann_id;
         rec.deleted = item.deleted;
@@ -1630,7 +1632,7 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
             }
         }
 
-        if (!item.deleted) {
+        if (!item.deleted || !payload.empty()) {
             rec.quote = optional_string(payload, "quote");
             if (rec.quote.empty()) rec.quote = std::move(loc_quote);
             rec.note = optional_string(payload, "noteText");

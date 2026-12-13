@@ -2739,6 +2739,183 @@ void test_s160_preserve_first_synced_creation_timestamp() {
     std::cout << "[PASS] test_s160_preserve_first_synced_creation_timestamp\n";
 }
 
+void test_s167_deleted_sync_annotation_consistency_across_rebuild() {
+    const std::string sha = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const Json upsert_ev{
+        {"eventId", "s167-ev-1"},
+        {"entityType", "annotation"},
+        {"syncId", "s167-ann"},
+        {"bookSha256", sha},
+        {"editionGroupId", "work:Tombstone Book|Author"},
+        {"baseRevision", 0},
+        {"op", "upsert"},
+        {"clientUpdatedAtMs", 1767225600000LL},
+        {"payload", {
+            {"noteText", "Deleted note text"},
+            {"quote", "Deleted quote text"},
+            {"spineIndex", 1},
+            {"blockIndex", 2},
+            {"startOffset", 0},
+            {"endOffset", 4},
+        }},
+    };
+    const Json delete_ev{
+        {"eventId", "s167-ev-2"},
+        {"entityType", "annotation"},
+        {"syncId", "s167-ann"},
+        {"bookSha256", sha},
+        {"editionGroupId", "work:Tombstone Book|Author"},
+        {"baseRevision", 1},
+        {"op", "delete"},
+        {"clientUpdatedAtMs", 1767312000000LL},
+    };
+    const Json orphan_delete_ev{
+        {"eventId", "s167-ev-orphan"},
+        {"entityType", "annotation"},
+        {"syncId", "s167-orphan"},
+        {"bookSha256", sha},
+        {"editionGroupId", "work:Tombstone Book|Author"},
+        {"baseRevision", 0},
+        {"op", "delete"},
+        {"clientUpdatedAtMs", 1767312000000LL},
+    };
+
+    auto verify_all_views = [&](const auto& request, bool expect_orphan) {
+        // Normal list omits deleted rows.
+        const Json normal_list = request("GET", "/v1/annotations");
+        assert(normal_list["annotations"].empty());
+
+        // Search returns 0 hits for deleted note/quote text.
+        const Json search_res = request("POST", "/v1/search/query", Json{
+            {"query", "Deleted"}, {"scope", "annotations"}
+        }.dump());
+        assert(search_res["hits"].empty());
+
+        // Normal export (includeDeleted=false) omits deleted rows.
+        const Json exp_no_del = request(
+            "GET", "/v1/annotations/export?format=json&includeDeleted=false&includeUnresolved=true");
+        assert(exp_no_del["annotations"].empty());
+
+        // List with includeDeleted=true.
+        const Json del_list = request("GET", "/v1/annotations?includeDeleted=true");
+        assert(del_list["annotations"].size() == (expect_orphan ? 2u : 1u));
+        bool saw_placed = false, saw_orphan = false;
+        for (const Json& a : del_list["annotations"]) {
+            assert(a["deleted"] == true);
+            if (a["id"] == "s167-ann") {
+                assert(a["locator"]["anchorStatus"] == "working");
+                assert(a["locator"]["chapterIndex"] == 1);
+                assert(a["locator"]["blockId"] == 2);
+                assert(a["locator"]["utf16Start"] == 0);
+                assert(a["locator"]["utf16End"] == 4);
+                assert(a["note"] == "Deleted note text");
+                assert(a["quote"] == "Deleted quote text");
+                saw_placed = true;
+            } else if (a["id"] == "s167-orphan") {
+                assert(a["locator"]["anchorStatus"] == "unresolved");
+                assert(a["locator"]["chapterIndex"] == -1);
+                assert(a["locator"]["blockId"] == -1);
+                assert(a["note"] == "");
+                assert(a["quote"] == "");
+                saw_orphan = true;
+            }
+        }
+        assert(saw_placed);
+        assert(saw_orphan == expect_orphan);
+
+        // Resolved-only export with includeDeleted=true includes s167-ann and excludes s167-orphan.
+        const Json exp_resolved = request(
+            "GET", "/v1/annotations/export?format=json&includeDeleted=true&includeUnresolved=false");
+        assert(exp_resolved["annotations"].size() == 1);
+        const Json& ra = exp_resolved["annotations"][0];
+        assert(ra["id"] == "s167-ann");
+        assert(ra["deleted"] == true);
+        assert(ra["locator"]["anchorStatus"] == "working");
+        assert(ra["locator"]["chapterIndex"] == 1);
+        assert(ra["locator"]["blockId"] == 2);
+        assert(ra["locator"]["utf16Start"] == 0);
+        assert(ra["locator"]["utf16End"] == 4);
+        assert(ra["note"] == "Deleted note text");
+        assert(ra["quote"] == "Deleted quote text");
+
+        // Export with includeDeleted=true & includeUnresolved=true includes both with matching anchorStatus.
+        const Json exp_all = request(
+            "GET", "/v1/annotations/export?format=json&includeDeleted=true&includeUnresolved=true");
+        assert(exp_all["annotations"].size() == (expect_orphan ? 2u : 1u));
+        for (const Json& a : exp_all["annotations"]) {
+            if (a["id"] == "s167-ann") {
+                assert(a["locator"]["anchorStatus"] == "working");
+                assert(a["locator"]["chapterIndex"] == 1);
+                assert(a["locator"]["blockId"] == 2);
+            } else if (a["id"] == "s167-orphan") {
+                assert(a["locator"]["anchorStatus"] == "unresolved");
+                assert(a["locator"]["chapterIndex"] == -1);
+                assert(a["locator"]["blockId"] == -1);
+            }
+        }
+    };
+
+    // Scenario 1: Separate POSTs with existing projection.
+    TempDir tmp_sep("s167_sep");
+    with_search_gateway(tmp_sep.path, [&](const auto& request) {
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "dev-s167"}, {"events", Json::array({upsert_ev})}
+        }.dump());
+        const Json live_list = request("GET", "/v1/annotations");
+        assert(live_list["annotations"].size() == 1);
+
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "dev-s167"}, {"events", Json::array({delete_ev, orphan_delete_ev})}
+        }.dump());
+        verify_all_views(request, true);
+    });
+
+    // Scenario 2: Restart with existing projection.
+    with_search_gateway(tmp_sep.path, [&](const auto& request) {
+        verify_all_views(request, true);
+    });
+
+    // Scenario 3: Fresh search directory against the same sync journal.
+    std::filesystem::remove_all(tmp_sep.path / "search");
+    with_search_gateway(tmp_sep.path, [&](const auto& request) {
+        verify_all_views(request, true);
+    });
+
+    // Scenario 4: Restart after fresh projection is persisted.
+    with_search_gateway(tmp_sep.path, [&](const auto& request) {
+        verify_all_views(request, true);
+    });
+
+    // Scenario 4b: Legacy state.json without lastLivePayload + fresh search directory (recovers from journal).
+    std::filesystem::remove_all(tmp_sep.path / "search");
+    for (const auto& entry : std::filesystem::directory_iterator(tmp_sep.path / "sync" / "owners")) {
+        const auto st_path = entry.path() / "sync" / "state.json";
+        if (!std::filesystem::exists(st_path)) continue;
+        std::ifstream ifs(st_path);
+        Json st = Json::parse(ifs);
+        for (auto& [k, ent] : st["entities"].items()) {
+            ent.erase("lastLivePayload");
+        }
+        std::ofstream ofs(st_path, std::ios::trunc);
+        ofs << st.dump();
+    }
+    with_search_gateway(tmp_sep.path, [&](const auto& request) {
+        verify_all_views(request, true);
+    });
+
+    // Scenario 5: Both upsert and delete in ONE single POST in a separate empty store.
+    TempDir tmp_batch("s167_batch");
+    with_search_gateway(tmp_batch.path, [&](const auto& request) {
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "dev-s167"},
+            {"events", Json::array({upsert_ev, delete_ev, orphan_delete_ev})}
+        }.dump());
+        verify_all_views(request, true);
+    });
+
+    std::cout << "[PASS] test_s167_deleted_sync_annotation_consistency_across_rebuild\n";
+}
+
 } // namespace
 
 int main() {
@@ -2762,6 +2939,7 @@ int main() {
     test_s155_synced_annotations_stay_out_of_different_edition();
     test_s159_synced_paragraph_anchors_separate_from_chapter_ids();
     test_s160_preserve_first_synced_creation_timestamp();
+    test_s167_deleted_sync_annotation_consistency_across_rebuild();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

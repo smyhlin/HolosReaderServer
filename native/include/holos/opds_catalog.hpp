@@ -38,10 +38,12 @@ public:
     static constexpr std::size_t kMaxXmlBytes = 2 * 1024 * 1024;
     static constexpr std::size_t kMaxCoverBytes = 8 * 1024 * 1024;
 
-    explicit OpdsCatalog(std::filesystem::path library_dir);
+    explicit OpdsCatalog(std::filesystem::path library_dir, std::string base_path = {});
     ~OpdsCatalog();
 
     const std::filesystem::path& root() const noexcept { return root_; }
+    const std::string& base_path() const noexcept { return base_path_; }
+    static std::string normalize_base_path(std::string_view raw);
 
     // Renders an Atom OPDS 1.2 acquisition feed for 1-indexed page and page_size.
     std::string render_feed(std::size_t page, std::size_t page_size) const;
@@ -75,6 +77,7 @@ private:
     std::optional<std::filesystem::path> find_book_path(std::string_view book_id) const;
 
     std::filesystem::path root_;
+    std::string base_path_;
     std::string instance_nonce_;
     mutable std::mutex cache_mutex_;
     mutable MetadataCache meta_cache_;

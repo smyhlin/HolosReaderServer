@@ -878,7 +878,45 @@ struct OpdsCatalog::SnapshotEntry {
     std::chrono::steady_clock::time_point last_used_at;
 };
 
-OpdsCatalog::OpdsCatalog(std::filesystem::path library_dir) {
+std::string OpdsCatalog::normalize_base_path(std::string_view raw) {
+    if (raw.empty() || raw == "/") return {};
+    if (raw.size() > 256 || raw.front() != '/') {
+        throw RuntimeError("invalid_opds_base_path");
+    }
+    std::string_view trimmed = raw;
+    if (trimmed.size() > 1 && trimmed.back() == '/') {
+        trimmed.remove_suffix(1);
+    }
+    if (trimmed.empty() || trimmed == "/") {
+        throw RuntimeError("invalid_opds_base_path");
+    }
+    for (char c : trimmed) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        const bool ok = (uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z') ||
+                        (uc >= '0' && uc <= '9') || c == '/' || c == '-' ||
+                        c == '_' || c == '.' || c == '~';
+        if (!ok) {
+            throw RuntimeError("invalid_opds_base_path");
+        }
+    }
+    // Reject empty segments ("//"), "." and ".." segments.
+    std::size_t pos = 1;
+    while (pos <= trimmed.size()) {
+        const std::size_t slash = trimmed.find('/', pos);
+        const std::string_view seg = (slash == std::string_view::npos)
+            ? trimmed.substr(pos)
+            : trimmed.substr(pos, slash - pos);
+        if (seg.empty() || seg == "." || seg == "..") {
+            throw RuntimeError("invalid_opds_base_path");
+        }
+        if (slash == std::string_view::npos) break;
+        pos = slash + 1;
+    }
+    return std::string(trimmed);
+}
+
+OpdsCatalog::OpdsCatalog(std::filesystem::path library_dir, std::string base_path)
+    : base_path_(normalize_base_path(base_path)) {
     std::error_code ec;
     if (library_dir.empty() || !std::filesystem::exists(library_dir, ec) ||
         !std::filesystem::is_directory(library_dir, ec)) {
@@ -1182,20 +1220,20 @@ std::string OpdsCatalog::format_feed_xml(const FeedSnapshot& snapshot, std::size
         << "  <id>urn:holos:opds:catalog</id>\n"
         << "  <title>Holos Library</title>\n"
         << "  <updated>" << format_rfc3339_utc(snapshot.latest_mtime) << "</updated>\n"
-        << "  <link rel=\"self\" href=\"/v1/opds/catalog.xml?page=" << page
+        << "  <link rel=\"self\" href=\"" << base_path_ << "/v1/opds/catalog.xml?page=" << page
         << "&amp;page_size=" << page_size
         << "&amp;rev=" << rev
         << "\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n"
-        << "  <link rel=\"start\" href=\"/v1/opds/catalog.xml\""
+        << "  <link rel=\"start\" href=\"" << base_path_ << "/v1/opds/catalog.xml\""
         << " type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n";
     if (has_prev) {
-        xml << "  <link rel=\"previous\" href=\"/v1/opds/catalog.xml?page=" << (page - 1)
+        xml << "  <link rel=\"previous\" href=\"" << base_path_ << "/v1/opds/catalog.xml?page=" << (page - 1)
             << "&amp;page_size=" << page_size
             << "&amp;rev=" << rev
             << "\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n";
     }
     if (has_next) {
-        xml << "  <link rel=\"next\" href=\"/v1/opds/catalog.xml?page=" << (page + 1)
+        xml << "  <link rel=\"next\" href=\"" << base_path_ << "/v1/opds/catalog.xml?page=" << (page + 1)
             << "&amp;page_size=" << page_size
             << "&amp;rev=" << rev
             << "\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n";
@@ -1225,12 +1263,12 @@ std::string OpdsCatalog::format_feed_xml(const FeedSnapshot& snapshot, std::size
         std::ostringstream tail_ss;
         tail_ss << "    <updated>" << format_rfc3339_utc(book.version.mtime_sec) << "</updated>\n";
         if (has_cover) {
-            tail_ss << "    <link rel=\"http://opds-spec.org/image\" href=\"/v1/opds/books/"
+            tail_ss << "    <link rel=\"http://opds-spec.org/image\" href=\"" << base_path_ << "/v1/opds/books/"
                     << book.id << "/cover?edition=" << edition << "\" type=\"" << xml_escape(cover->mime) << "\"/>\n"
-                    << "    <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"/v1/opds/books/"
+                    << "    <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"" << base_path_ << "/v1/opds/books/"
                     << book.id << "/cover?edition=" << edition << "\" type=\"" << xml_escape(cover->mime) << "\"/>\n";
         }
-        tail_ss << "    <link rel=\"http://opds-spec.org/acquisition\" href=\"/v1/opds/books/"
+        tail_ss << "    <link rel=\"http://opds-spec.org/acquisition\" href=\"" << base_path_ << "/v1/opds/books/"
                 << book.id << "/download"
                 << (digest.empty() ? "?edition=" : "?sha256=") << (digest.empty() ? std::string_view(edition) : digest)
                 << "\" type=\"application/epub+zip\" length=\""

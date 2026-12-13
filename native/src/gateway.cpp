@@ -268,10 +268,15 @@ std::optional<OwnerIdentity> authenticate_request(const Request& request, OwnerR
     return std::nullopt;
 }
 
-bool is_opds_path(std::string_view raw_path) {
+std::optional<std::string_view> strip_opds_base_path(std::string_view raw_path, std::string_view base_path) {
     const auto q = raw_path.find('?');
     const auto p = (q == std::string_view::npos) ? raw_path : raw_path.substr(0, q);
-    return p == "/v1/opds" || p.starts_with("/v1/opds/");
+    if (p == "/v1/opds" || p.starts_with("/v1/opds/")) return p;
+    if (!base_path.empty() && p.starts_with(base_path)) {
+        const auto rem = p.substr(base_path.size());
+        if (rem == "/v1/opds" || rem.starts_with("/v1/opds/")) return rem;
+    }
+    return std::nullopt;
 }
 
 std::optional<std::string> decode_base64_strict(std::string_view input) {
@@ -1837,7 +1842,9 @@ struct GatewayState {
         if (!addons.opds_catalog) return wire.error(404, "not_found");
         if (request.method != "GET") return wire.error(404, "not_found");
         const auto qpos = request.path.find('?');
-        const auto path = (qpos == std::string_view::npos) ? request.path : request.path.substr(0, qpos);
+        const auto stripped = strip_opds_base_path(request.path, addons.opds_catalog->base_path());
+        if (!stripped) return wire.error(404, "not_found");
+        const auto path = *stripped;
         const auto query = (qpos == std::string_view::npos) ? std::string_view{} : request.path.substr(qpos + 1);
 
         if (path == "/v1/opds" || path == "/v1/opds/" || path == "/v1/opds/catalog.xml") {
@@ -2988,7 +2995,10 @@ struct GatewayState {
             // Backend is a fixed implementation label, not request metadata.
             return wire.json(200, nlohmann::json{{"status","ready"},{"backend",profiles->active()->live->backend()}}.dump());
         }
-        if (is_opds_path(request.path)) {
+        const std::string_view opds_bp = addons.opds_catalog
+            ? std::string_view(addons.opds_catalog->base_path())
+            : std::string_view{};
+        if (strip_opds_base_path(request.path, opds_bp).has_value()) {
             if (owners && !authenticate_opds(request, *owners)) {
                 if (!addons.opds_catalog)
                     return wire.error(401, "unauthorized", "WWW-Authenticate: Bearer\r\n");
@@ -3084,12 +3094,17 @@ struct GatewayState {
                                              {"maxChapters",256},{"maxBlocksPerChapter",1024},{"maxSegmentsPerBlock",16}});
             }
             if (addons.opds_catalog) {
-                result["opds"] = {
+                const auto& bp = addons.opds_catalog->base_path();
+                Json opds_cap = {
                     {"version", 1},
-                    {"catalog", "/v1/opds/catalog.xml"},
+                    {"catalog", bp + "/v1/opds/catalog.xml"},
                     {"mediaType", "application/atom+xml;profile=opds-catalog;kind=acquisition"},
                     {"readOnly", true}
                 };
+                if (!bp.empty()) {
+                    opds_cap["basePath"] = bp;
+                }
+                result["opds"] = std::move(opds_cap);
             }
             if (addons.dictionary_service) {
                 Json sources = Json::array();

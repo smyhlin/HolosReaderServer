@@ -168,7 +168,20 @@ Because controls are carried as a separate structured JSON object rather than in
 
 When configured with `--opds-library-dir <path>` (or `HOLOS_OPDS_LIBRARY_DIR`), the gateway serves a read-only Atom OPDS 1.2 acquisition catalog for EPUB files inside that directory. When omitted, all `/v1/opds*` routes return `404` and `GET /v1/capabilities` omits `opds`.
 
-- **Capability**: When enabled, `GET /v1/capabilities` includes `"opds": {"version": 1, "catalog": "/v1/opds/catalog.xml", "mediaType": "application/atom+xml;profile=opds-catalog;kind=acquisition", "readOnly": true}`.
+- **Capability**: When enabled, `GET /v1/capabilities` includes `"opds": {"version": 1, "catalog": "/v1/opds/catalog.xml", "mediaType": "application/atom+xml;profile=opds-catalog;kind=acquisition", "readOnly": true}`. When `--opds-base-path <prefix>` (or `HOLOS_OPDS_BASE_PATH`) is configured to a non-root mount prefix (e.g., `/shelf` or `/shelf/`), `opds.catalog` becomes `"/shelf/v1/opds/catalog.xml"` and `"basePath": "/shelf"` is included.
+- **Reverse-proxy subpath mount (`--opds-base-path` / `HOLOS_OPDS_BASE_PATH`)**:
+  - Defaults to root (`""`). Accepts a validated URL path prefix starting with `/` (`<= 256` bytes, characters `[A-Za-z0-9._~/-]`, no `//`, `.`, `..`, query `?`, fragment `#`, or whitespace; trailing `/` normalized away; invalid values fail startup with `invalid_opds_base_path`).
+  - All emitted OPDS Atom links (`self`, `start`, `previous`, `next`, `image`, `image/thumbnail`, `acquisition`) are prefixed with the configured base path while preserving `page`, `page_size`, `rev`, `edition`, `sha256`, and the 2 MiB feed budget.
+  - Untrusted client/forwarded headers (`X-Forwarded-Prefix`, `X-Forwarded-Host`, `Forwarded`) are never trusted or used to rewrite OPDS links.
+  - The gateway accepts OPDS requests on both `/v1/opds*` (strip-prefix proxy) and `<basePath>/v1/opds*` (pass-through-prefix proxy) with identical Bearer/Basic auth, book ID, revision, edition, and SHA-256 verification.
+  - Example NGINX reverse-proxy config for mounting under `/shelf/`:
+    ```nginx
+    location /shelf/ {
+        proxy_pass http://127.0.0.1:8787/; # strips /shelf/ before forwarding
+        proxy_set_header Host $host;
+    }
+    ```
+    (With `--opds-base-path /shelf/` set on `holos-reader-server`, or `proxy_pass http://127.0.0.1:8787;` for pass-through.)
 - **Endpoints**:
   - `GET /v1/opds`, `GET /v1/opds/`, `GET /v1/opds/catalog.xml` (query params `page` 1-indexed, `page_size` `1..100`, default `20`): returns Atom OPDS 1.2 XML (`application/atom+xml;profile=opds-catalog;kind=acquisition;charset=utf-8`, bounded `<= 2,097,152` bytes per page by UTF-8-safely bounding display metadata while preserving full IDs, revision tokens, acquisition hashes, and cover links) with parsed OPF metadata (filename fallback), cover links when present, and EPUB acquisition links. Follow the feed's `next` and `previous` links to keep the same catalog revision; unpinned visits to an unchanged catalog state reuse the live revision token instead of displacing active snapshots, and `410 {"error":"opds_revision_expired"}` means the client must start again with a fresh feed. In-library file symlinks do not add duplicate rows; separate EPUBs with the same title remain distinct editions.
   - `GET /v1/opds/books/{id}/cover[?edition=<64-hex>]`: returns the EPUB's cover image (`image/jpeg`, `image/png`, `image/webp`, or `image/gif`). The catalog includes an opaque edition token in image and thumbnail links; a bound cover that is no longer available returns `410 {"error":"opds_edition_changed"}`. A bare cover URL still serves the current cover, or `404` if absent.

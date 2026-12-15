@@ -15,7 +15,7 @@ void bind_api(const std::filesystem::path& path) {
     std::call_once(once, [&] {
         // The main program keeps this library loaded until process exit. ORT's
         // wrappers share its API table and it must outlive all ORT values.
-        auto* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        auto* library = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
         if (!library) throw RuntimeError("ort_runtime_load_failed");
         using GetApi = const OrtApiBase* (*)();
         const auto get_api = reinterpret_cast<GetApi>(dlsym(library,"OrtGetApiBase"));
@@ -40,8 +40,10 @@ public:
         options.SetInterOpNumThreads(1);
         options.AddConfigEntry("session.intra_op.allow_spinning","0");
         options.SetGraphOptimizationLevel(ORT_ENABLE_ALL);
-        if (config.provider != OrtProvider::cpu) {
+        if (config.provider != OrtProvider::cpu && config.provider != OrtProvider::cuda) {
             // Never silently fall back to CPU when an explicit GPU provider was requested.
+            // CUDA EP already hard-fails in AppendExecutionProvider_CUDA_V2 when unavailable,
+            // while Holos ONNX graphs keep lightweight scalar/shape nodes on CPU EP.
             options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
         }
         switch (config.provider) {
@@ -53,9 +55,9 @@ public:
                 Ort::ThrowOnError(api.CreateCUDAProviderOptions(&raw));
                 std::unique_ptr<OrtCUDAProviderOptionsV2,decltype(api.ReleaseCUDAProviderOptions)> provider(raw,api.ReleaseCUDAProviderOptions);
                 auto id=std::to_string(config.device_id);
-                const char* keys[]={"device_id","cudnn_conv_algo_search"};
-                const char* vals[]={id.c_str(),"HEURISTIC"};
-                Ort::ThrowOnError(api.UpdateCUDAProviderOptions(provider.get(),keys,vals,2));
+                const char* keys[]={"device_id","cudnn_conv_algo_search","arena_extend_strategy"};
+                const char* vals[]={id.c_str(),"HEURISTIC","kSameAsRequested"};
+                Ort::ThrowOnError(api.UpdateCUDAProviderOptions(provider.get(),keys,vals,3));
                 options.AppendExecutionProvider_CUDA_V2(*provider);
                 break;
             }

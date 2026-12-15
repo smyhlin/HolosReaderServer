@@ -12,8 +12,10 @@
 #include <vector>
 
 namespace holos::research {
+inline constexpr std::uint32_t emotion_prepared_block_version=2;
+inline constexpr std::uint32_t emotion_voice_transition_pause_ms=135;
 inline constexpr std::string_view emotion_mode="reader-prepared-v1";
-inline constexpr std::string_view emotion_option="emotion-pacing-f16-block-v1";
+inline constexpr std::string_view emotion_option="emotion-pacing-f16-block-v2";
 inline constexpr std::size_t emotion_token_cap=128, emotion_segment_cap=8,
                              emotion_text_cap=16384, emotion_job_block_cap=64;
 inline constexpr std::uint32_t emotion_rate=24000;
@@ -23,7 +25,7 @@ inline constexpr std::uintmax_t pinned_f16_graph_bytes=1120224008;
 inline constexpr std::string_view pinned_f16_source="ukr-detect/ukr-emotions-classifier";
 inline constexpr std::string_view pinned_f16_source_revision="8cf6200a552858dddfd7867762a16614cb9b6749";
 struct Voice {
-    std::string_view id, recipe;
+    std::string_view id, recipe, offline_recipe, adaptive_offline_recipe;
     HolosPreset preset;
 };
 struct Segment {
@@ -93,7 +95,7 @@ Digest final_receipt(const Digest& request,const Digest& input_plan,const Digest
 class BlockEngine {
 public:
     BlockEngine(PacingClassifier& classifier, SpeechModel& synth,
-                std::span<const Voice> voices);
+                std::span<const Voice> voices, bool offline_mode = false);
     Decision plan(const Block&,Access,Clock::time_point deadline,const Stop&);
     void render(const Block&,const Decision&,const Stop&,const SpeechModel::Emit&);
     std::string recipe() const;
@@ -104,6 +106,7 @@ private:
     PacingClassifier& classifier_;
     SpeechModel& synth_;
     std::vector<Voice> voices_;
+    bool offline_mode_=false;
 };
 // Exact model policy, exposed only to this asset-gated research executable.
 } // namespace holos::research

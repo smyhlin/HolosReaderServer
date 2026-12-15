@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import subprocess
@@ -25,9 +26,8 @@ output.mkdir(mode=0o700, parents=True, exist_ok=True)
 mode = "reader-prepared-v1"
 text = "Це коротке речення для перевірки українського голосу."
 token = secrets.token_hex(32)
-recipe = "holos-fp32-speaker84-flashsr-pcm16-r1"
 voice = "holos-uk"
-options = {"audioAddonVersion":1,"audioAddons":["flashsr"],"textMode":mode,"recipe":recipe}
+options = {"audioAddonVersion":1,"audioAddons":["flashsr"],"textMode":mode}
 
 
 def sha(data):
@@ -116,9 +116,17 @@ with running(adaptive=False) as request:
     assert cap["live"]==defaults["live"]
     assert cap["offline"]["sampleRate"]==24000
     assert "adaptiveVoices" not in cap
+    addons=cap["audioAddons"]
+    assert addons["version"]==1
+    live,=addons["live"]
+    offline,=addons["offline"]
+    recipe=live["recipe"]
+    assert re.fullmatch(r"holos-fp32-speaker84-flashsr-pcm16-r[1-9][0-9]*",recipe)
+    options["recipe"]=recipe
     profile={"voice":voice,"recipe":recipe,"sampleRate":48000,"backend":"ort-cpu","channels":1,
              "format":"pcm_s16le","textModes":[mode],"model":"holos-tts","addons":["flashsr"]}
-    assert cap["audioAddons"]=={"version":1,"live":[profile],"offline":[profile]}
+    for descriptor in (live,offline):
+        assert {k:descriptor[k] for k in profile}==profile
     for delta,code,error in [
         ({"audioAddons":["emotion-pacing"]},422,"audio_addon_unavailable"),
         ({"audioAddons":["flashsr","flashsr"]},422,"audio_addon_unavailable"),

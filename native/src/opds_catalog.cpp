@@ -5,6 +5,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <openssl/sha.h>
+#include <unicode/normalizer2.h>
+#include <unicode/unistr.h>
 #include <zlib.h>
 
 #include <algorithm>
@@ -150,6 +152,25 @@ bool read_at(int fd, void* data, std::size_t size, std::uint64_t offset) {
 std::string to_lower_ascii(std::string_view s) {
     std::string out(s);
     for (char& c : out) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return out;
+}
+
+std::string fold_title_key(std::string_view s) {
+    icu::UnicodeString us = icu::UnicodeString::fromUTF8(
+        icu::StringPiece(s.data(), static_cast<int32_t>(s.size())));
+    UErrorCode err = U_ZERO_ERROR;
+    if (const icu::Normalizer2* nfc = icu::Normalizer2::getNFCInstance(err); U_SUCCESS(err) && nfc) {
+        icu::UnicodeString composed = nfc->normalize(us, err);
+        if (U_SUCCESS(err)) us = std::move(composed);
+    }
+    us.foldCase();
+    err = U_ZERO_ERROR;
+    if (const icu::Normalizer2* nfc = icu::Normalizer2::getNFCInstance(err); U_SUCCESS(err) && nfc) {
+        icu::UnicodeString composed = nfc->normalize(us, err);
+        if (U_SUCCESS(err)) us = std::move(composed);
+    }
+    std::string out;
+    us.toUTF8String(out);
     return out;
 }
 
@@ -532,7 +553,13 @@ std::vector<XmlElement> scan_xml_elements(std::string_view xml) {
             i = end + 3;
             continue;
         }
-        if (lt + 1 < xml.size() && (xml[lt + 1] == '?' || xml[lt + 1] == '!' || xml[lt + 1] == '/')) {
+        if (lt + 1 < xml.size() && xml[lt + 1] == '?') {
+            const auto end = xml.find("?>", lt + 2);
+            if (end == std::string_view::npos) break;
+            i = end + 2;
+            continue;
+        }
+        if (lt + 1 < xml.size() && (xml[lt + 1] == '!' || xml[lt + 1] == '/')) {
             const auto gt = xml.find('>', lt + 2);
             if (gt == std::string_view::npos) break;
             i = gt + 1;
@@ -562,10 +589,24 @@ std::vector<XmlElement> scan_xml_elements(std::string_view xml) {
             while (scan < xml.size()) {
                 const auto next_lt = xml.find('<', scan);
                 if (next_lt == std::string_view::npos) break;
-                text.append(xml.substr(scan, next_lt - scan));
+                // S158: Decode XML entities once on ordinary character data only.
+                text.append(xml_unescape(xml.substr(scan, next_lt - scan)));
+                if (xml.substr(next_lt, 4) == "<!--") {
+                    const auto cend = xml.find("-->", next_lt + 4);
+                    if (cend == std::string_view::npos) break;
+                    scan = cend + 3;
+                    continue;
+                }
+                if (next_lt + 1 < xml.size() && xml[next_lt + 1] == '?') {
+                    const auto pend = xml.find("?>", next_lt + 2);
+                    if (pend == std::string_view::npos) break;
+                    scan = pend + 2;
+                    continue;
+                }
                 if (xml.substr(next_lt, 9) == "<![CDATA[") {
                     const auto cend = xml.find("]]>", next_lt + 9);
                     if (cend == std::string_view::npos) break;
+                    // S158: Preserve CDATA payload literally without entity unescaping.
                     text.append(xml.substr(next_lt + 9, cend - (next_lt + 9)));
                     scan = cend + 3;
                     continue;
@@ -580,7 +621,7 @@ std::vector<XmlElement> scan_xml_elements(std::string_view xml) {
                 }
                 break;
             }
-            text = trim_ws(xml_unescape(text));
+            text = trim_ws(text);
         }
         result.push_back(XmlElement{lname, std::move(attrs), std::move(text)});
         i = p + 1;
@@ -633,8 +674,103 @@ struct BookMetadata {
     std::vector<CoverCandidateInfo> cover_candidates;
 };
 
+// S174: Decode UTF-16LE/BE (BOM-prefixed or BOM-less XML starting with '<') and UTF-8 BOM
+// into validated, size-bounded UTF-8 before byte-oriented XML scanning.
+std::optional<std::string> decode_xml_to_utf8(std::string_view raw, std::size_t max_decoded_bytes) {
+    if (raw.empty()) return std::string{};
+    const auto b0 = static_cast<unsigned char>(raw[0]);
+    if (raw.size() >= 3 && b0 == 0xEF &&
+        static_cast<unsigned char>(raw[1]) == 0xBB &&
+        static_cast<unsigned char>(raw[2]) == 0xBF) {
+        return std::string(raw.substr(3));
+    }
+    bool is_utf16 = false;
+    bool little_endian = true;
+    std::size_t offset = 0;
+    if (raw.size() >= 2) {
+        const auto b1 = static_cast<unsigned char>(raw[1]);
+        if (b0 == 0xFF && b1 == 0xFE) {
+            is_utf16 = true;
+            little_endian = true;
+            offset = 2;
+        } else if (b0 == 0xFE && b1 == 0xFF) {
+            is_utf16 = true;
+            little_endian = false;
+            offset = 2;
+        } else if (b0 == '<' && b1 == 0x00) {
+            is_utf16 = true;
+            little_endian = true;
+            offset = 0;
+        } else if (b0 == 0x00 && b1 == '<') {
+            is_utf16 = true;
+            little_endian = false;
+            offset = 0;
+        }
+    }
+    if (!is_utf16) {
+        return std::string(raw);
+    }
+    const std::size_t payload_bytes = raw.size() - offset;
+    if ((payload_bytes & 1u) != 0) {
+        return std::nullopt; // Truncated UTF-16 byte stream
+    }
+    std::string out;
+    out.reserve(std::min<std::size_t>(payload_bytes, max_decoded_bytes));
+    auto read_u16 = [&](std::size_t pos) -> std::uint16_t {
+        const auto c0 = static_cast<unsigned char>(raw[pos]);
+        const auto c1 = static_cast<unsigned char>(raw[pos + 1]);
+        return little_endian
+            ? static_cast<std::uint16_t>(c0 | (c1 << 8))
+            : static_cast<std::uint16_t>((c0 << 8) | c1);
+    };
+    auto append_utf8 = [&](std::uint32_t cp) -> bool {
+        if (cp <= 0x7Fu) {
+            if (out.size() + 1 > max_decoded_bytes) return false;
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FFu) {
+            if (out.size() + 2 > max_decoded_bytes) return false;
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            if (out.size() + 3 > max_decoded_bytes) return false;
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0x10FFFFu) {
+            if (out.size() + 4 > max_decoded_bytes) return false;
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            return false;
+        }
+        return true;
+    };
+    for (std::size_t pos = offset; pos < raw.size(); pos += 2) {
+        const std::uint16_t u1 = read_u16(pos);
+        if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+            if (pos + 2 >= raw.size()) return std::nullopt; // Truncated surrogate pair
+            const std::uint16_t u2 = read_u16(pos + 2);
+            if (u2 < 0xDC00u || u2 > 0xDFFFu) return std::nullopt; // Invalid low surrogate
+            pos += 2;
+            const std::uint32_t cp = 0x10000u +
+                ((static_cast<std::uint32_t>(u1 - 0xD800u) << 10) |
+                 static_cast<std::uint32_t>(u2 - 0xDC00u));
+            if (!append_utf8(cp)) return std::nullopt;
+        } else if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
+            return std::nullopt; // Unpaired low surrogate
+        } else {
+            if (!append_utf8(u1)) return std::nullopt;
+        }
+    }
+    return out;
+}
+
 void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
-    const auto container_xml = zip.read_entry("META-INF/container.xml", OpdsCatalog::kMaxXmlBytes);
+    const auto container_raw = zip.read_entry("META-INF/container.xml", OpdsCatalog::kMaxXmlBytes);
+    if (!container_raw) return;
+    const auto container_xml = decode_xml_to_utf8(*container_raw, OpdsCatalog::kMaxXmlBytes);
     if (!container_xml) return;
     std::string opf_rel;
     for (const auto& el : scan_xml_elements(*container_xml)) {
@@ -645,19 +781,43 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
     }
     const auto opf_zip_path = normalize_zip_path({}, opf_rel);
     if (!opf_zip_path) return;
-    const auto opf_xml = zip.read_entry(*opf_zip_path, OpdsCatalog::kMaxXmlBytes);
+    const auto opf_raw = zip.read_entry(*opf_zip_path, OpdsCatalog::kMaxXmlBytes);
+    if (!opf_raw) return;
+    const auto opf_xml = decode_xml_to_utf8(*opf_raw, OpdsCatalog::kMaxXmlBytes);
     if (!opf_xml) return;
     struct ManifestItem { std::string id, href, media_type, properties; };
     std::vector<ManifestItem> manifest;
     std::string epub2_cover_id;
     std::string unique_id_ref;
     std::vector<std::pair<std::string, std::string>> identifiers;
+    std::vector<std::pair<std::string, std::string>> titles;
+    struct CreatorEntry {
+        std::string id;
+        std::string attr_role;
+        std::string name;
+    };
+    std::vector<CreatorEntry> creators;
+    std::vector<std::pair<std::string, std::string>> collections;
+    std::string calibre_series;
+    std::unordered_map<std::string, std::string> title_types;
+    std::unordered_map<std::string, std::string> collection_types;
+    std::unordered_map<std::string, std::string> creator_roles;
+    auto parse_refines_id = [](std::string_view raw) -> std::string {
+        std::string_view t = trim_ws(raw);
+        if (!t.empty() && t.front() == '#') t.remove_prefix(1);
+        return std::string(trim_ws(t));
+    };
     for (const auto& el : scan_xml_elements(*opf_xml)) {
         if (el.name == "package" && unique_id_ref.empty()) {
             unique_id_ref = el.attrs.get("unique-identifier");
-        } else if (el.name == "title" && meta.title.empty() && !el.text.empty()) meta.title = el.text;
-        else if (el.name == "creator" && !el.text.empty()) {
-            if (meta.authors.size() < 16) meta.authors.push_back(el.text);
+        } else if (el.name == "title" && !el.text.empty()) {
+            titles.emplace_back(trim_ws(el.attrs.get("id")), el.text);
+        } else if (el.name == "creator" && !el.text.empty()) {
+            if (creators.size() < 256) {
+                std::string attr_role = trim_ws(el.attrs.get("opf:role"));
+                if (attr_role.empty()) attr_role = trim_ws(el.attrs.get("role"));
+                creators.push_back(CreatorEntry{trim_ws(el.attrs.get("id")), to_lower_ascii(attr_role), el.text});
+            }
         } else if (el.name == "language" && meta.language.empty() && !el.text.empty()) meta.language = el.text;
         else if (el.name == "identifier" && !el.text.empty()) {
             identifiers.emplace_back(el.attrs.get("id"), el.text);
@@ -674,12 +834,89 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
             const auto name = to_lower_ascii(el.attrs.get("name"));
             const auto prop = to_lower_ascii(el.attrs.get("property"));
             if (name == "cover" && epub2_cover_id.empty()) epub2_cover_id = el.attrs.get("content");
-            else if (name == "calibre:series" && meta.series.empty()) meta.series = el.attrs.get("content");
-            else if (prop == "belongs-to-collection" && meta.series.empty() && !el.text.empty()) meta.series = el.text;
+            else if (name == "calibre:series" && calibre_series.empty()) {
+                calibre_series = trim_ws(el.attrs.get("content"));
+            } else if (prop == "belongs-to-collection" && !el.text.empty()) {
+                collections.emplace_back(trim_ws(el.attrs.get("id")), el.text);
+            } else if (prop == "title-type" && !el.text.empty()) {
+                const std::string target_id = parse_refines_id(el.attrs.get("refines"));
+                if (!target_id.empty()) {
+                    title_types.emplace(target_id, to_lower_ascii(trim_ws(el.text)));
+                }
+            } else if (prop == "collection-type" && !el.text.empty()) {
+                const std::string target_id = parse_refines_id(el.attrs.get("refines"));
+                if (!target_id.empty()) {
+                    collection_types.emplace(target_id, to_lower_ascii(trim_ws(el.text)));
+                }
+            } else if (prop == "role" && !el.text.empty()) {
+                const std::string target_id = parse_refines_id(el.attrs.get("refines"));
+                if (!target_id.empty()) {
+                    creator_roles.emplace(target_id, to_lower_ascii(trim_ws(el.text)));
+                }
+            }
         } else if (el.name == "item") {
             ManifestItem item{el.attrs.get("id"), el.attrs.get("href"), el.attrs.get("media-type"), el.attrs.get("properties")};
             if (!item.href.empty()) manifest.push_back(std::move(item));
         }
+    }
+    // S164: Select dc:title refined as title-type=main (order-independent), falling back to first dc:title.
+    for (const auto& [id_attr, text] : titles) {
+        if (!id_attr.empty()) {
+            if (auto it = title_types.find(id_attr); it != title_types.end() && it->second == "main") {
+                meta.title = text;
+                break;
+            }
+        }
+    }
+    if (meta.title.empty() && !titles.empty()) {
+        meta.title = titles.front().second;
+    }
+    // S179: Select authors using EPUB 3 role refinements and EPUB 2 opf:role attributes before
+    // applying the 16-author limit. Prefer explicit authors ("aut"/"author"), falling back to
+    // unqualified creators (empty role); omit creators explicitly marked as non-authors (e.g. trl/ill).
+    {
+        auto effective_role = [&](const CreatorEntry& c) -> std::string_view {
+            if (!c.id.empty()) {
+                if (auto it = creator_roles.find(c.id); it != creator_roles.end() && !it->second.empty()) {
+                    return it->second;
+                }
+            }
+            return c.attr_role;
+        };
+        for (const auto& c : creators) {
+            const std::string_view r = effective_role(c);
+            if ((r == "aut" || r == "author") && meta.authors.size() < 16) {
+                meta.authors.push_back(c.name);
+            }
+        }
+        if (meta.authors.empty()) {
+            for (const auto& c : creators) {
+                if (effective_role(c).empty() && meta.authors.size() < 16) {
+                    meta.authors.push_back(c.name);
+                }
+            }
+        }
+    }
+    // S164: Select belongs-to-collection refined as collection-type=series (order-independent),
+    // falling back to first unrefined belongs-to-collection (never collection-type=set), then calibre:series.
+    for (const auto& [id_attr, text] : collections) {
+        if (!id_attr.empty()) {
+            if (auto it = collection_types.find(id_attr); it != collection_types.end() && it->second == "series") {
+                meta.series = text;
+                break;
+            }
+        }
+    }
+    if (meta.series.empty()) {
+        for (const auto& [id_attr, text] : collections) {
+            if (id_attr.empty() || collection_types.find(id_attr) == collection_types.end()) {
+                meta.series = text;
+                break;
+            }
+        }
+    }
+    if (meta.series.empty() && !calibre_series.empty()) {
+        meta.series = calibre_series;
     }
     // S85: Select dc:identifier matching package unique-identifier, falling back to first non-empty identifier.
     if (!unique_id_ref.empty()) {
@@ -773,7 +1010,7 @@ struct OpdsCatalog::BookEdition {
             meta.title = trim_ws(this->relative.stem().string());
             if (meta.title.empty()) meta.title = "Untitled";
         }
-        folded_title = to_lower_ascii(meta.title);
+        folded_title = fold_title_key(meta.title);
     }
 
     std::string id;
@@ -801,7 +1038,45 @@ struct OpdsCatalog::SnapshotEntry {
     std::chrono::steady_clock::time_point last_used_at;
 };
 
-OpdsCatalog::OpdsCatalog(std::filesystem::path library_dir) {
+std::string OpdsCatalog::normalize_base_path(std::string_view raw) {
+    if (raw.empty() || raw == "/") return {};
+    if (raw.size() > 256 || raw.front() != '/') {
+        throw RuntimeError("invalid_opds_base_path");
+    }
+    std::string_view trimmed = raw;
+    if (trimmed.size() > 1 && trimmed.back() == '/') {
+        trimmed.remove_suffix(1);
+    }
+    if (trimmed.empty() || trimmed == "/") {
+        throw RuntimeError("invalid_opds_base_path");
+    }
+    for (char c : trimmed) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        const bool ok = (uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z') ||
+                        (uc >= '0' && uc <= '9') || c == '/' || c == '-' ||
+                        c == '_' || c == '.' || c == '~';
+        if (!ok) {
+            throw RuntimeError("invalid_opds_base_path");
+        }
+    }
+    // Reject empty segments ("//"), "." and ".." segments.
+    std::size_t pos = 1;
+    while (pos <= trimmed.size()) {
+        const std::size_t slash = trimmed.find('/', pos);
+        const std::string_view seg = (slash == std::string_view::npos)
+            ? trimmed.substr(pos)
+            : trimmed.substr(pos, slash - pos);
+        if (seg.empty() || seg == "." || seg == "..") {
+            throw RuntimeError("invalid_opds_base_path");
+        }
+        if (slash == std::string_view::npos) break;
+        pos = slash + 1;
+    }
+    return std::string(trimmed);
+}
+
+OpdsCatalog::OpdsCatalog(std::filesystem::path library_dir, std::string base_path)
+    : base_path_(normalize_base_path(base_path)) {
     std::error_code ec;
     if (library_dir.empty() || !std::filesystem::exists(library_dir, ec) ||
         !std::filesystem::is_directory(library_dir, ec)) {
@@ -1105,20 +1380,20 @@ std::string OpdsCatalog::format_feed_xml(const FeedSnapshot& snapshot, std::size
         << "  <id>urn:holos:opds:catalog</id>\n"
         << "  <title>Holos Library</title>\n"
         << "  <updated>" << format_rfc3339_utc(snapshot.latest_mtime) << "</updated>\n"
-        << "  <link rel=\"self\" href=\"/v1/opds/catalog.xml?page=" << page
+        << "  <link rel=\"self\" href=\"" << base_path_ << "/v1/opds/catalog.xml?page=" << page
         << "&amp;page_size=" << page_size
         << "&amp;rev=" << rev
         << "\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n"
-        << "  <link rel=\"start\" href=\"/v1/opds/catalog.xml\""
+        << "  <link rel=\"start\" href=\"" << base_path_ << "/v1/opds/catalog.xml\""
         << " type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n";
     if (has_prev) {
-        xml << "  <link rel=\"previous\" href=\"/v1/opds/catalog.xml?page=" << (page - 1)
+        xml << "  <link rel=\"previous\" href=\"" << base_path_ << "/v1/opds/catalog.xml?page=" << (page - 1)
             << "&amp;page_size=" << page_size
             << "&amp;rev=" << rev
             << "\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n";
     }
     if (has_next) {
-        xml << "  <link rel=\"next\" href=\"/v1/opds/catalog.xml?page=" << (page + 1)
+        xml << "  <link rel=\"next\" href=\"" << base_path_ << "/v1/opds/catalog.xml?page=" << (page + 1)
             << "&amp;page_size=" << page_size
             << "&amp;rev=" << rev
             << "\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n";
@@ -1148,12 +1423,12 @@ std::string OpdsCatalog::format_feed_xml(const FeedSnapshot& snapshot, std::size
         std::ostringstream tail_ss;
         tail_ss << "    <updated>" << format_rfc3339_utc(book.version.mtime_sec) << "</updated>\n";
         if (has_cover) {
-            tail_ss << "    <link rel=\"http://opds-spec.org/image\" href=\"/v1/opds/books/"
+            tail_ss << "    <link rel=\"http://opds-spec.org/image\" href=\"" << base_path_ << "/v1/opds/books/"
                     << book.id << "/cover?edition=" << edition << "\" type=\"" << xml_escape(cover->mime) << "\"/>\n"
-                    << "    <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"/v1/opds/books/"
+                    << "    <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"" << base_path_ << "/v1/opds/books/"
                     << book.id << "/cover?edition=" << edition << "\" type=\"" << xml_escape(cover->mime) << "\"/>\n";
         }
-        tail_ss << "    <link rel=\"http://opds-spec.org/acquisition\" href=\"/v1/opds/books/"
+        tail_ss << "    <link rel=\"http://opds-spec.org/acquisition\" href=\"" << base_path_ << "/v1/opds/books/"
                 << book.id << "/download"
                 << (digest.empty() ? "?edition=" : "?sha256=") << (digest.empty() ? std::string_view(edition) : digest)
                 << "\" type=\"application/epub+zip\" length=\""

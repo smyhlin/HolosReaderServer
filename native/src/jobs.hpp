@@ -24,6 +24,7 @@ struct Segment {
     std::string text;
     std::shared_ptr<Engine> engine;
     NarrationControl control{};
+    std::size_t start_utf16 = 0;
 };
 struct Block { int id; std::vector<Segment> segments; };
 inline constexpr std::array<std::string_view,3> artifact_names{
@@ -34,15 +35,6 @@ inline constexpr std::array<std::string_view,3> opus_artifact_names{
 };
 inline constexpr const std::array<std::string_view,3>& artifact_names_for(bool ogg_opus) noexcept {
     return ogg_opus ? opus_artifact_names : artifact_names;
-}
-
-inline std::size_t utf16_len_of_utf8(std::string_view text) noexcept {
-    std::size_t units = 0;
-    for (unsigned char c : text) {
-        if ((c & 0xC0u) == 0x80u) continue;
-        units += (c >= 0xF0u) ? 2u : 1u;
-    }
-    return units;
 }
 
 inline std::string sha256_hex_string(std::string_view input) {
@@ -158,7 +150,6 @@ public:
     };
     std::mutex mutex;
 private:
-    std::shared_ptr<Engine> engine_;
     std::shared_ptr<TimingDiagnostics> timings_;
     ClockFn now_;
     std::filesystem::path root_;
@@ -189,10 +180,23 @@ private:
         });
     }
     void record_job_timing(Job& job, TimingOutcome outcome, Clock::time_point ended,
-                           TimingSynthesisStatus synth_status = TimingSynthesisStatus::not_started,
-                           TimingDeliveryStatus delivery_status = TimingDeliveryStatus::not_started) {
+                           TimingSynthesisStatus synth_status) {
         if (!timings_ || job.timing_recorded) return;
         job.timing_recorded = true;
+        std::optional<SaveStorageStage> storage_failure;
+        if (job.failure == "stage_unavailable") storage_failure = SaveStorageStage::staging;
+        else if (job.failure == "artifact_write_failed" || job.failure == "output_limit")
+            storage_failure = SaveStorageStage::writing;
+        else if (job.failure == "artifact_publish_failed") storage_failure = SaveStorageStage::publication;
+        else if (job.failure == "emotion_receipt_failed") storage_failure = SaveStorageStage::receipt;
+        else if (job.failure == "no_speech") synth_status = TimingSynthesisStatus::no_speech;
+
+        // A sink exception interrupts an active engine call; it is not an inference error.
+        if (storage_failure && synth_status == TimingSynthesisStatus::failed)
+            synth_status = TimingSynthesisStatus::cancelled;
+        const auto delivery_status = storage_failure ? TimingDeliveryStatus::failed
+            : outcome == TimingOutcome::completed ? TimingDeliveryStatus::succeeded
+                                                 : TimingDeliveryStatus::not_started;
         std::optional<double> first_pcm_ms;
         if (job.first_pcm_at) first_pcm_ms = duration_ms(*job.first_pcm_at - job.created_at);
         TimingAddonStages addons{
@@ -217,6 +221,7 @@ private:
             .pcm_frames = job.timing_pcm_frames,
             .sample_rate = job.rate,
             .addons = addons,
+            .storage_failure = storage_failure,
         });
     }
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
@@ -265,6 +270,7 @@ private:
             lock.unlock();
             bool ok = false;
             std::string_view failure = "stage_unavailable";
+            auto synth_status = TimingSynthesisStatus::not_started;
             std::array<Artifact,artifact_names.size()> artifacts;
             std::optional<Artifact> timing_artifact;
             try {
@@ -282,10 +288,21 @@ private:
                     if (job->cancel) break;
                     writer.begin(block.id);
                     const auto block_start = job->pcm_bytes;
-                    std::size_t block_utf16_offset = 0;
-                    std::uint64_t seg_start_frame = 0;
                     std::vector<TimedSpan> block_spans;
-                    bool all_segments_sentence = !block.segments.empty();
+                    std::vector<TimingSpan> seg_spans;
+                    bool accept_segment_spans = false;
+                    const auto utf16_units = [](std::string_view s) {
+                        std::size_t units = 0;
+                        for (std::size_t i = 0; i < s.size();) {
+                            const unsigned char b = static_cast<unsigned char>(s[i]);
+                            if (b < 0x80) { ++i; ++units; }
+                            else if ((b & 0xe0) == 0xc0) { i += 2; ++units; }
+                            else if ((b & 0xf0) == 0xe0) { i += 3; ++units; }
+                            else if ((b & 0xf8) == 0xf0) { i += 4; units += 2; }
+                            else { ++i; ++units; }
+                        }
+                        return units;
+                    };
                     failure = "synthesis_failed";
                     PcmSink sink([&]{ return job->cancel.load(); }, [&](auto pcm){
                         if (timings_ && !pcm.empty()) {
@@ -296,18 +313,14 @@ private:
                             failure = "output_limit";
                             throw std::runtime_error("book_limit");
                         }
+                        const auto prior_stage = failure;
                         failure = "artifact_write_failed";
                         writer.append(pcm);
-                        failure = "synthesis_failed";
+                        failure = prior_stage;
                         job->pcm_bytes += pcm.size_bytes();
                         return true;
                     }, [&](TimingSpan sp) {
-                        block_spans.push_back(TimedSpan{
-                            block_utf16_offset + sp.utf16_start,
-                            block_utf16_offset + sp.utf16_end,
-                            seg_start_frame + sp.start_frame,
-                            seg_start_frame + sp.end_frame,
-                        });
+                        if (accept_segment_spans) seg_spans.push_back(sp);
                     });
                     bool complete = true;
                     auto speed=static_cast<float>(job->speed);
@@ -327,29 +340,26 @@ private:
 #endif
 #ifdef HOLOS_EXPERIMENTAL_EMOTION
                     if(job->pacing) {
-                        all_segments_sentence = false;
                         failure="emotion_pacing_failed";
+                        synth_status = TimingSynthesisStatus::failed;
                         job->pacing->render(chapter.id,block.id,[&]{return sink.cancelled();},
                                             [&](auto pcm){return sink.send(pcm);});
+                        synth_status = TimingSynthesisStatus::succeeded;
                     } else
 #endif
                     {
                         std::string prev_voice_key;
                         unsigned prev_break_ms = 0;
-                        bool prev_emitted = false;
                         constexpr unsigned kVoiceTransitionPauseMs = 135;
                         for (std::size_t si = 0; si < block.segments.size(); ++si) {
                             const auto& segment = block.segments[si];
                             if (job->cancel) { complete = false; break; }
                             if (!segment.engine || segment.engine->rate()!=job->rate)
                                 throw std::logic_error("incompatible segment engine");
-                            if (segment.engine->offline_timing_granularity() != "sentence") {
-                                all_segments_sentence = false;
-                            }
                             std::string cur_voice_key(segment.engine->voice());
                             cur_voice_key.push_back('|');
                             cur_voice_key.append(segment.engine->recipe());
-                            if (prev_emitted && cur_voice_key != prev_voice_key && prev_break_ms < kVoiceTransitionPauseMs) {
+                            if (si != 0 && cur_voice_key != prev_voice_key && prev_break_ms < kVoiceTransitionPauseMs) {
                                 const unsigned transition_ms = kVoiceTransitionPauseMs - prev_break_ms;
                                 if (!emit_narration_break(transition_ms, job->rate,
                                                           [&](auto pcm) { return sink.send(pcm); },
@@ -358,26 +368,47 @@ private:
                                     break;
                                 }
                             }
-                            seg_start_frame = (job->pcm_bytes - block_start) / 2;
+                            const std::uint64_t seg_start_frame = (job->pcm_bytes - block_start) / 2;
+                            seg_spans.clear();
+                            accept_segment_spans = (segment.engine->offline_timing_granularity() == "sentence");
                             const auto before=job->pcm_bytes;
                             const float seg_speed = segment.control.has_rate
                                 ? effective_narration_speed(job->speed, segment.control)
                                 : speed;
+                            synth_status = TimingSynthesisStatus::failed;
                             const auto result = job->prepared ? segment.engine->synthesize_prepared(segment.text,seg_speed,sink)
                                                               : segment.engine->synthesize(segment.text,seg_speed,sink);
+                            accept_segment_spans = false;
                             if (result != EngineResult::completed) {
                                 complete = false;
                                 break;
                             }
-                            if ((!job->voice_plan.empty() || job->flashsr) && job->pcm_bytes==before) {
+                            // Only this segment's PCM counts, never a previous segment or a break.
+                            if (job->pcm_bytes == before) {
                                 failure = "no_speech";
                                 complete = false;
                                 break;
                             }
-                            prev_emitted = (job->pcm_bytes > before);
+                            const std::uint64_t seg_end_frame = (job->pcm_bytes - block_start) / 2;
+                            const std::size_t seg_utf16_end = segment.start_utf16 + utf16_units(segment.text);
+                            for (const auto& sp : seg_spans) {
+                                if (sp.utf16_end <= sp.utf16_start) continue;
+                                const std::size_t u0 = segment.start_utf16 + sp.utf16_start;
+                                const std::size_t u1 = std::min(segment.start_utf16 + sp.utf16_end, seg_utf16_end);
+                                if (u1 <= u0) continue;
+                                const std::uint64_t f0 = seg_start_frame + sp.start_frame;
+                                const std::uint64_t f1 = std::min(seg_start_frame + sp.end_frame, seg_end_frame);
+                                if (f1 <= f0 || f0 >= seg_end_frame) continue;
+                                if (!block_spans.empty()) {
+                                    const auto& prev = block_spans.back();
+                                    if (f0 < prev.end_frame || u0 < prev.utf16_end) continue;
+                                }
+                                block_spans.push_back(TimedSpan{u0, u1, f0, f1});
+                            }
+                            synth_status = TimingSynthesisStatus::succeeded;
                             prev_voice_key = std::move(cur_voice_key);
                             prev_break_ms = 0;
-                            if (segment.control.has_break_ms && segment.control.break_ms > 0 && prev_emitted) {
+                            if (segment.control.has_break_ms && segment.control.break_ms > 0) {
                                 prev_break_ms = segment.control.break_ms;
                                 if (!emit_narration_break(segment.control.break_ms, job->rate,
                                                           [&](auto pcm) { return sink.send(pcm); },
@@ -386,7 +417,6 @@ private:
                                     break;
                                 }
                             }
-                            block_utf16_offset += utf16_len_of_utf8(segment.text) + 1;
                         }
                     }
                     if (!complete || job->cancel) break;
@@ -398,7 +428,13 @@ private:
                     for (auto& sp : block_spans) {
                         if (sp.end_frame > speech_frames) sp.end_frame = speech_frames;
                     }
-                    const auto block_granularity = (all_segments_sentence && !block_spans.empty())
+                    const bool is_paced =
+#ifdef HOLOS_EXPERIMENTAL_EMOTION
+                        static_cast<bool>(job->pacing);
+#else
+                        false;
+#endif
+                    const auto block_granularity = (!is_paced && !block_spans.empty())
                         ? TimingGranularity::sentence
                         : TimingGranularity::block;
                     failure = "artifact_write_failed";
@@ -471,30 +507,20 @@ private:
                 std::filesystem::remove_all(job->dir / std::to_string(chapter.id),ec);
                 for (auto& pending:job->chapters) pending.blocks.clear();
             }
+            // Terminal receipts and downloads need artifacts, not model sessions.
+            job->generation_pin.reset();
             job->ended = now_();
             const auto outcome = job->state == "ready"
                 ? TimingOutcome::completed
                 : (job->state == "cancelled" ? TimingOutcome::cancelled : TimingOutcome::failed);
-            const auto synth_status = job->state == "ready"
-                ? TimingSynthesisStatus::succeeded
-                : (job->state == "cancelled"
-                    ? TimingSynthesisStatus::cancelled
-                    : (job->failure == "emotion_receipt_failed"
-                        ? TimingSynthesisStatus::succeeded
-                        : TimingSynthesisStatus::failed));
-            const auto delivery_status = job->state == "ready"
-                ? TimingDeliveryStatus::succeeded
-                : (job->failure == "emotion_receipt_failed"
-                    ? TimingDeliveryStatus::failed
-                    : TimingDeliveryStatus::not_started);
-            record_job_timing(*job, outcome, job->ended, synth_status, delivery_status);
+            if (outcome == TimingOutcome::cancelled) synth_status = TimingSynthesisStatus::cancelled;
+            record_job_timing(*job, outcome, job->ended, synth_status);
         }
     }
 public:
-    explicit Jobs(std::shared_ptr<Engine> engine, std::shared_ptr<TimingDiagnostics> timings = {},
+    explicit Jobs(std::shared_ptr<TimingDiagnostics> timings = {},
                   ClockFn clock_fn = {}, std::size_t max_total_jobs = 4)
-        : engine_(std::move(engine)),
-          timings_(std::move(timings)),
+        : timings_(std::move(timings)),
           now_(clock_fn ? std::move(clock_fn) : ClockFn([] { return Clock::now(); })),
           max_total_jobs_(std::max<std::size_t>(4, max_total_jobs)) {
         auto pattern = (std::filesystem::temp_directory_path() / "holos-chapters-XXXXXX").string();
@@ -509,12 +535,6 @@ public:
         worker_.join();
         std::error_code ec;
         std::filesystem::remove_all(root_, ec);
-    }
-    const Engine& engine() const noexcept { return *engine_; }
-    const std::shared_ptr<Engine>& engine_handle() const noexcept { return engine_; }
-    void set_engine(std::shared_ptr<Engine> next) {
-        std::lock_guard lock(mutex);
-        engine_ = std::move(next);
     }
     // Caller holds mutex for all operations below.
     size_t active_job_count_for_owner(std::string_view owner_id) {
@@ -608,8 +628,10 @@ public:
         state.spooled_bytes = 0;
         for (const auto& [_, job] : jobs_) {
             if (job->state == "rendering") ++state.rendering_save_jobs;
-            for (const auto& chapter : job->chapters) {
+            for (size_t i = 0; i < job->completed_chapters; ++i) {
+                const auto& chapter = job->chapters[i];
                 for (const auto& artifact : chapter.artifacts) state.spooled_bytes += artifact.bytes;
+                if (chapter.timing_artifact) state.spooled_bytes += chapter.timing_artifact->bytes;
             }
         }
         state.spool_enabled = true;
@@ -628,8 +650,7 @@ public:
         if (timings_ && job->state == "queued") {
             const auto now = now_();
             job->queue_wait += (now - job->enqueued_at);
-            record_job_timing(*job, TimingOutcome::cancelled, now,
-                              TimingSynthesisStatus::cancelled, TimingDeliveryStatus::not_started);
+            record_job_timing(*job, TimingOutcome::cancelled, now, TimingSynthesisStatus::cancelled);
         }
         std::erase(queue_, job);
         jobs_.erase(JobKey{std::string(owner_id), id});

@@ -104,6 +104,7 @@ std::string format_locator_inline(const AnnotationLocator& loc) {
     os << "chapter=" << loc.chapter_index;
     if (!loc.chapter_id.empty()) os << "; chapterId=" << loc.chapter_id;
     if (!loc.chapter_href.empty()) os << "; href=" << loc.chapter_href;
+    if (!loc.fragment.empty()) os << "; fragment=" << loc.fragment;
     os << "; block=" << loc.block_id
        << "; range=" << loc.utf16_start << "-" << loc.utf16_end;
     if (!loc.cfi.empty()) os << "; cfi=" << loc.cfi;
@@ -277,18 +278,45 @@ std::string render_json(
             {"bookTitle", item.book_title},
             {"bookAuthors", item.book_authors},
             {"bookLanguage", item.book_language},
-            {"locator", {
-                {"chapterHref", item.locator.chapter_href},
-                {"chapterIndex", item.locator.chapter_index},
-                {"chapterId", item.locator.chapter_id},
-                {"chapterTitle", item.locator.chapter_title},
-                {"blockId", item.locator.block_id},
-                {"utf16Start", item.locator.utf16_start},
-                {"utf16End", item.locator.utf16_end},
-                {"cfi", item.locator.cfi},
-                {"progression", item.locator.progression},
-                {"anchorStatus", effective_annotation_anchor_status(item.locator)},
-            }},
+            {"locator", [&]() {
+                Json loc_j{
+                    {"chapterHref", item.locator.chapter_href},
+                    {"chapterIndex", item.locator.chapter_index},
+                    {"chapterId", item.locator.chapter_id},
+                    {"chapterTitle", item.locator.chapter_title},
+                    {"fragment", item.locator.fragment},
+                    {"blockId", item.locator.block_id},
+                    {"utf16Start", item.locator.utf16_start},
+                    {"utf16End", item.locator.utf16_end},
+                    {"cfi", item.locator.cfi},
+                    {"progression", item.locator.progression},
+                    {"anchorStatus", effective_annotation_anchor_status(item.locator)},
+                };
+                if (!item.locator.reader_locator_json.empty()) {
+                    const Json parsed = Json::parse(item.locator.reader_locator_json, nullptr, false);
+                    if (parsed.is_object()) {
+                        loc_j["readerLocatorJson"] = item.locator.reader_locator_json;
+                        loc_j["readerLocator"] = parsed;
+                        if (parsed.contains("occ") && parsed["occ"].is_number_integer()) {
+                            loc_j["hrefOccurrence"] = parsed["occ"].get<std::int32_t>();
+                        }
+                        if (parsed.contains("pre") && parsed["pre"].is_string()) {
+                            loc_j["quotePrefix"] = parsed["pre"].get<std::string>();
+                        }
+                        if (parsed.contains("suf") && parsed["suf"].is_string()) {
+                            loc_j["quoteSuffix"] = parsed["suf"].get<std::string>();
+                        }
+                        if (parsed.contains("unit") && parsed["unit"].is_string() &&
+                            !parsed["unit"].get_ref<const std::string&>().empty()) {
+                            loc_j["offsetUnit"] = parsed["unit"].get<std::string>();
+                        } else if (parsed.contains("u") && parsed["u"].is_string() &&
+                                   !parsed["u"].get_ref<const std::string&>().empty()) {
+                            loc_j["offsetUnit"] = parsed["u"].get<std::string>();
+                        }
+                    }
+                }
+                return loc_j;
+            }()},
             {"quote", item.quote},
             {"note", item.note},
             {"color", item.color},
@@ -430,6 +458,27 @@ bool valid_annotation_id(std::string_view id) noexcept {
     return true;
 }
 
+bool is_sha256_hex(std::string_view value) noexcept {
+    if (value.size() != 64) return false;
+    for (char c : value) {
+        const bool ok = (c >= '0' && c <= '9') ||
+                        (c >= 'a' && c <= 'f') ||
+                        (c >= 'A' && c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+std::string normalize_sha256_edition_id(std::string_view value) {
+    std::string out(value);
+    if (is_sha256_hex(value)) {
+        for (char& c : out) {
+            if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
+
 bool has_valid_annotation_position(const AnnotationLocator& loc) noexcept {
     if (loc.chapter_index < 0 || loc.block_id < 0) return false;
     if (loc.utf16_start < 0 || loc.utf16_end < loc.utf16_start) return false;
@@ -437,7 +486,8 @@ bool has_valid_annotation_position(const AnnotationLocator& loc) noexcept {
     const bool has_range = loc.utf16_end > loc.utf16_start;
     return has_range || loc.utf16_start > 0 || has_positive_progression ||
            !loc.cfi.empty() || !loc.chapter_href.empty() ||
-           !loc.chapter_id.empty() || !loc.chapter_title.empty();
+           !loc.chapter_id.empty() || !loc.chapter_title.empty() ||
+           !loc.fragment.empty();
 }
 
 std::string effective_annotation_anchor_status(const AnnotationLocator& loc) {
@@ -454,14 +504,16 @@ AnnotationExportResult render_annotations_export(
         options.annotation_ids.begin(), options.annotation_ids.end());
     const bool apply_id_filter = options.has_annotation_id_filter || !options.annotation_ids.empty();
 
+    const std::string norm_filter_edition = normalize_sha256_edition_id(options.edition_id);
     std::vector<AnnotationRecord> filtered;
     filtered.reserve(records.size());
     for (const auto& rec : records) {
         if (rec.deleted && !options.include_deleted) continue;
         if (!options.book_id.empty() && rec.book_id != options.book_id) continue;
-        if (!options.edition_id.empty()) {
-            const std::string eff = rec.edition_id.empty() ? rec.book_id : rec.edition_id;
-            if (eff != options.edition_id) continue;
+        if (!norm_filter_edition.empty()) {
+            const std::string eff = normalize_sha256_edition_id(
+                rec.edition_id.empty() ? rec.book_id : rec.edition_id);
+            if (eff != norm_filter_edition) continue;
         }
         if (apply_id_filter && id_filter.find(rec.id) == id_filter.end()) continue;
         const std::string status = effective_annotation_anchor_status(rec.locator);

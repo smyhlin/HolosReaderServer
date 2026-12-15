@@ -51,7 +51,17 @@ After warmup, run the [health, authenticated capabilities and sample checks](../
 
 ### Add models, state, or local profiles
 
-- **Standalone Supertonic:** Change the source mounted at `/models` to your `supertonic-3` bundle and add `-e HOLOS_MODEL=supertonic-3 -e HOLOS_SUPERTONIC_VOICE=F1`, using the staged preset. For a combined prepared catalog, leave Holos at `/models` and give Supertonic a second read-only mount and `HOLOS_SUPERTONIC_ASSETS`.
+- **Standalone Supertonic:** Change the source mounted at `/models` to your [Supertonic 3 bundle](operations.md#stage-supertonic-3) and add `-e HOLOS_MODEL=supertonic-3 -e HOLOS_SUPERTONIC_VOICE=F1`, using the staged preset.
+- **Mixed Holos + Supertonic:** Stage [adaptive Holos voices](operations.md#optional-narration-profiles) in `$data/models/holos-adaptive` and [Supertonic 3 with all ten styles](operations.md#stage-supertonic-3) in `$data/models/supertonic-3`. In `start_holos`, **replace** the `/models` mount with these lines. Keep the token, spool and `HOLOS_OFFLINE=1` from the base command.
+
+  ```sh
+    --mount "type=bind,src=$data/models/holos-adaptive,dst=/models,readonly" \
+    --mount "type=bind,src=$data/models/supertonic-3,dst=/supertonic,readonly" \
+    -e HOLOS_MODEL=holos -e HOLOS_ADAPTIVE_VOICES=1 \
+    -e HOLOS_SUPERTONIC_ASSETS=/supertonic \
+  ```
+
+  Check authenticated `GET /v1/capabilities` with `X-Holos-Voice-Catalog: mixed-pcm-v1`. Both live and offline catalogs should offer Holos and Supertonic on the mixed 48 kHz timeline. Refresh Reader’s connection before assigning roles.
 - **Owners file:** Mount the containing directory as shown above. Use `-e HOLOS_OWNERS_FILE=/run/holos-auth/owners.json` **instead** of `HOLOS_TOKEN_FILE`. Atomic replacement is visible inside a directory mount.
 - **OPDS and dictionaries:** Add separate read-only bind mounts and set `HOLOS_OPDS_LIBRARY_DIR` and/or `HOLOS_DICTIONARY_DIR` to the corresponding container paths.
 - **Private durable state:** Create distinct private writable bind mounts for enabled sync, search and voice stores. Set `HOLOS_SYNC_STATE_DIR`, `HOLOS_SEARCH_STORE` and/or `HOLOS_PRIVATE_VOICE_STORE` to those container paths. Do not use `/spool`, `/tmp`, or the image filesystem for durable state. Follow the [backup and restore procedure](operations.md#storage-backups-and-upgrades).

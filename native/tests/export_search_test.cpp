@@ -1624,6 +1624,1502 @@ void test_s139_projection_reconciles_restored_history() {
     std::cout << "[PASS] test_s139_projection_reconciles_restored_history\n";
 }
 
+void with_search_gateway(const std::filesystem::path& root, const auto& check) {
+    const std::string token = "search-reader-test-token-0123456789abcdef";
+    holos::AudioAddonEngines addons;
+    addons.sync_store = std::make_shared<holos::SyncStore>(root / "sync");
+    addons.search_store = std::make_shared<holos::LibrarySearchStore>(root / "search");
+    holos::Gateway gw("127.0.0.1", 0, token, std::make_shared<DummyEngine>(), {}, {}, std::move(addons));
+    std::thread server([&] { gw.serve(); });
+    check([&](std::string_view method, std::string_view path, std::string_view body = {}, int status = 200) {
+        const auto response = http_request(gw.port(), method, path, token, body);
+        assert(response.status == status);
+        return Json::parse(response.body);
+    });
+    gw.stop();
+    server.join();
+}
+
+void test_s140_sync_catalog_order() {
+    const std::string sha(64, 'a');
+    const std::string unrelated_sha(64, 'b');
+    const Json book{
+        {"bookId", "indexed-copy"}, {"editionId", sha}, {"title", "Indexed Title"},
+        {"authors", Json::array({"Indexed Author"})}, {"language", "en"},
+        {"chapters", Json::array({{{"index", 1}, {"blocks", Json::array({
+            {{"blockId", 2}, {"text", "A text passage"}}
+        })}}})}
+    };
+    auto note = sync_annotation_event("note-plain", "ann-plain", "work:книга том|автор", "A synced note.");
+    note["payload"]["quote"] = "Text";
+    auto unrelated = sync_annotation_event("note-other", "ann-other", "work:книга том|автор", "A synced note.");
+    unrelated["bookSha256"] = unrelated_sha;
+    const auto events = sync_batch(Json::array({note, unrelated}));
+    const auto verify = [&](const auto& request) {
+        const auto rows = request("GET", "/v1/annotations")["annotations"];
+        assert(rows.size() == 3);
+        const auto* other = find_annotation(rows, "ann-other");
+        const auto* direct = find_annotation(rows, "direct");
+        assert(other && (*other)["bookId"] == unrelated_sha);
+        assert(direct && (*direct)["bookId"] == "operator" && (*direct)["bookTitle"] == "Direct");
+        assert(request("GET", "/v1/annotations?bookId=" + sha)["annotations"].empty());
+        for (const auto path : {"/v1/annotations?bookId=indexed-copy",
+                                "/v1/annotations/export?format=json&includeUnresolved=true&bookId=indexed-copy"}) {
+            const auto scoped = request("GET", path)["annotations"];
+            assert(scoped.size() == 1);
+            const auto& row = scoped[0];
+            assert(row["id"] == "ann-plain" && row["bookId"] == "indexed-copy" && row["editionId"] == sha);
+            assert(row["bookTitle"] == "Indexed Title" && row["bookAuthors"] == book["authors"]);
+            assert(row["bookLanguage"] == "en" && row["note"] == "A synced note." && row["quote"] == "Text");
+            const auto& loc = row["locator"];
+            assert(loc["chapterIndex"] == 1 && loc["blockId"] == 2);
+            assert(loc["utf16Start"] == 0 && loc["utf16End"] == 4);
+        }
+        const auto result = request("POST", "/v1/search/query",
+            R"({"scope":"annotations","query":"synced","bookId":"indexed-copy"})");
+        assert(result["totalHits"] == 1);
+        const auto& hit = result["hits"][0];
+        assert(hit["id"] == "ann-plain" && hit["bookId"] == "indexed-copy" && hit["editionId"] == sha);
+        assert(hit["bookTitle"] == "Indexed Title" && hit["chapterIndex"] == 1 && hit["blockId"] == 2);
+        assert(request("GET", "/v1/search/query?scope=annotations&q=synced&bookId=" + sha)["totalHits"] == 0);
+    };
+    for (std::string_view order : {"book-first", "sync-first", "sync-first-batch"}) {
+        TempDir tmp("holos_s140_order");
+        with_search_gateway(tmp.path, [&](const auto& request) {
+            request("PUT", "/v1/annotations/direct",
+                Json{{"bookId", "operator"}, {"editionId", sha}, {"bookTitle", "Direct"}, {"note", "synced"}}.dump());
+            request("PUT", "/v1/search/books/unrelated", Json{{"editionId", std::string(64, 'c')}}.dump());
+            if (order == "book-first") request("PUT", "/v1/search/books/indexed-copy", book.dump());
+            const auto pushed = request("POST", "/v1/sync/events", events);
+            assert(pushed["results"].size() == 2);
+            for (const auto& result : pushed["results"]) assert(result["status"] == "applied");
+            if (order != "book-first") {
+                const auto before = request("GET", "/v1/annotations?bookId=" + sha)["annotations"];
+                assert(before.size() == 1 && before[0]["id"] == "ann-plain");
+                if (order == "sync-first-batch") {
+                    request("POST", "/v1/search/books/batch",
+                        Json{{"books", Json::array({book, Json{{"bookId", "other"}}})}}.dump());
+                } else {
+                    request("PUT", "/v1/search/books/indexed-copy", book.dump());
+                }
+            }
+            verify(request);
+        });
+        with_search_gateway(tmp.path, [&](const auto& request) {
+            verify(request);
+            if (order != "sync-first") return;
+            // A duplicate edition, replacement and removal must not leave a stale catalog link.
+            Json copy{{"editionId", sha}, {"title", "Alternate"}};
+            request("PUT", "/v1/search/books/alternate", copy.dump());
+            const auto first = request("GET", "/v1/annotations?bookId=alternate")["annotations"];
+            assert(first.size() == 1 && first[0]["id"] == "ann-plain" && first[0]["bookTitle"] == "Alternate");
+            copy["editionId"] = std::string(64, 'd');
+            request("PUT", "/v1/search/books/alternate", copy.dump());
+            verify(request);
+            request("DELETE", "/v1/search/books/indexed-copy");
+            const auto fallback = request("GET", "/v1/annotations?bookId=" + sha)["annotations"];
+            assert(fallback.size() == 1 && fallback[0]["id"] == "ann-plain");
+            request("PUT", "/v1/search/books/indexed-copy", book.dump());
+        });
+        holos::LibrarySearchStore unindexed(tmp.path / "search", false);
+        const auto rows = unindexed.list_annotations(holos::default_search_owner_id, "indexed-copy");
+        assert(rows.size() == 1 && rows[0].id == "ann-plain");
+        assert(unindexed.search(holos::default_search_owner_id, {.query = "synced"}).total_hits == 0);
+    }
+    std::cout << "[PASS] test_s140_sync_catalog_order\n";
+}
+
+void test_s146_search_coordinates() {
+    TempDir tmp("holos_s146_positions");
+    constexpr auto path = "/v1/search/books/demo";
+    constexpr auto query = "/v1/search/query?scope=books&q=river";
+    std::uint64_t saved_generation = 0;
+    const auto verify_pages = [&](const auto& request) {
+        for (int page = 0; page < 2; ++page) {
+            const auto result = request("GET", std::string(query) + "&limit=1&offset=" + std::to_string(page));
+            assert(result["generation"] == saved_generation);
+            assert(result["totalHits"] == 2 && result["hits"].size() == 1 && result["hasMore"] == (page == 0));
+            const auto& hit = result["hits"][0];
+            const int index = page == 0 ? 12 : INT32_MAX;
+            assert(hit["id"] == "demo:" + std::to_string(index) + ":91");
+            assert(hit["chapterIndex"] == index && hit["blockId"] == 91 && hit["matchOffsetUtf16"] == 0);
+            assert(hit["snippet"] == (page == 0 ? "river north" : "river south"));
+        }
+    };
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        request("PUT", path, R"({"chapters":[{"blocks":[{"text":"river east"},{"text":"river west"}]}]})");
+        const auto implicit = request("GET", query)["hits"];
+        assert(implicit.size() == 2 && implicit[0]["id"] == "demo:0:0" && implicit[1]["id"] == "demo:0:1");
+        assert(implicit[0]["blockId"] == 0 && implicit[1]["blockId"] == 1);
+
+        const auto saved = request("PUT", path, R"({"chapters":[
+            {"index":2147483647,"blocks":[{"blockId":91,"text":"river south"}]},
+            {"index":12,"blocks":[{"blockId":91,"text":"river north"}]}]})");
+        for (const auto body : {
+                R"({"chapters":[{"blocks":[{"blockId":7,"text":"a"},{"blockId":7,"text":"b"}]}]})",
+                R"({"chapters":[{"blocks":[{"blockId":1,"text":"a"},{"text":"b"}]}]})",
+                R"({"chapters":[{"index":1,"blocks":[{"text":"a"}]},{"blocks":[{"text":"b"}]}]})",
+                R"({"chapters":[{"index":-1}]})",
+                R"({"chapters":[{"index":4294967296}]})",
+                R"({"chapters":[{"blocks":[{"blockId":-1,"text":"a"}]}]})",
+                R"({"chapters":[{"blocks":[{"blockId":4294967297,"text":"a"}]}]})"}) {
+            request("PUT", path, body, 400);
+        }
+        request("POST", "/v1/search/books/batch", R"({"books":[
+            {"bookId":"demo","chapters":[{"blocks":[{"text":"replacement"}]}]},
+            {"bookId":"new","chapters":[{"blocks":[{"text":"a"},{"blockId":0,"text":"b"}]}]}]})", 400);
+        request("POST", "/v1/search/books/batch", R"({"books":[{"bookId":"demo"},{"bookId":"demo"}]})", 400);
+        const auto stats = request("GET", "/v1/search/stats");
+        assert(stats["generation"] == saved["generation"] && stats["bookCount"] == 1);
+        saved_generation = saved["generation"];
+        verify_pages(request);
+    });
+    with_search_gateway(tmp.path, verify_pages);
+
+    // Legacy snapshots stored omitted positions as zero. Don't displace later sparse IDs.
+    const auto file = tmp.path / "search" / "owners" / "deployment-owner-v1" / "search" / "books.json";
+    std::ofstream(file) << R"({"version":1,"books":[{"bookId":"demo","chapters":[
+        {"index":0,"blocks":[{"blockId":0,"text":"river east"},{"blockId":0,"text":"river west"},
+                              {"blockId":1,"text":"river north"}]},
+        {"index":0,"blocks":[{"blockId":0,"text":"river south"}]}]}]})";
+    holos::LibrarySearchStore legacy(tmp.path / "search");
+    const auto result = legacy.search(holos::default_search_owner_id, {.query = "river"});
+    assert(result.hits.size() == 4);
+    assert(result.hits[0].id == "demo:0:0" && result.hits[0].snippet == "river east");
+    assert(result.hits[1].id == "demo:0:1" && result.hits[1].snippet == "river north");
+    assert(result.hits[2].id == "demo:0:2" && result.hits[2].snippet == "river west");
+    assert(result.hits[3].id == "demo:1:0" && result.hits[3].snippet == "river south");
+    std::cout << "[PASS] test_s146_search_coordinates\n";
+}
+
+void test_s161_indic_spacing_marks_in_search_tokens() {
+    TempDir tmp("s161");
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        const std::string book_body =
+            R"({"title":"Language fixture","language":"hi","chapters":[{"index":0,"blocks":[)"
+            R"({"blockId":1,"text":"कमला"},)"
+            R"({"blockId":2,"text":"कमल"},)"
+            R"({"blockId":3,"text":"दिन"},)"
+            R"({"blockId":4,"text":"द न"},)"
+            R"({"blockId":5,"text":"Alpha"},)"
+            R"({"blockId":6,"text":"Alphas"})"
+            R"(]}]})";
+        request("PUT", "/v1/search/books/language-fixture", book_body);
+
+        // Also index annotations with the same Hindi texts to verify annotation tokenizer.
+        auto put_ann = [&](const std::string& id, const std::string& text) {
+            Json ann{
+                {"id", id},
+                {"bookId", "language-fixture"},
+                {"editionId", "language-fixture"},
+                {"bookTitle", "Language fixture"},
+                {"locator", {{"chapterIndex", 0}, {"blockId", 1}, {"utf16Start", 0}, {"utf16End", 2}}},
+                {"note", text},
+                {"quote", ""},
+            };
+            request("PUT", "/v1/annotations/" + id, ann.dump());
+        };
+        put_ann("ann-kamala", "कमला");
+        put_ann("ann-kamal", "कमल");
+        put_ann("ann-din", "दिन");
+        put_ann("ann-da-na", "द न");
+
+        for (bool accent_insensitive : {false, true}) {
+            // Trailing vowel sign U+093E: कमला must match only block 1 with UTF-16 [0, 4)
+            const auto r_kamala = request("POST", "/v1/search/query", Json{
+                {"query", "कमला"},
+                {"scope", "book"},
+                {"accentInsensitive", accent_insensitive},
+                {"bookId", "language-fixture"},
+            }.dump());
+            assert(r_kamala["hits"].size() == 1);
+            assert(r_kamala["hits"][0]["blockId"] == 1);
+            assert(r_kamala["hits"][0]["matchOffsetUtf16"] == 0);
+            assert(r_kamala["hits"][0]["matchLengthUtf16"] == 4);
+            assert(r_kamala["hits"][0]["snippet"] == "कमला");
+
+            // Medial vowel sign U+093F: दिन must match only block 3 with UTF-16 [0, 3)
+            const auto r_din = request("POST", "/v1/search/query", Json{
+                {"query", "दिन"},
+                {"scope", "book"},
+                {"accentInsensitive", accent_insensitive},
+                {"bookId", "language-fixture"},
+            }.dump());
+            assert(r_din["hits"].size() == 1);
+            assert(r_din["hits"][0]["blockId"] == 3);
+            assert(r_din["hits"][0]["matchOffsetUtf16"] == 0);
+            assert(r_din["hits"][0]["matchLengthUtf16"] == 3);
+            assert(r_din["hits"][0]["snippet"] == "दिन");
+
+            // ASCII control: Alpha matches only block 5 with [0, 5)
+            const auto r_alpha = request("POST", "/v1/search/query", Json{
+                {"query", "Alpha"},
+                {"scope", "book"},
+                {"accentInsensitive", accent_insensitive},
+                {"bookId", "language-fixture"},
+            }.dump());
+            assert(r_alpha["hits"].size() == 1);
+            assert(r_alpha["hits"][0]["blockId"] == 5);
+            assert(r_alpha["hits"][0]["matchOffsetUtf16"] == 0);
+            assert(r_alpha["hits"][0]["matchLengthUtf16"] == 5);
+
+            // Annotation scope must also keep spacing marks attached.
+            const auto a_kamala = request("POST", "/v1/search/query", Json{
+                {"query", "कमला"},
+                {"scope", "annotations"},
+                {"accentInsensitive", accent_insensitive},
+                {"bookId", "language-fixture"},
+            }.dump());
+            assert(a_kamala["hits"].size() == 1);
+            assert(a_kamala["hits"][0]["id"] == "ann-kamala");
+            assert(a_kamala["hits"][0]["matchOffsetUtf16"] == 0);
+            assert(a_kamala["hits"][0]["matchLengthUtf16"] == 4);
+
+            const auto a_din = request("POST", "/v1/search/query", Json{
+                {"query", "दिन"},
+                {"scope", "annotations"},
+                {"accentInsensitive", accent_insensitive},
+                {"bookId", "language-fixture"},
+            }.dump());
+            assert(a_din["hits"].size() == 1);
+            assert(a_din["hits"][0]["id"] == "ann-din");
+            assert(a_din["hits"][0]["matchOffsetUtf16"] == 0);
+            assert(a_din["hits"][0]["matchLengthUtf16"] == 3);
+        }
+    });
+    std::cout << "[PASS] test_s161_indic_spacing_marks_in_search_tokens\n";
+}
+
+void test_s170_japanese_kana_voicing_preserved_in_search() {
+    TempDir tmp("s170");
+    const std::string edition_sha(64, 'c');
+    const std::string futa = "ふた";
+    const std::string buta_nfc = "ぶた";
+    const std::string buta_nfd = "\xE3\x81\xB5\xE3\x82\x99\xE3\x81\x9F"; // U+3075 U+3099 U+305F
+    const std::string hasu = "ハス";
+    const std::string basu = "バス";
+    const std::string pasu = "パス";
+
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        Json book{
+            {"title", "Kana fixture"},
+            {"editionId", edition_sha},
+            {"language", "ja"},
+            {"chapters", Json::array({
+                {
+                    {"index", 0},
+                    {"blocks", Json::array({
+                        {{"blockId", 1}, {"text", futa}},
+                        {{"blockId", 2}, {"text", buta_nfc}},
+                        {{"blockId", 3}, {"text", buta_nfd}},
+                        {{"blockId", 4}, {"text", hasu}},
+                        {{"blockId", 5}, {"text", basu}},
+                        {{"blockId", 6}, {"text", pasu}},
+                        {{"blockId", 7}, {"text", "cafe"}},
+                        {{"blockId", 8}, {"text", "caf\xC3\xA9"}},
+                        {{"blockId", 9}, {"text", "замок"}},
+                        {{"blockId", 10}, {"text", "за\xCC\x81мок"}},
+                    })}
+                }
+            })}
+        };
+        request("PUT", "/v1/search/books/kana-fixture", book.dump());
+
+        // Sync one note per spelling to the same indexed edition.
+        const std::vector<std::pair<std::string, std::string>> notes = {
+            {"n-futa", futa},
+            {"n-buta-nfc", buta_nfc},
+            {"n-buta-nfd", buta_nfd},
+            {"n-hasu", hasu},
+            {"n-basu", basu},
+            {"n-pasu", pasu},
+        };
+        Json events = Json::array();
+        int idx = 0;
+        for (const auto& [sid, txt] : notes) {
+            events.push_back(Json{
+                {"eventId", "ev-s170-" + std::to_string(++idx)},
+                {"entityType", "annotation"},
+                {"syncId", sid},
+                {"bookSha256", edition_sha},
+                {"editionGroupId", "work:kana|author"},
+                {"baseRevision", 0},
+                {"op", "upsert"},
+                {"clientUpdatedAtMs", 1733911200000LL + idx},
+                {"payload", {
+                    {"kind", "note"},
+                    {"noteText", txt},
+                    {"quote", ""},
+                    {"spineIndex", 0},
+                    {"blockIndex", idx},
+                    {"startOffset", 0},
+                    {"endOffset", 2},
+                }},
+            });
+        }
+        request("POST", "/v1/sync/events", Json{{"deviceId", "reader"}, {"events", events}}.dump());
+
+        auto run_query = [&](const std::string& scope, const std::string& q, std::optional<bool> accent_ins) {
+            Json body{{"scope", scope}, {"query", q}, {"bookId", "kana-fixture"}};
+            if (accent_ins.has_value()) body["accentInsensitive"] = *accent_ins;
+            return request("POST", "/v1/search/query", body.dump());
+        };
+
+        for (const std::optional<bool> mode : {std::optional<bool>{}, std::optional<bool>{false}}) {
+            // ぶた and ぶた match each other (blocks 2 and 3) with original UTF-16 lengths 2 and 3, never ふた.
+            for (const std::string& q : {buta_nfc, buta_nfd}) {
+                const auto rb = run_query("books", q, mode);
+                if (!mode.has_value()) assert(rb["accentInsensitive"] == true);
+                assert(rb["hits"].size() == 2);
+                bool saw_nfc = false, saw_nfd = false;
+                for (const auto& h : rb["hits"]) {
+                    if (h["blockId"] == 2) {
+                        assert(h["matchOffsetUtf16"] == 0 && h["matchLengthUtf16"] == 2);
+                        saw_nfc = true;
+                    } else if (h["blockId"] == 3) {
+                        assert(h["matchOffsetUtf16"] == 0 && h["matchLengthUtf16"] == 3);
+                        saw_nfd = true;
+                    }
+                }
+                assert(saw_nfc && saw_nfd);
+
+                const auto ra = run_query("annotations", q, mode);
+                assert(ra["hits"].size() == 2);
+                bool a_nfc = false, a_nfd = false;
+                for (const auto& h : ra["hits"]) {
+                    if (h["id"] == "n-buta-nfc") {
+                        assert(h["matchOffsetUtf16"] == 0 && h["matchLengthUtf16"] == 2);
+                        a_nfc = true;
+                    } else if (h["id"] == "n-buta-nfd") {
+                        assert(h["matchOffsetUtf16"] == 0 && h["matchLengthUtf16"] == 3);
+                        a_nfd = true;
+                    }
+                }
+                assert(a_nfc && a_nfd);
+            }
+
+            // ふた matches only block 1 / n-futa
+            const auto rf_b = run_query("books", futa, mode);
+            assert(rf_b["hits"].size() == 1 && rf_b["hits"][0]["blockId"] == 1);
+            const auto rf_a = run_query("annotations", futa, mode);
+            assert(rf_a["hits"].size() == 1 && rf_a["hits"][0]["id"] == "n-futa");
+
+            // バス matches only block 5 / n-basu; パス matches only block 6 / n-pasu
+            const auto rbasu_b = run_query("books", basu, mode);
+            assert(rbasu_b["hits"].size() == 1 && rbasu_b["hits"][0]["blockId"] == 5);
+            const auto rbasu_a = run_query("annotations", basu, mode);
+            assert(rbasu_a["hits"].size() == 1 && rbasu_a["hits"][0]["id"] == "n-basu");
+
+            const auto rpasu_b = run_query("books", pasu, mode);
+            assert(rpasu_b["hits"].size() == 1 && rpasu_b["hits"][0]["blockId"] == 6);
+            const auto rpasu_a = run_query("annotations", pasu, mode);
+            assert(rpasu_a["hits"].size() == 1 && rpasu_a["hits"][0]["id"] == "n-pasu");
+        }
+
+        // Controls: default mode still folds Latin accents and Ukrainian combining acute stress.
+        const auto rcafe = run_query("books", "cafe", std::nullopt);
+        assert(rcafe["hits"].size() == 2);
+        const auto rzamok = run_query("books", "замок", std::nullopt);
+        assert(rzamok["hits"].size() == 2);
+    });
+    std::cout << "[PASS] test_s170_japanese_kana_voicing_preserved_in_search\n";
+}
+
+void test_s162_sha256_edition_id_case_insensitive_matching() {
+    TempDir tmp("s162");
+    const std::string sha_lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const std::string sha_upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+    const std::string sha_mixed = "0123456789AbCdEf0123456789aBcDeF0123456789AbCdEf0123456789aBcDeF";
+    const std::string sha_other = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    auto check_counts = [](const auto& request, const std::string& book_id, std::size_t expected) {
+        const auto list = request("GET", "/v1/annotations?bookId=" + book_id);
+        assert(list["annotations"].size() == expected);
+        const auto srch = request("POST", "/v1/search/query", Json{
+            {"scope", "annotations"}, {"query", "synced"}, {"bookId", book_id}
+        }.dump());
+        assert(srch["hits"].size() == expected);
+        const auto exp = request(
+            "GET", "/v1/annotations/export?format=json&includeUnresolved=true&bookId=" + book_id);
+        assert(exp["annotations"].size() == expected);
+    };
+
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        // 1. Sync a Reader annotation using lowercase SHA-256.
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "reader"},
+            {"events", Json::array({
+                {
+                    {"eventId", "ev-s162-1"},
+                    {"entityType", "annotation"},
+                    {"syncId", "ann-s162"},
+                    {"bookSha256", sha_lower},
+                    {"editionGroupId", "work:s162|author"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"clientUpdatedAtMs", 1733911200000LL},
+                    {"payload", {
+                        {"kind", "note"},
+                        {"noteText", "A synced note for S162."},
+                        {"quote", "Quote"},
+                        {"spineIndex", 0},
+                        {"blockIndex", 1},
+                        {"startOffset", 0},
+                        {"endOffset", 5},
+                    }},
+                }
+            })}
+        }.dump());
+
+        // 2. Single-book PUT with uppercase SHA-256 -> all 3 views return 1.
+        request("PUT", "/v1/search/books/indexed-book", Json{
+            {"editionId", sha_upper},
+            {"title", "S162 Book"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 1}, {"text", "hello"}}})}}})}
+        }.dump());
+        check_counts(request, "indexed-book", 1);
+
+        // Edition filter with uppercase/mixed SHA-256 also matches.
+        assert(request("GET", "/v1/annotations?editionId=" + sha_upper)["annotations"].size() == 1);
+        assert(request("GET", "/v1/annotations/export?format=json&editionId=" + sha_mixed)["annotations"].size() == 1);
+
+        // 3. Batch indexing with mixed-case SHA-256 -> all 3 views return 1.
+        request("POST", "/v1/search/books/batch", Json{
+            {"books", Json::array({
+                {
+                    {"bookId", "indexed-book"},
+                    {"editionId", sha_mixed},
+                    {"title", "S162 Book Mixed"},
+                    {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 1}, {"text", "hello"}}})}}})}
+                }
+            })}
+        }.dump());
+        check_counts(request, "indexed-book", 1);
+
+        // 4. Different SHA-256 -> all 3 views return 0.
+        request("PUT", "/v1/search/books/indexed-book", Json{
+            {"editionId", sha_other},
+            {"title", "Other Book"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 1}, {"text", "hello"}}})}}})}
+        }.dump());
+        check_counts(request, "indexed-book", 0);
+
+        // 5. Opaque book IDs remain case-sensitive!
+        request("PUT", "/v1/search/books/OpaqueBook", Json{
+            {"title", "Opaque Upper"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 1}, {"text", "opaquealpha"}}})}}})}
+        }.dump());
+        request("PUT", "/v1/search/books/opaquebook", Json{
+            {"title", "Opaque Lower"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 1}, {"text", "opaquebeta"}}})}}})}
+        }.dump());
+        const auto q_up = request("POST", "/v1/search/query", Json{
+            {"scope", "books"}, {"query", "opaquealpha"}, {"bookId", "OpaqueBook"}
+        }.dump());
+        assert(q_up["hits"].size() == 1 && q_up["hits"][0]["bookId"] == "OpaqueBook");
+        const auto q_miss = request("POST", "/v1/search/query", Json{
+            {"scope", "books"}, {"query", "opaquealpha"}, {"bookId", "opaquebook"}
+        }.dump());
+        assert(q_miss["hits"].empty());
+    });
+
+    // 6. Legacy books.json written before the fix with uppercase SHA-256 on disk, reopened without new sync write.
+    const auto books_file = tmp.path / "search" / "owners" / "deployment-owner-v1" / "search" / "books.json";
+    std::ofstream(books_file) << Json{
+        {"version", 1},
+        {"books", Json::array({
+            {
+                {"bookId", "legacy-indexed-book"},
+                {"editionId", sha_upper},
+                {"title", "Legacy Upper Book"},
+                {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 1}, {"text", "hello"}}})}}})}
+            }
+        })}
+    }.dump();
+
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        check_counts(request, "legacy-indexed-book", 1);
+        const auto list = request("GET", "/v1/annotations?bookId=legacy-indexed-book");
+        assert(list["annotations"][0]["bookTitle"] == "Legacy Upper Book");
+    });
+
+    std::cout << "[PASS] test_s162_sha256_edition_id_case_insensitive_matching\n";
+}
+
+void test_s155_synced_annotations_stay_out_of_different_edition() {
+    TempDir tmp("s155");
+    const std::string sha_a(64, 'a');
+    const std::string sha_b(64, 'b');
+
+    auto check_book_scoped_empty = [](const auto& request, const std::string& bid) {
+        assert(request("GET", "/v1/annotations?bookId=" + bid)["annotations"].empty());
+        assert(request("GET", "/v1/annotations/export?format=json&includeUnresolved=true&bookId=" + bid)["annotations"].empty());
+        assert(request("POST", "/v1/search/query", Json{
+            {"query", "synced"}, {"scope", "annotations"}, {"bookId", bid}
+        }.dump())["hits"].empty());
+    };
+
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        // 1. Index Edition A under SHA-shaped book ID /{A}.
+        request("PUT", "/v1/search/books/" + sha_a, Json{
+            {"editionId", sha_a},
+            {"title", "Edition A"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 2}, {"text", "A passage."}}})}}})}
+        }.dump());
+
+        // Also index Edition B under an opaque book ID matching Reader locatorJson.pub BEFORE push.
+        request("PUT", "/v1/search/books/opaque-pub-1", Json{
+            {"editionId", sha_b},
+            {"title", "Edition B Opaque"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 2}, {"text", "B passage."}}})}}})}
+        }.dump());
+
+        // 2. Push two Reader annotations for Edition A:
+        //    - ann-plain (no locatorJson.pub, falls back to SHA-shaped book ID A)
+        //    - ann-pub (locatorJson.pub == "opaque-pub-1", which currently holds Edition B)
+        const std::string locator_pub = Json{
+            {"v", 1}, {"pub", "opaque-pub-1"}, {"sha", sha_a}, {"href", "ch1.xhtml"}, {"si", 0}, {"bi", 2}
+        }.dump();
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "peer"},
+            {"deviceLabel", "Peer"},
+            {"events", Json::array({
+                {
+                    {"eventId", "note-plain"},
+                    {"entityType", "annotation"},
+                    {"syncId", "ann-plain"},
+                    {"bookSha256", sha_a},
+                    {"editionGroupId", "work:книга том|автор"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"clientUpdatedAtMs", 1733911200000LL},
+                    {"payload", {
+                        {"kind", "note"},
+                        {"colorHex", "#FDE047"},
+                        {"noteText", "A synced note plain."},
+                        {"quote", "Quote A"},
+                        {"spineIndex", 0},
+                        {"blockIndex", 2},
+                        {"startOffset", 0},
+                        {"endOffset", 5},
+                    }},
+                },
+                {
+                    {"eventId", "note-pub"},
+                    {"entityType", "annotation"},
+                    {"syncId", "ann-pub"},
+                    {"bookSha256", sha_a},
+                    {"editionGroupId", "work:книга том|автор"},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"clientUpdatedAtMs", 1733911200001LL},
+                    {"payload", {
+                        {"kind", "note"},
+                        {"colorHex", "#FDE047"},
+                        {"noteText", "A synced note pub."},
+                        {"quote", "Quote Pub"},
+                        {"spineIndex", 0},
+                        {"blockIndex", 2},
+                        {"startOffset", 0},
+                        {"endOffset", 5},
+                        {"locatorJson", locator_pub},
+                    }},
+                },
+            })}
+        }.dump());
+
+        // 3. Replace /{A} with Edition B!
+        request("PUT", "/v1/search/books/" + sha_a, Json{
+            {"editionId", sha_b},
+            {"title", "Edition B"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 2}, {"text", "B passage."}}})}}})}
+        }.dump());
+
+        // Neither /{A} nor /opaque-pub-1 (both serving Edition B) may include Edition A's notes.
+        check_book_scoped_empty(request, sha_a);
+        check_book_scoped_empty(request, "opaque-pub-1");
+
+        // Unfiltered and editionId=A views still preserve both notes without Edition B's title!
+        const auto ed_a = request("GET", "/v1/annotations?editionId=" + sha_a);
+        assert(ed_a["annotations"].size() == 2);
+        for (const auto& a : ed_a["annotations"]) {
+            assert(a["editionId"] == sha_a);
+            assert(a["bookTitle"] != "Edition B" && a["bookTitle"] != "Edition B Opaque");
+        }
+    });
+
+    // 4. Reopen store (restart) and verify exclusion and preservation still hold,
+    //    then index exact Edition A under a different book ID and verify exact relink!
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        check_book_scoped_empty(request, sha_a);
+        check_book_scoped_empty(request, "opaque-pub-1");
+
+        const auto ed_a = request("GET", "/v1/annotations?editionId=" + sha_a);
+        assert(ed_a["annotations"].size() == 2);
+
+        request("PUT", "/v1/search/books/relinked-a", Json{
+            {"editionId", sha_a},
+            {"title", "Edition A Relinked"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", Json::array({{{"blockId", 2}, {"text", "A passage."}}})}}})}
+        }.dump());
+
+        const auto relinked_list = request("GET", "/v1/annotations?bookId=relinked-a");
+        assert(relinked_list["annotations"].size() == 2);
+        for (const auto& a : relinked_list["annotations"]) {
+            assert(a["bookId"] == "relinked-a");
+            assert(a["editionId"] == sha_a);
+            assert(a["bookTitle"] == "Edition A Relinked");
+        }
+        const auto relinked_search = request("POST", "/v1/search/query", Json{
+            {"query", "synced"}, {"scope", "annotations"}, {"bookId", "relinked-a"}
+        }.dump());
+        assert(relinked_search["hits"].size() == 2);
+        const auto relinked_export = request(
+            "GET", "/v1/annotations/export?format=json&includeUnresolved=true&bookId=relinked-a");
+        assert(relinked_export["annotations"].size() == 2);
+
+        // Book IDs serving Edition B still exclude Edition A's notes.
+        check_book_scoped_empty(request, sha_a);
+        check_book_scoped_empty(request, "opaque-pub-1");
+    });
+
+    std::cout << "[PASS] test_s155_synced_annotations_stay_out_of_different_edition\n";
+}
+
+void test_s159_synced_paragraph_anchors_separate_from_chapter_ids() {
+    TempDir tmp("s159_para_anchors");
+    const std::string sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const std::string sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    auto push_note = [](const auto& request, const std::string& sha, const std::string& entity_id,
+                        const std::string& event_id, int spine, int block,
+                        const std::string& href, const std::string& frag,
+                        int start_off, int end_off, const std::string& note) {
+        const std::string loc_json = Json{
+            {"v", 1}, {"sha", sha}, {"href", href},
+            {"si", spine}, {"bi", block}, {"frag", frag}, {"q", "Quote " + frag}
+        }.dump();
+        const auto resp = request("POST", "/v1/sync/events", Json{
+            {"deviceId", "dev-s159"},
+            {"events", Json::array({
+                {
+                    {"eventId", event_id},
+                    {"entityType", "annotation"},
+                    {"syncId", entity_id},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"clientUpdatedAtMs", 1767225600000LL},
+                    {"bookSha256", sha},
+                    {"editionGroupId", "work:Test Book|Author"},
+                    {"payload", {
+                        {"noteText", note},
+                        {"quote", "Quote " + frag},
+                        {"spineIndex", spine},
+                        {"blockIndex", block},
+                        {"startOffset", start_off},
+                        {"endOffset", end_off},
+                        {"locatorJson", loc_json},
+                    }},
+                },
+            })}
+        }.dump());
+        assert(resp["results"].size() == 1 && resp["results"][0]["status"] == "applied");
+    };
+
+    // 1. Index book BEFORE sync, including repeated href across two spine occurrences.
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        request("PUT", "/v1/search/books/indexed-book", Json{
+            {"title", "Test Book"},
+            {"editionId", sha_a},
+            {"chapters", Json::array({
+                {{"index", 0}, {"id", "spine-one"}, {"title", "Chapter One"},
+                 {"href", "Text/chapter-one.xhtml"},
+                 {"blocks", Json::array({
+                     {{"blockId", 2}, {"text", "Passage A"}},
+                     {{"blockId", 3}, {"text", "Passage B"}}
+                 })}},
+                {{"index", 1}, {"id", "spine-two"}, {"title", "Chapter Two"},
+                 {"href", "Text/chapter-one.xhtml"},
+                 {"blocks", Json::array({
+                     {{"blockId", 1}, {"text", "Passage C"}}
+                 })}}
+            })}
+        }.dump());
+
+        push_note(request, sha_a, "ann-a", "ev-a", 0, 2, "Text/chapter-one.xhtml", "para-a", 0, 5, "Repeated needle alpha");
+        push_note(request, sha_a, "ann-b", "ev-b", 0, 3, "Text/chapter-one.xhtml", "para-b", 0, 5, "Repeated needle beta");
+        push_note(request, sha_a, "ann-c", "ev-c", 1, 1, "Text/chapter-one.xhtml", "para-c", 0, 5, "Repeated needle gamma");
+
+        // Book text search agrees on chapterId.
+        const auto book_search = request("POST", "/v1/search/query", Json{
+            {"query", "Passage"}, {"scope", "book"}, {"bookId", "indexed-book"}
+        }.dump());
+        assert(book_search["hits"].size() == 3);
+        int spine_one_hits = 0, spine_two_hits = 0;
+        for (const auto& h : book_search["hits"]) {
+            if (h["chapterIndex"] == 0) { assert(h["chapterId"] == "spine-one"); ++spine_one_hits; }
+            if (h["chapterIndex"] == 1) { assert(h["chapterId"] == "spine-two"); ++spine_two_hits; }
+        }
+        assert(spine_one_hits == 2 && spine_two_hits == 1);
+
+        // Annotation search, list, and JSON export resolve chapterId & chapterTitle, keeping fragment separate.
+        const auto ann_search = request("POST", "/v1/search/query", Json{
+            {"query", "needle"}, {"scope", "annotations"}, {"bookId", "indexed-book"}
+        }.dump());
+        assert(ann_search["hits"].size() == 3);
+        for (const auto& h : ann_search["hits"]) {
+            if (h["id"] == "ann-a") {
+                assert(h["chapterId"] == "spine-one" && h["chapterTitle"] == "Chapter One" && h["fragment"] == "para-a");
+            } else if (h["id"] == "ann-b") {
+                assert(h["chapterId"] == "spine-one" && h["chapterTitle"] == "Chapter One" && h["fragment"] == "para-b");
+            } else if (h["id"] == "ann-c") {
+                assert(h["chapterId"] == "spine-two" && h["chapterTitle"] == "Chapter Two" && h["fragment"] == "para-c");
+            }
+        }
+
+        const auto ann_list = request("GET", "/v1/annotations?bookId=indexed-book");
+        assert(ann_list["annotations"].size() == 3);
+        for (const auto& a : ann_list["annotations"]) {
+            if (a["id"] == "ann-a") {
+                assert(a["locator"]["chapterId"] == "spine-one");
+                assert(a["locator"]["chapterTitle"] == "Chapter One");
+                assert(a["locator"]["fragment"] == "para-a");
+            } else if (a["id"] == "ann-b") {
+                assert(a["locator"]["chapterId"] == "spine-one");
+                assert(a["locator"]["chapterTitle"] == "Chapter One");
+                assert(a["locator"]["fragment"] == "para-b");
+            } else if (a["id"] == "ann-c") {
+                assert(a["locator"]["chapterId"] == "spine-two");
+                assert(a["locator"]["chapterTitle"] == "Chapter Two");
+                assert(a["locator"]["fragment"] == "para-c");
+            }
+        }
+
+        const auto json_exp = request("GET", "/v1/annotations/export?format=json&bookId=indexed-book");
+        assert(json_exp["annotations"].size() == 3);
+        for (const auto& a : json_exp["annotations"]) {
+            if (a["id"] == "ann-a") assert(a["locator"]["chapterId"] == "spine-one" && a["locator"]["fragment"] == "para-a");
+            if (a["id"] == "ann-b") assert(a["locator"]["chapterId"] == "spine-one" && a["locator"]["fragment"] == "para-b");
+            if (a["id"] == "ann-c") assert(a["locator"]["chapterId"] == "spine-two" && a["locator"]["fragment"] == "para-c");
+        }
+
+        // 2. Sync BEFORE indexing: group by chapter coordinates, preserve fragment as anchor evidence.
+        push_note(request, sha_b, "unidx-a", "ev-ub-a", 0, 2, "", "frag-only-a", 0, 0, "Unindexed needle 1");
+        push_note(request, sha_b, "unidx-b", "ev-ub-b", 0, 3, "", "frag-only-b", 0, 0, "Unindexed needle 2");
+        push_note(request, sha_b, "unidx-c", "ev-ub-c", 1, 1, "", "frag-only-c", 0, 0, "Unindexed needle 3");
+
+        const Json unidx_list = request("GET", "/v1/annotations?editionId=" + sha_b);
+        assert(unidx_list["annotations"].size() == 3);
+        for (const Json& a : unidx_list["annotations"]) {
+            assert(a["locator"]["chapterId"] == "");
+            assert(!a["locator"]["fragment"].get<std::string>().empty());
+            assert(a["locator"]["anchorStatus"] == "working");
+        }
+
+        const std::string owner_id = unidx_list["ownerId"].get<std::string>();
+        // Verify Markdown export headings via LibrarySearchStore directly for both indexed and unindexed books.
+        {
+            holos::LibrarySearchStore md_store(tmp.path / "search", true);
+            holos::AnnotationExportOptions opt_idx;
+            opt_idx.format = holos::AnnotationExportFormat::markdown;
+            opt_idx.book_id = "indexed-book";
+            const auto md = md_store.export_annotations(owner_id, opt_idx).body;
+            assert(md.find("## Chapter One\n") != std::string::npos);
+            assert(md.find("## Chapter Two\n") != std::string::npos);
+            assert(md.find("## para-a") == std::string::npos);
+            assert(md.find("## para-b") == std::string::npos);
+            assert(md.find("## para-c") == std::string::npos);
+            assert(md.find("fragment=para-a") != std::string::npos);
+            assert(md.find("fragment=para-b") != std::string::npos);
+            assert(md.find("fragment=para-c") != std::string::npos);
+            const auto first_h = md.find("## Chapter One\n");
+            assert(md.find("## Chapter One\n", first_h + 1) == std::string::npos);
+
+            holos::AnnotationExportOptions opt_unidx;
+            opt_unidx.format = holos::AnnotationExportFormat::markdown;
+            opt_unidx.edition_id = sha_b;
+            const auto unidx_md = md_store.export_annotations(owner_id, opt_unidx).body;
+            assert(unidx_md.find("## Chapter 0\n") != std::string::npos);
+            assert(unidx_md.find("## Chapter 1\n") != std::string::npos);
+            assert(unidx_md.find("## frag-only-a") == std::string::npos);
+            assert(unidx_md.find("## frag-only-b") == std::string::npos);
+            const auto ch0_pos = unidx_md.find("## Chapter 0\n");
+            assert(unidx_md.find("## Chapter 0\n", ch0_pos + 1) == std::string::npos);
+        }
+
+        // Index sha_b AFTER sync and confirm chapter metadata resolves.
+        request("PUT", "/v1/search/books/indexed-after", Json{
+            {"title", "Indexed After"},
+            {"editionId", sha_b},
+            {"chapters", Json::array({
+                {{"index", 0}, {"id", "after-ch0"}, {"title", "After Zero"}, {"href", "ch0.xhtml"},
+                 {"blocks", Json::array({{{"blockId", 2}, {"text", "After text"}}})}},
+                {{"index", 1}, {"id", "after-ch1"}, {"title", "After One"}, {"href", "ch0.xhtml"},
+                 {"blocks", Json::array({{{"blockId", 1}, {"text", "After text 2"}}})}}
+            })}
+        }.dump());
+        const auto after_list = request("GET", "/v1/annotations?bookId=indexed-after");
+        assert(after_list["annotations"].size() == 3);
+        for (const auto& a : after_list["annotations"]) {
+            if (a["id"] == "unidx-a" || a["id"] == "unidx-b") {
+                assert(a["locator"]["chapterId"] == "after-ch0");
+                assert(a["locator"]["chapterTitle"] == "After Zero");
+            } else {
+                assert(a["locator"]["chapterId"] == "after-ch1");
+                assert(a["locator"]["chapterTitle"] == "After One");
+            }
+        }
+
+        // Direct API annotation retains its supplied chapter metadata untouched.
+        request("PUT", "/v1/annotations/direct-ann-1", Json{
+            {"id", "direct-ann-1"},
+            {"bookId", "indexed-book"},
+            {"editionId", sha_a},
+            {"locator", {
+                {"chapterIndex", 0}, {"chapterId", "custom-direct-ch"},
+                {"chapterTitle", "Direct Title"}, {"blockId", 2},
+                {"utf16Start", 0}, {"utf16End", 4}
+            }},
+            {"quote", "Direct quote"},
+            {"note", "Direct note"}
+        }.dump());
+    });
+
+    // 3. Legacy stored sync projection in annotations.json (chapterId holds fragment, no "fragment" key)
+    //    is repaired on load without touching direct API annotations.
+    std::filesystem::path ann_path;
+    for (const auto& entry : std::filesystem::directory_iterator(tmp.path / "search" / "owners")) {
+        const auto candidate = entry.path() / "search" / "annotations.json";
+        if (std::filesystem::exists(candidate)) {
+            ann_path = candidate;
+            break;
+        }
+    }
+    assert(!ann_path.empty());
+    {
+        std::ifstream ifs(ann_path);
+        Json root = Json::parse(ifs);
+        bool patched_sync = false;
+        for (auto& a : root["annotations"]) {
+            if (a["id"] == "ann-a") {
+                a["locator"].erase("fragment");
+                a["locator"]["chapterId"] = "legacy-para-a";
+                a["locator"]["chapterTitle"] = "";
+                patched_sync = true;
+            }
+        }
+        assert(patched_sync);
+        std::ofstream ofs(ann_path, std::ios::trunc);
+        ofs << root.dump(2);
+    }
+
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        const auto list_after = request("GET", "/v1/annotations?bookId=indexed-book");
+        bool saw_legacy_sync = false, saw_direct = false;
+        for (const auto& a : list_after["annotations"]) {
+            if (a["id"] == "ann-a") {
+                assert(a["locator"]["chapterId"] == "spine-one");
+                assert(a["locator"]["chapterTitle"] == "Chapter One");
+                assert(a["locator"]["fragment"] == "legacy-para-a");
+                saw_legacy_sync = true;
+            } else if (a["id"] == "direct-ann-1") {
+                assert(a["locator"]["chapterId"] == "custom-direct-ch");
+                assert(a["locator"]["chapterTitle"] == "Direct Title");
+                assert(a["locator"]["fragment"] == "");
+                saw_direct = true;
+            }
+        }
+        assert(saw_legacy_sync && saw_direct);
+    });
+
+    std::cout << "[PASS] test_s159_synced_paragraph_anchors_separate_from_chapter_ids\n";
+}
+
+void test_s160_preserve_first_synced_creation_timestamp() {
+    TempDir tmp("s160_created_ts");
+    const std::string sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    constexpr std::int64_t jan1_ms = 1767225600000LL; // 2026-01-01T00:00:00Z
+    constexpr std::int64_t jan2_ms = 1767312000000LL; // 2026-01-02T00:00:00Z
+
+    auto push_rev = [&](holos::SyncStore& store, std::string_view owner,
+                        const std::string& sync_id, const std::string& event_id,
+                        int base_rev, std::int64_t client_ms, const std::string& note) {
+        Json ev{
+            {"eventId", event_id},
+            {"entityType", "annotation"},
+            {"syncId", sync_id},
+            {"bookSha256", sha},
+            {"editionGroupId", "work:Journal Book|Author"},
+            {"baseRevision", base_rev},
+            {"op", "upsert"},
+            {"payload", {
+                {"noteText", note},
+                {"quote", "Quoted line"},
+                {"spineIndex", 0},
+                {"blockIndex", 1},
+                {"startOffset", 0},
+                {"endOffset", 6},
+            }},
+        };
+        if (client_ms > 0) ev["clientUpdatedAtMs"] = client_ms;
+        const auto resp = store.push_events(owner, Json{
+            {"deviceId", "dev-s160"},
+            {"events", Json::array({std::move(ev)})}
+        }.dump());
+        assert(resp.status == 200);
+        const Json body = Json::parse(resp.body_json);
+        assert(body["results"][0]["status"] == "applied");
+    };
+
+    auto check_dates = [&](const holos::LibrarySearchStore& search, std::string_view owner,
+                           const std::string& expected_created, const std::string& expected_updated,
+                           const std::string& expected_note) {
+        const auto list = search.list_annotations(owner);
+        bool found = false;
+        for (const auto& r : list) {
+            if (r.id == "ann-s160") {
+                assert(r.created_at == expected_created);
+                assert(r.updated_at == expected_updated);
+                assert(r.note == expected_note);
+                found = true;
+            }
+        }
+        assert(found);
+
+        holos::AnnotationExportOptions jopt;
+        jopt.format = holos::AnnotationExportFormat::json;
+        const Json jexp = Json::parse(search.export_annotations(owner, jopt).body);
+        bool found_json = false;
+        for (const auto& a : jexp["annotations"]) {
+            if (a["id"] == "ann-s160") {
+                assert(a["createdAt"] == expected_created);
+                assert(a["updatedAt"] == expected_updated);
+                assert(a["note"] == expected_note);
+                found_json = true;
+            }
+        }
+        assert(found_json);
+
+        holos::AnnotationExportOptions mopt;
+        mopt.format = holos::AnnotationExportFormat::markdown;
+        const auto md = search.export_annotations(owner, mopt).body;
+        assert(md.find("- Created: `" + expected_created + "`") != std::string::npos);
+        assert(md.find("- Updated: `" + expected_updated + "`") != std::string::npos);
+        assert(md.find(expected_note) != std::string::npos);
+    };
+
+    // 1. Path A: Incremental projection after each push + direct API annotation + second owner isolation.
+    {
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore search(tmp.path / "search", true);
+
+        // Direct API annotation should stay untouched.
+        holos::AnnotationRecord direct;
+        direct.id = "direct-s160";
+        direct.book_id = "direct-book";
+        direct.edition_id = "direct-book";
+        direct.locator.chapter_index = 0;
+        direct.locator.block_id = 0;
+        direct.locator.utf16_start = 0;
+        direct.locator.utf16_end = 4;
+        direct.quote = "Direct quote";
+        direct.note = "Direct note";
+        direct.created_at = "2025-05-05T05:05:05Z";
+        direct.updated_at = "2025-05-06T06:06:06Z";
+        search.upsert_annotation("owner-a", direct);
+
+        push_rev(sync, "owner-a", "ann-s160", "ev-1", 0, jan1_ms, "v1 note");
+        search.sync_annotations_from("owner-a", sync);
+        push_rev(sync, "owner-a", "ann-s160", "ev-2", 1, jan2_ms, "v2 edited note");
+        search.sync_annotations_from("owner-a", sync);
+
+        // Second owner has independent annotation.
+        push_rev(sync, "owner-b", "ann-s160", "ev-b1", 0, jan2_ms, "owner-b note");
+        search.sync_annotations_from("owner-b", sync);
+
+        check_dates(search, "owner-a", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "v2 edited note");
+        check_dates(search, "owner-b", "2026-01-02T00:00:00Z", "2026-01-02T00:00:00Z", "owner-b note");
+
+        // Direct API annotation preserved.
+        const auto list_a = search.list_annotations("owner-a");
+        bool saw_direct = false;
+        for (const auto& r : list_a) {
+            if (r.id == "direct-s160") {
+                assert(r.created_at == "2025-05-05T05:05:05Z");
+                assert(r.updated_at == "2025-05-06T06:06:06Z");
+                saw_direct = true;
+            }
+        }
+        assert(saw_direct);
+    }
+
+    // 2. Path B: Fresh search store against the same completed sync journal + restart.
+    {
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore fresh_search(tmp.path / "search_fresh", true);
+        fresh_search.sync_annotations_from("owner-a", sync);
+        check_dates(fresh_search, "owner-a", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "v2 edited note");
+    }
+    // Restart fresh search store and verify persisted createdAt.
+    {
+        holos::LibrarySearchStore reopened_search(tmp.path / "search_fresh", true);
+        check_dates(reopened_search, "owner-a", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "v2 edited note");
+    }
+
+    // 3. Path C: Full rebuild via divergent checkpoint + legacy state.json (no first* fields) + journal rotation!
+    {
+        TempDir rot_tmp("s160_rot");
+        // Small max_snapshot_bytes forces segment rotation between rev 1 and rev 2.
+        {
+            holos::SyncStore rot_sync(rot_tmp.path / "sync", 8192);
+            push_rev(rot_sync, "owner-a", "ann-s160", "ev-r1", 0, jan1_ms, std::string(1000, 'a'));
+            // Repeatedly update one filler entity so log.events rotates into a cold segment without bloating entities.
+            for (int i = 0; i < 12; ++i) {
+                push_rev(rot_sync, "owner-a", "filler-0",
+                         "ev-fill-" + std::to_string(i), i, jan1_ms + i * 1000, std::string(800, 'f'));
+            }
+            push_rev(rot_sync, "owner-a", "ann-s160", "ev-r2", 1, jan2_ms, "v2 rotated edited note");
+        }
+        // Strip firstClientUpdatedAtMs / firstServerReceivedAtMs to simulate legacy state.json.
+        const auto state_path = rot_tmp.path / "sync" / "owners" / "owner-a" / "sync" / "state.json";
+        {
+            std::ifstream ifs(state_path);
+            Json st = Json::parse(ifs);
+            assert(st.contains("segments") && !st["segments"].empty());
+            for (auto& [k, ent] : st["entities"].items()) {
+                ent.erase("firstClientUpdatedAtMs");
+                ent.erase("firstServerReceivedAtMs");
+            }
+            std::ofstream ofs(state_path, std::ios::trunc);
+            ofs << st.dump();
+        }
+        // Reopen rotated legacy store and rebuild into a fresh search store.
+        holos::SyncStore rot_sync(rot_tmp.path / "sync", 8192);
+        holos::LibrarySearchStore rot_search(rot_tmp.path / "search", true);
+        rot_search.sync_annotations_from("owner-a", rot_sync);
+        check_dates(rot_search, "owner-a", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "v2 rotated edited note");
+    }
+
+    // 4. Device clock skew (journal order wins) & absent clientUpdatedAtMs fallback (original receipt time).
+    {
+        TempDir skew_tmp("s160_skew");
+        holos::SyncStore sync(skew_tmp.path / "sync");
+        // Skewed clocks: rev 1 has Jan 2, rev 2 has Jan 1 -> createdAt must stay Jan 2 (first revision).
+        push_rev(sync, "owner-a", "ann-skew", "ev-sk1", 0, jan2_ms, "rev1");
+        push_rev(sync, "owner-a", "ann-skew", "ev-sk2", 1, jan1_ms, "rev2");
+
+        // Absent client time on rev 1 -> falls back to original serverReceivedAtMs, NOT rev 2 client time.
+        push_rev(sync, "owner-a", "ann-noclient", "ev-nc1", 0, 0, "nc rev1");
+        const auto snap1 = sync.snapshot_annotations_since("owner-a", std::nullopt);
+        std::int64_t orig_receipt_ms = 0;
+        for (const auto& item : snap1.items) {
+            if (item.sync_id == "ann-noclient") orig_receipt_ms = item.first_server_received_at_ms;
+        }
+        assert(orig_receipt_ms > 0);
+        push_rev(sync, "owner-a", "ann-noclient", "ev-nc2", 1, jan2_ms, "nc rev2");
+
+        holos::LibrarySearchStore search(skew_tmp.path / "search", true);
+        search.sync_annotations_from("owner-a", sync);
+        const auto list = search.list_annotations("owner-a");
+        bool saw_skew = false, saw_nc = false;
+        for (const auto& r : list) {
+            if (r.id == "ann-skew") {
+                assert(r.created_at == "2026-01-02T00:00:00Z");
+                assert(r.updated_at == "2026-01-01T00:00:00Z");
+                saw_skew = true;
+            } else if (r.id == "ann-noclient") {
+                assert(r.updated_at == "2026-01-02T00:00:00Z");
+                assert(r.created_at != "2026-01-02T00:00:00Z");
+                saw_nc = true;
+            }
+        }
+        assert(saw_skew && saw_nc);
+    }
+
+    std::cout << "[PASS] test_s160_preserve_first_synced_creation_timestamp\n";
+}
+
+void test_s167_deleted_sync_annotation_consistency_across_rebuild() {
+    const std::string sha = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const Json upsert_ev{
+        {"eventId", "s167-ev-1"},
+        {"entityType", "annotation"},
+        {"syncId", "s167-ann"},
+        {"bookSha256", sha},
+        {"editionGroupId", "work:Tombstone Book|Author"},
+        {"baseRevision", 0},
+        {"op", "upsert"},
+        {"clientUpdatedAtMs", 1767225600000LL},
+        {"payload", {
+            {"noteText", "Deleted note text"},
+            {"quote", "Deleted quote text"},
+            {"spineIndex", 1},
+            {"blockIndex", 2},
+            {"startOffset", 0},
+            {"endOffset", 4},
+        }},
+    };
+    const Json delete_ev{
+        {"eventId", "s167-ev-2"},
+        {"entityType", "annotation"},
+        {"syncId", "s167-ann"},
+        {"bookSha256", sha},
+        {"editionGroupId", "work:Tombstone Book|Author"},
+        {"baseRevision", 1},
+        {"op", "delete"},
+        {"clientUpdatedAtMs", 1767312000000LL},
+    };
+    const Json orphan_delete_ev{
+        {"eventId", "s167-ev-orphan"},
+        {"entityType", "annotation"},
+        {"syncId", "s167-orphan"},
+        {"bookSha256", sha},
+        {"editionGroupId", "work:Tombstone Book|Author"},
+        {"baseRevision", 0},
+        {"op", "delete"},
+        {"clientUpdatedAtMs", 1767312000000LL},
+    };
+
+    auto verify_all_views = [&](const auto& request, bool expect_orphan) {
+        // Normal list omits deleted rows.
+        const Json normal_list = request("GET", "/v1/annotations");
+        assert(normal_list["annotations"].empty());
+
+        // Search returns 0 hits for deleted note/quote text.
+        const Json search_res = request("POST", "/v1/search/query", Json{
+            {"query", "Deleted"}, {"scope", "annotations"}
+        }.dump());
+        assert(search_res["hits"].empty());
+
+        // Normal export (includeDeleted=false) omits deleted rows.
+        const Json exp_no_del = request(
+            "GET", "/v1/annotations/export?format=json&includeDeleted=false&includeUnresolved=true");
+        assert(exp_no_del["annotations"].empty());
+
+        // List with includeDeleted=true.
+        const Json del_list = request("GET", "/v1/annotations?includeDeleted=true");
+        assert(del_list["annotations"].size() == (expect_orphan ? 2u : 1u));
+        bool saw_placed = false, saw_orphan = false;
+        for (const Json& a : del_list["annotations"]) {
+            assert(a["deleted"] == true);
+            if (a["id"] == "s167-ann") {
+                assert(a["locator"]["anchorStatus"] == "working");
+                assert(a["locator"]["chapterIndex"] == 1);
+                assert(a["locator"]["blockId"] == 2);
+                assert(a["locator"]["utf16Start"] == 0);
+                assert(a["locator"]["utf16End"] == 4);
+                assert(a["note"] == "Deleted note text");
+                assert(a["quote"] == "Deleted quote text");
+                saw_placed = true;
+            } else if (a["id"] == "s167-orphan") {
+                assert(a["locator"]["anchorStatus"] == "unresolved");
+                assert(a["locator"]["chapterIndex"] == -1);
+                assert(a["locator"]["blockId"] == -1);
+                assert(a["note"] == "");
+                assert(a["quote"] == "");
+                saw_orphan = true;
+            }
+        }
+        assert(saw_placed);
+        assert(saw_orphan == expect_orphan);
+
+        // Resolved-only export with includeDeleted=true includes s167-ann and excludes s167-orphan.
+        const Json exp_resolved = request(
+            "GET", "/v1/annotations/export?format=json&includeDeleted=true&includeUnresolved=false");
+        assert(exp_resolved["annotations"].size() == 1);
+        const Json& ra = exp_resolved["annotations"][0];
+        assert(ra["id"] == "s167-ann");
+        assert(ra["deleted"] == true);
+        assert(ra["locator"]["anchorStatus"] == "working");
+        assert(ra["locator"]["chapterIndex"] == 1);
+        assert(ra["locator"]["blockId"] == 2);
+        assert(ra["locator"]["utf16Start"] == 0);
+        assert(ra["locator"]["utf16End"] == 4);
+        assert(ra["note"] == "Deleted note text");
+        assert(ra["quote"] == "Deleted quote text");
+
+        // Export with includeDeleted=true & includeUnresolved=true includes both with matching anchorStatus.
+        const Json exp_all = request(
+            "GET", "/v1/annotations/export?format=json&includeDeleted=true&includeUnresolved=true");
+        assert(exp_all["annotations"].size() == (expect_orphan ? 2u : 1u));
+        for (const Json& a : exp_all["annotations"]) {
+            if (a["id"] == "s167-ann") {
+                assert(a["locator"]["anchorStatus"] == "working");
+                assert(a["locator"]["chapterIndex"] == 1);
+                assert(a["locator"]["blockId"] == 2);
+            } else if (a["id"] == "s167-orphan") {
+                assert(a["locator"]["anchorStatus"] == "unresolved");
+                assert(a["locator"]["chapterIndex"] == -1);
+                assert(a["locator"]["blockId"] == -1);
+            }
+        }
+    };
+
+    // Scenario 1: Separate POSTs with existing projection.
+    TempDir tmp_sep("s167_sep");
+    with_search_gateway(tmp_sep.path, [&](const auto& request) {
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "dev-s167"}, {"events", Json::array({upsert_ev})}
+        }.dump());
+        const Json live_list = request("GET", "/v1/annotations");
+        assert(live_list["annotations"].size() == 1);
+
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "dev-s167"}, {"events", Json::array({delete_ev, orphan_delete_ev})}
+        }.dump());
+        verify_all_views(request, true);
+    });
+
+    // Scenario 2: Restart with existing projection.
+    with_search_gateway(tmp_sep.path, [&](const auto& request) {
+        verify_all_views(request, true);
+    });
+
+    // Scenario 3: Fresh search directory against the same sync journal.
+    std::filesystem::remove_all(tmp_sep.path / "search");
+    with_search_gateway(tmp_sep.path, [&](const auto& request) {
+        verify_all_views(request, true);
+    });
+
+    // Scenario 4: Restart after fresh projection is persisted.
+    with_search_gateway(tmp_sep.path, [&](const auto& request) {
+        verify_all_views(request, true);
+    });
+
+    // Scenario 4b: Legacy state.json without lastLivePayload + fresh search directory (recovers from journal).
+    std::filesystem::remove_all(tmp_sep.path / "search");
+    for (const auto& entry : std::filesystem::directory_iterator(tmp_sep.path / "sync" / "owners")) {
+        const auto st_path = entry.path() / "sync" / "state.json";
+        if (!std::filesystem::exists(st_path)) continue;
+        std::ifstream ifs(st_path);
+        Json st = Json::parse(ifs);
+        for (auto& [k, ent] : st["entities"].items()) {
+            ent.erase("lastLivePayload");
+        }
+        std::ofstream ofs(st_path, std::ios::trunc);
+        ofs << st.dump();
+    }
+    with_search_gateway(tmp_sep.path, [&](const auto& request) {
+        verify_all_views(request, true);
+    });
+
+    // Scenario 5: Both upsert and delete in ONE single POST in a separate empty store.
+    TempDir tmp_batch("s167_batch");
+    with_search_gateway(tmp_batch.path, [&](const auto& request) {
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "dev-s167"},
+            {"events", Json::array({upsert_ev, delete_ev, orphan_delete_ev})}
+        }.dump());
+        verify_all_views(request, true);
+    });
+
+    std::cout << "[PASS] test_s167_deleted_sync_annotation_consistency_across_rebuild\n";
+}
+
+void test_s175_preserve_quote_context_and_spine_occurrence_in_json_export() {
+    TempDir tmp("s175_locator_export");
+    const std::string sha_hex(64, 'a');
+    const std::string quote_loc_json = Json{
+        {"v", 1},
+        {"pub", "pub-s175"},
+        {"sha", sha_hex},
+        {"href", "Text/ch1.xhtml"},
+        {"occ", 0},
+        {"b", 2},
+        {"u", "utf16"},
+        {"s", 14},
+        {"e", 28},
+        {"q", "Repeated line."},
+        {"pre", "A clear lead. "},
+        {"suf", " End of this paragraph."},
+    }.dump();
+    const std::string occ_loc_json = Json{
+        {"v", 1},
+        {"pub", "pub-s175"},
+        {"sha", sha_hex},
+        {"href", "Text/chapter.xhtml"},
+        {"occ", 1},
+        {"b", 0},
+        {"u", "utf16"},
+        {"s", 0},
+        {"e", 11},
+        {"q", "Second copy"},
+    }.dump();
+
+    auto verify_export = [&](const auto& request) {
+        const Json doc = request("GET", "/v1/annotations/export?format=json");
+        assert(doc["annotations"].size() >= 3u);
+        bool saw_quote = false;
+        bool saw_occ = false;
+        bool saw_direct = false;
+        for (const auto& ann : doc["annotations"]) {
+            const std::string id = ann["id"].get<std::string>();
+            const auto& loc = ann["locator"];
+            if (id == "ann-s175-quote") {
+                saw_quote = true;
+                assert(loc["chapterHref"] == "Text/ch1.xhtml");
+                assert(loc["blockId"] == 2);
+                assert(loc["quotePrefix"] == "A clear lead. ");
+                assert(loc["quoteSuffix"] == " End of this paragraph.");
+                assert(loc["offsetUnit"] == "utf16");
+                assert(loc["hrefOccurrence"] == 0);
+                assert(loc["readerLocator"]["pre"] == "A clear lead. ");
+                assert(loc["readerLocator"]["suf"] == " End of this paragraph.");
+                assert(loc["readerLocator"]["sha"] == sha_hex);
+                assert(loc["readerLocatorJson"].get<std::string>() == quote_loc_json);
+            } else if (id == "ann-s175-occ") {
+                saw_occ = true;
+                assert(loc["chapterHref"] == "Text/chapter.xhtml");
+                assert(loc["chapterIndex"] == 1);
+                assert(loc["hrefOccurrence"] == 1);
+                assert(loc["readerLocator"]["occ"] == 1);
+                assert(loc["readerLocatorJson"].get<std::string>() == occ_loc_json);
+            } else if (id == "ann-s175-direct") {
+                saw_direct = true;
+                assert(!loc.contains("readerLocator"));
+                assert(!loc.contains("readerLocatorJson"));
+            }
+        }
+        assert(saw_quote && saw_occ && saw_direct);
+    };
+
+    // 1. Initial sync + direct annotation + export before restart
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "dev-s175"},
+            {"events", Json::array({
+                Json{
+                    {"eventId", "ev-s175-1"},
+                    {"entityType", "annotation"},
+                    {"syncId", "ann-s175-quote"},
+                    {"editionGroupId", "book-s175"},
+                    {"bookSha256", sha_hex},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"clientUpdatedAtMs", 1710000001000LL},
+                    {"payload", {
+                        {"spineIndex", 0},
+                        {"blockIndex", 2},
+                        {"startOffset", 14},
+                        {"endOffset", 28},
+                        {"quote", "Repeated line."},
+                        {"noteText", "Quote note"},
+                        {"locatorJson", quote_loc_json},
+                    }},
+                },
+                Json{
+                    {"eventId", "ev-s175-2"},
+                    {"entityType", "annotation"},
+                    {"syncId", "ann-s175-occ"},
+                    {"editionGroupId", "book-s175"},
+                    {"bookSha256", sha_hex},
+                    {"baseRevision", 0},
+                    {"op", "upsert"},
+                    {"clientUpdatedAtMs", 1710000002000LL},
+                    {"payload", {
+                        {"spineIndex", 1},
+                        {"blockIndex", 0},
+                        {"startOffset", 0},
+                        {"endOffset", 11},
+                        {"quote", "Second copy"},
+                        {"noteText", "Occ note"},
+                        {"locatorJson", occ_loc_json},
+                    }},
+                },
+            })}
+        }.dump());
+        request("PUT", "/v1/annotations/ann-s175-direct", Json{
+            {"bookId", "book-s175"},
+            {"editionId", sha_hex},
+            {"quote", "Direct quote"},
+            {"note", "Direct note"},
+            {"locator", {{"chapterIndex", 0}, {"blockId", 0}, {"utf16Start", 0}, {"utf16End", 5}}},
+        }.dump());
+        verify_export(request);
+    });
+
+    // 2. Restart preserves readerLocator evidence from persisted annotations.json
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        verify_export(request);
+    });
+
+    // 3. Simulate pre-v2 projection on disk (strip syncProjectionVersion & readerLocatorJson);
+    //    restart must recover readerLocator evidence from the sync journal without a new Reader edit.
+    bool stripped_any = false;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(tmp.path / "search")) {
+        if (!entry.is_regular_file() || entry.path().filename() != "annotations.json") continue;
+        const auto& ann_path = entry.path();
+        std::ifstream ifs(ann_path);
+        Json persisted = Json::parse(ifs);
+        persisted.erase("syncProjectionVersion");
+        for (auto& a : persisted["annotations"]) {
+            if (a.contains("locator") && a["locator"].is_object()) {
+                a["locator"].erase("readerLocatorJson");
+            }
+        }
+        std::ofstream ofs(ann_path, std::ios::trunc);
+        ofs << persisted.dump(2);
+        stripped_any = true;
+    }
+    assert(stripped_any);
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        verify_export(request);
+    });
+
+    std::cout << "[PASS] test_s175_preserve_quote_context_and_spine_occurrence_in_json_export\n";
+}
+
+void test_s178_reader_locator_unit_exposed_as_offset_unit() {
+    TempDir tmp("s178");
+    const std::string sha_hex(64, 'c');
+    // Production Reader PublicationLocator JSON uses "unit":"utf16_code_unit" with supplementary emoji (UTF-16 start 3, end 17).
+    const std::string prod_loc = Json{
+        {"v", 1}, {"pub", "book-s178"}, {"sha", sha_hex},
+        {"si", 0}, {"href", "ch1.xhtml"}, {"occ", 1}, {"bi", 0},
+        {"unit", "utf16_code_unit"}, {"s", 3}, {"e", 17},
+        {"q", "Repeated line."}, {"pre", "\xF0\x9F\x99\x82 "}, {"suf", " End of this paragraph."},
+    }.dump();
+
+    auto verify = [&](const auto& request) {
+        const Json j = request("GET", "/v1/annotations/export?format=json&includeUnresolved=true");
+        bool found = false;
+        for (const auto& item : j["annotations"]) {
+            if (item["id"] == "ann-s178-prod") {
+                found = true;
+                const auto& loc = item["locator"];
+                assert(loc["offsetUnit"] == "utf16_code_unit");
+                assert(loc["utf16Start"] == 3);
+                assert(loc["utf16End"] == 17);
+                assert(loc["hrefOccurrence"] == 1);
+                assert(loc["readerLocator"]["unit"] == "utf16_code_unit");
+            }
+        }
+        assert(found);
+    };
+
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "dev-s178"}, {"deviceLabel", "Phone"},
+            {"events", Json::array({{
+                {"eventId", "ev-s178-1"}, {"entityType", "annotation"}, {"syncId", "ann-s178-prod"},
+                {"bookSha256", sha_hex}, {"editionGroupId", "work:s178"}, {"baseRevision", 0},
+                {"op", "upsert"}, {"clientUpdatedAtMs", 1700000000000LL},
+                {"payload", {
+                    {"spineIndex", 0}, {"blockIndex", 0}, {"startOffset", 3}, {"endOffset", 17},
+                    {"quote", "Repeated line."}, {"noteText", "Emoji offset note"},
+                    {"locatorJson", prod_loc},
+                }},
+            }})}
+        }.dump());
+        verify(request);
+    });
+    // Restart must preserve offsetUnit
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        verify(request);
+    });
+    std::cout << "[PASS] test_s178_reader_locator_unit_exposed_as_offset_unit\n";
+}
+
 } // namespace
 
 int main() {
@@ -1639,6 +3135,17 @@ int main() {
     test_s128_synced_reader_annotations_available_to_search_and_export();
     test_s138_sync_work_group_metadata();
     test_s139_projection_reconciles_restored_history();
+    test_s140_sync_catalog_order();
+    test_s146_search_coordinates();
+    test_s161_indic_spacing_marks_in_search_tokens();
+    test_s170_japanese_kana_voicing_preserved_in_search();
+    test_s162_sha256_edition_id_case_insensitive_matching();
+    test_s155_synced_annotations_stay_out_of_different_edition();
+    test_s159_synced_paragraph_anchors_separate_from_chapter_ids();
+    test_s160_preserve_first_synced_creation_timestamp();
+    test_s167_deleted_sync_annotation_consistency_across_rebuild();
+    test_s175_preserve_quote_context_and_spine_occurrence_in_json_export();
+    test_s178_reader_locator_unit_exposed_as_offset_unit();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

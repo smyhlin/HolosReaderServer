@@ -6,6 +6,10 @@ An isolated Android reproduction confirmed a poll incompatibility at 1.10×: old
 
 A local server change adds an optional `failureCode` to authenticated status for failed jobs. Codes identify a bounded stage or condition: `stage_unavailable`, `synthesis_failed`, `no_speech`, `output_limit`, `artifact_write_failed`, or `artifact_publish_failed`. Older servers may omit it. A failed chapter remains unavailable. A Reader may map known codes to localized messages and treat unknown codes as generic failure. Do not surface arbitrary server strings as text or log exception bodies.
 
+Every requested speech segment must produce PCM. A silent segment fails the chapter with `no_speech`, even if other segments produced audio. Earlier completed chapters remain downloadable.
+
+With `--timing-diagnostics`, storage failures report `deliveryStatus=failed` and a bounded `failureStage` (`spool`, `staging`, `writing`, `publication`, or `receipt`). A staging fault before inference leaves `synthesisStatus=not_started`; failed publication after completed inference preserves `synthesisStatus=succeeded`. The `spooledBytes` counter sums published WAV or Ogg, index, ready and optional timing file lengths for retained completed chapters, including those of partially completed jobs. It excludes staging files, purged jobs and filesystem overhead.
+
 For a safe synthetic reproduction, distinguish these checkpoints in Reader:
 
 | Phase | Safe diagnostic fields |

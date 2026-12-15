@@ -921,6 +921,573 @@ void test_s121_bounded_lookup_results_over_http() {
     }
 }
 
+void test_s165_single_codepoint_lookup_and_translate() {
+    const std::string tok = "s165-single-cp-token-0123456789abcdef";
+    TempDir dir("holos_dict_s165");
+    {
+        std::ofstream out(dir.path / "uk_en.hdict");
+        out << "# id: s165-uk-en\n# name: S165 UK-EN\n# source_lang: uk\n# target_lang: en\n";
+        out << "я\tя\tpron\tfirst person\tI\n";
+        out << "і\tі\tconj\tconjunction\tand\n";
+        out << "ми\tми\tpron\tfirst plural\twe\n";
+        out << "книга\tкни\xCC\x81га\tnoun\tbook def\tbook\n";
+    }
+    {
+        std::ofstream out(dir.path / "en_uk.hdict");
+        out << "# id: s165-en-uk\n# name: S165 EN-UK\n# source_lang: en\n# target_lang: uk\n";
+        out << "I\tI\tpron\tfirst person\tя\n";
+        out << "a\ta\tart\tindefinite article\tодин\n";
+        out << "we\twe\tpron\tfirst plural\tми\n";
+        out << "dog\tdog\tnoun\tcanine\tсобака\n";
+    }
+
+    auto svc = std::make_shared<holos::DictionaryService>(dir.path);
+
+    // Direct native service checks: UK -> EN 1-code-point keys in both lookup and translate.
+    for (const std::string& mode : {"lookup", "translate"}) {
+        {
+            const auto r = svc->lookup({"я", "uk", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(r.status == "found");
+            assert(r.entries.size() == 1);
+            assert(r.entries[0].headword == "я");
+            assert(r.translation == "I");
+        }
+        {
+            const auto r = svc->lookup({"і", "uk", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(r.status == "found");
+            assert(r.entries.size() == 1);
+            assert(r.entries[0].headword == "і");
+            assert(r.translation == "and");
+        }
+        {
+            const auto r = svc->lookup({"ми", "uk", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(r.status == "found");
+            assert(r.entries.size() == 1);
+            assert(r.translation == "we");
+        }
+        // EN -> UK 1-code-point keys.
+        {
+            const auto r = svc->lookup({"I", "en", "uk", mode, false, std::nullopt, 0, std::nullopt});
+            assert(r.status == "found");
+            assert(r.entries.size() == 1);
+            assert(r.translation == "я");
+        }
+        {
+            const auto r = svc->lookup({"a", "en", "uk", mode, false, std::nullopt, 0, std::nullopt});
+            assert(r.status == "found");
+            assert(r.entries.size() == 1);
+            assert(r.translation == "один");
+        }
+        // Missing 1-code-point key and punctuation-only input remain not_found.
+        {
+            const auto miss = svc->lookup({"у", "uk", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(miss.status == "not_found");
+            assert(miss.entries.empty());
+        }
+        {
+            const auto punct = svc->lookup({"...", "uk", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(punct.status == "not_found");
+            assert(punct.entries.empty());
+        }
+        // Inflected multi-code-point controls remain unchanged.
+        {
+            const auto uk_inf = svc->lookup({"книги", "uk", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(uk_inf.status == "found");
+            assert(uk_inf.translation == "book");
+        }
+        {
+            const auto en_inf = svc->lookup({"dogs", "en", "uk", mode, false, std::nullopt, 0, std::nullopt});
+            assert(en_inf.status == "found");
+            assert(en_inf.translation == "собака");
+        }
+    }
+
+    // HTTP gateway checks.
+    auto engine = std::make_shared<DummyEngine>();
+    holos::AudioAddonEngines addons;
+    addons.dictionary_service = svc;
+    holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+    std::thread server([&] { gw.serve(); });
+
+    for (const std::string& mode : {"lookup", "translate"}) {
+        const auto r_ya = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"я","source_lang":"uk","target_lang":"en","mode":")" + mode + R"(","allow_external_transfer":false})");
+        assert(r_ya.status == 200);
+        const auto j_ya = Json::parse(r_ya.body);
+        assert(j_ya["status"] == "found");
+        assert(j_ya["entries"].size() == 1);
+        assert(j_ya["translation"] == "I");
+
+        const auto r_i = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"і","source_lang":"uk","target_lang":"en","mode":")" + mode + R"(","allow_external_transfer":false})");
+        assert(r_i.status == 200);
+        const auto j_i = Json::parse(r_i.body);
+        assert(j_i["status"] == "found");
+        assert(j_i["entries"].size() == 1);
+        assert(j_i["translation"] == "and");
+
+        const auto r_en_i = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"I","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+        assert(r_en_i.status == 200);
+        const auto j_en_i = Json::parse(r_en_i.body);
+        assert(j_en_i["status"] == "found");
+        assert(j_en_i["entries"].size() == 1);
+        assert(j_en_i["translation"] == "я");
+
+        const auto r_en_a = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            R"({"text":"a","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+        assert(r_en_a.status == 200);
+        const auto j_en_a = Json::parse(r_en_a.body);
+        assert(j_en_a["status"] == "found");
+        assert(j_en_a["entries"].size() == 1);
+        assert(j_en_a["translation"] == "один");
+    }
+
+    gw.stop();
+    server.join();
+}
+
+void test_s172_devanagari_vowel_signs_lookup_and_translate() {
+    const std::string tok = "s172-devanagari-token-0123456789abcdef";
+
+    // 1. Full pack: कल, कला, कली, कमल remain distinct in both lookup and translate, including with punctuation.
+    {
+        TempDir dir("holos_dict_s172_full");
+        {
+            std::ofstream out(dir.path / "hi_en.hdict");
+            out << "# id: s172-hi-en\n# name: S172 HI-EN\n# source_lang: hi\n# target_lang: en\n";
+            out << "कल\tकल\tadv\tTime word.\ttomorrow\n";
+            out << "कला\tकला\tnoun\tCreative work.\tart\n";
+            out << "कली\tकली\tnoun\tUnopened flower.\tbud\n";
+            out << "कमल\tकमल\tnoun\tWater flower.\tlotus\n";
+        }
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        struct Case { std::string query; std::string expected_norm; std::string expected_trans; };
+        const std::vector<Case> cases = {
+            {"कल", "कल", "tomorrow"},
+            {"कला", "कला", "art"},
+            {"«कला»", "कला", "art"},
+            {"कली", "कली", "bud"},
+            {"\"कली,\"", "कली", "bud"},
+            {"कमल", "कमल", "lotus"},
+        };
+        for (const std::string& mode : {"lookup", "translate"}) {
+            for (const auto& c : cases) {
+                const Json body = {
+                    {"text", c.query},
+                    {"source_lang", "hi"},
+                    {"target_lang", "en"},
+                    {"mode", mode},
+                    {"allow_external_transfer", false},
+                };
+                const auto res = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok, body.dump());
+                assert(res.status == 200);
+                const auto j = Json::parse(res.body);
+                assert(j["status"] == "found");
+                assert(j["normalized_query"] == c.expected_norm);
+                assert(j["entries"].size() == 1);
+                assert(j["entries"][0]["headword"] == c.expected_norm);
+                assert(j["translation"] == c.expected_trans);
+            }
+        }
+        gw.stop();
+        server.join();
+    }
+
+    // 2. Plain-only pack (कल, कमल): querying कला or कली must return not_found, not tomorrow.
+    {
+        TempDir dir("holos_dict_s172_plain");
+        {
+            std::ofstream out(dir.path / "hi_en.hdict");
+            out << "# id: s172-plain\n# source_lang: hi\n# target_lang: en\n";
+            out << "कल\tकल\tadv\tTime word.\ttomorrow\n";
+            out << "कमल\tकमल\tnoun\tWater flower.\tlotus\n";
+        }
+        holos::DictionaryService svc(dir.path);
+        for (const std::string& mode : {"lookup", "translate"}) {
+            for (const std::string& q : {"कला", "कली"}) {
+                const auto r = svc.lookup({q, "hi", "en", mode, false, std::nullopt, 0, std::nullopt});
+                assert(r.status == "not_found");
+                assert(r.entries.empty());
+            }
+            const auto lotus = svc.lookup({"कमल", "hi", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(lotus.status == "found");
+            assert(lotus.translation == "lotus");
+        }
+    }
+
+    // 3. Marked-only pack (कला, कली, कमल): querying कल must return not_found, not art/bud.
+    {
+        TempDir dir("holos_dict_s172_marked");
+        {
+            std::ofstream out(dir.path / "hi_en.hdict");
+            out << "# id: s172-marked\n# source_lang: hi\n# target_lang: en\n";
+            out << "कला\tकला\tnoun\tCreative work.\tart\n";
+            out << "कली\tकली\tnoun\tUnopened flower.\tbud\n";
+            out << "कमल\tकमल\tnoun\tWater flower.\tlotus\n";
+        }
+        holos::DictionaryService svc(dir.path);
+        for (const std::string& mode : {"lookup", "translate"}) {
+            const auto r = svc.lookup({"कल", "hi", "en", mode, false, std::nullopt, 0, std::nullopt});
+            assert(r.status == "not_found");
+            assert(r.entries.empty());
+        }
+    }
+
+    // 4. Control: Ukrainian stress, apostrophe variants, NFC equivalence, and standalone marks.
+    assert(holos::DictionaryService::normalize_for_lookup("«м’яч»") == "м'яч");
+    assert(holos::DictionaryService::normalize_for_lookup("за\xCC\x81мок") == "замок");
+    assert(holos::DictionaryService::normalize_for_lookup("і\xCC\x88") == "ї");
+    assert(holos::DictionaryService::normalize_for_lookup("\xE0\xA4\xBE").empty());
+}
+
+void test_s168_split_pack_stressed_homograph_translate() {
+    const std::string tok = "s168-split-pack-token-0123456789abcdef";
+
+    auto run_split_case = [&](const std::string& defs_file, const std::string& trans_file, bool defs_has_other_trans) {
+        TempDir dir("holos_dict_s168_" + defs_file + "_" + (defs_has_other_trans ? "mix" : "defonly"));
+        {
+            std::ofstream out(dir.path / defs_file);
+            out << "# id: s168-defs\n# name: S168 Defs\n# source_lang: uk\n# target_lang: en\n";
+            out << "замок\tза\xCC\x81мок\tnoun\tFortified castle.\t\n";
+            if (defs_has_other_trans) {
+                out << "кіт\tкі\xCC\x81т\tnoun\tDomestic cat.\tcat\n";
+            }
+        }
+        {
+            std::ofstream out(dir.path / trans_file);
+            out << "# id: s168-trans\n# name: S168 Trans\n# source_lang: uk\n# target_lang: en\n";
+            out << "замок\tзамо\xCC\x81к\tnoun\tLocking mechanism.\tlock\n";
+        }
+
+        auto svc = std::make_shared<holos::DictionaryService>(dir.path);
+        // Per-source modes must stay accurate: definition-only pack does not falsely advertise translate.
+        const auto sources = svc->sources();
+        for (const auto& s : sources) {
+            if (s.id == "s168-defs") {
+                const bool has_tr = std::find(s.modes.begin(), s.modes.end(), "translate") != s.modes.end();
+                assert(has_tr == defs_has_other_trans);
+            }
+        }
+
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = svc;
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        // Explicitly stressed за́мок in translate mode -> 200 not_found (never falls back to lock).
+        for (const std::string& q : {"за\xCC\x81мок", "«за\xCC\x81мок»"}) {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":")" + q + R"(","source_lang":"uk","target_lang":"en","mode":"translate","allow_external_transfer":false})");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["status"] == "not_found");
+            assert(j["entries"].empty());
+            assert(j["translation"].get<std::string>().empty());
+        }
+
+        // Lookup mode ranks exact stressed castle sense first.
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                "{\"text\":\"за\xCC\x81мок\",\"source_lang\":\"uk\",\"target_lang\":\"en\",\"mode\":\"lookup\",\"allow_external_transfer\":false}");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["status"] == "found");
+            assert(!j["entries"].empty());
+            assert(j["entries"][0]["definition"] == "Fortified castle.");
+        }
+
+        // Controls: замо́к and unstressed замок still translate to lock.
+        for (const std::string& q : {"замо\xCC\x81к", "замок"}) {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":")" + q + R"(","source_lang":"uk","target_lang":"en","mode":"translate","allow_external_transfer":false})");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["status"] == "found");
+            assert(j["translation"] == "lock");
+        }
+
+        gw.stop();
+        server.join();
+    };
+
+    run_split_case("01_defs.hdict", "02_trans.hdict", false);
+    run_split_case("02_defs.hdict", "01_trans.hdict", false);
+    run_split_case("01_defs.hdict", "02_trans.hdict", true);
+
+    // Control: direction with only definition-only packs still returns 422 unsupported_language_pair.
+    {
+        TempDir dir("holos_dict_s168_no_trans");
+        {
+            std::ofstream out(dir.path / "01_defs.hdict");
+            out << "# id: s168-def-only\n# source_lang: uk\n# target_lang: en\n";
+            out << "замок\tза\xCC\x81мок\tnoun\tFortified castle.\t\n";
+        }
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+            "{\"text\":\"за\xCC\x81мок\",\"source_lang\":\"uk\",\"target_lang\":\"en\",\"mode\":\"translate\",\"allow_external_transfer\":false}");
+        assert(r.status == 422);
+        const auto j = Json::parse(r.body);
+        assert(j["error"] == "unsupported_language_pair");
+
+        gw.stop();
+        server.join();
+    }
+}
+
+void test_s169_resolved_source_language_morphology() {
+    const std::string tok = "s169-lang-morph-token-0123456789abcdef";
+
+    // 1. Spanish pack with only "me" (no "mes"): querying "mes" with source_lang="es" must NOT match "me".
+    {
+        TempDir dir("holos_dict_s169_es_only_me");
+        {
+            std::ofstream out(dir.path / "es_uk.hdict");
+            out << "# id: s169-es-uk\n# name: S169 ES-UK\n# source_lang: es\n# target_lang: uk\n";
+            out << "me\tme\tpron\tSpanish pronoun me.\tмене\n";
+        }
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        for (const std::string& mode : {"lookup", "translate"}) {
+            const auto r_mes = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"mes","source_lang":"es","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r_mes.status == 200);
+            const auto j_mes = Json::parse(r_mes.body);
+            assert(j_mes["status"] == "not_found");
+            assert(j_mes["entries"].empty());
+
+            // Exact match "me" still works.
+            const auto r_me = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"me","source_lang":"es","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r_me.status == 200);
+            const auto j_me = Json::parse(r_me.body);
+            assert(j_me["status"] == "found");
+            assert(j_me["translation"] == "мене");
+        }
+
+        gw.stop();
+        server.join();
+    }
+
+    // 2. Spanish pack with both "me" and "mes": querying "mes" must return only "mes" (found, not ambiguous).
+    {
+        TempDir dir("holos_dict_s169_es_both");
+        {
+            std::ofstream out(dir.path / "es_uk.hdict");
+            out << "# id: s169-es-uk-both\n# name: S169 ES-UK Both\n# source_lang: es\n# target_lang: uk\n";
+            out << "me\tme\tpron\tSpanish pronoun me.\tмене\n";
+            out << "mes\tmes\tnoun\tCalendar month.\tмісяць\n";
+        }
+        {
+            std::ofstream out(dir.path / "en_uk.hdict");
+            out << "# id: s169-en-uk\n# source_lang: en\n# target_lang: uk\n";
+            out << "dog\tdog\tnoun\tCanine.\tсобака\n";
+        }
+        {
+            std::ofstream out(dir.path / "uk_en.hdict");
+            out << "# id: s169-uk-en\n# source_lang: uk\n# target_lang: en\n";
+            out << "книга\tкни\xCC\x81га\tnoun\tBook.\tbook\n";
+        }
+
+        holos::DictionaryService svc(dir.path);
+        for (const std::string& mode : {"lookup", "translate"}) {
+            const auto es_mes = svc.lookup({"mes", "es", "uk", mode, false, std::nullopt, 0, std::nullopt});
+            assert(es_mes.status == "found");
+            assert(es_mes.entries.size() == 1);
+            assert(es_mes.entries[0].lemma == "mes");
+            assert(es_mes.translation == "місяць");
+
+            // Controls: English and Ukrainian morphology still work for explicit and auto source_lang.
+            for (const std::string& en_src : {"en", "auto"}) {
+                const auto en_dogs = svc.lookup({"dogs", en_src, "uk", mode, false, std::nullopt, 0, std::nullopt});
+                assert(en_dogs.status == "found");
+                assert(en_dogs.entries.size() == 1);
+                assert(en_dogs.entries[0].lemma == "dog");
+                assert(en_dogs.translation == "собака");
+            }
+            for (const std::string& uk_src : {"uk", "auto"}) {
+                const auto uk_books = svc.lookup({"книги", uk_src, "en", mode, false, std::nullopt, 0, std::nullopt});
+                assert(uk_books.status == "found");
+                assert(uk_books.entries.size() == 1);
+                assert(uk_books.entries[0].lemma == "книга");
+                assert(uk_books.translation == "book");
+            }
+        }
+    }
+}
+
+void test_s156_structured_entry_dedup_key() {
+    const std::string tok = "s156-dedup-token-0123456789abcdef";
+    TempDir dir("holos_dict_s156_dedup");
+    {
+        std::ofstream out(dir.path / "en_uk.hdict");
+        out << "# id: s156-en-uk\n# name: S156 EN-UK\n# source_lang: en\n# target_lang: uk\n";
+        // Distinct examples + exact duplicate.
+        out << "quay\tquay\tnoun\tStone landing place.\tпричал\tThe ferry docked at the stone quay.\n";
+        out << "quay\tquay\tnoun\tStone landing place.\tпричал\tCargo crates lined the harbor quay.\n";
+        out << "quay\tquay\tnoun\tStone landing place.\tпричал\tThe ferry docked at the stone quay.\n";
+        // Pipe delimiter collision regression: "space|mooring" + "причал" vs "space" + "mooring|причал".
+        out << "berth\tberth\tnoun\tspace|mooring\tпричал\t\n";
+        out << "berth\tberth\tnoun\tspace\tmooring|причал\t\n";
+        // Distinct translations sharing definition (S77 control).
+        out << "dock\tdock\tnoun\tHarbor structure.\tдок\t\n";
+        out << "dock\tdock\tnoun\tHarbor structure.\tпристань\t\n";
+        // Exact duplicate control.
+        out << "wharf\twharf\tnoun\tTimber landing.\tверф\tOld timber wharf.\n";
+        out << "wharf\twharf\tnoun\tTimber landing.\tверф\tOld timber wharf.\n";
+    }
+
+    auto engine = std::make_shared<DummyEngine>();
+    holos::AudioAddonEngines addons;
+    addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+    holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+    std::thread server([&] { gw.serve(); });
+
+    for (const std::string& mode : {"lookup", "translate"}) {
+        // quay: 2 distinct examples preserved, 3rd exact duplicate collapsed.
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"quay","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["entries"].size() == 2);
+            assert(j["entries"][0]["example"] == "The ferry docked at the stone quay.");
+            assert(j["entries"][1]["example"] == "Cargo crates lined the harbor quay.");
+        }
+        // berth: literal '|' across adjacent fields must not collide.
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"berth","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["entries"].size() == 2);
+            assert(j["entries"][0]["definition"] == "space|mooring");
+            assert(j["entries"][0]["translation"] == "причал");
+            assert(j["entries"][1]["definition"] == "space");
+            assert(j["entries"][1]["translation"] == "mooring|причал");
+        }
+        // dock: distinct translations preserved.
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"dock","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["entries"].size() == 2);
+        }
+        // wharf: exact duplicate still collapsed to 1 entry ("found").
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"wharf","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["status"] == "found");
+            assert(j["entries"].size() == 1);
+        }
+    }
+
+    gw.stop();
+    server.join();
+}
+
+void test_s157_response_byte_cap_enforced_including_first_row() {
+    const std::string tok = "s157-byte-cap-token-0123456789abcdef";
+    TempDir dir("holos_dict_s157_cap");
+    {
+        std::ofstream out(dir.path / "en_uk.hdict");
+        out << "# id: s157-en-uk\n# name: S157 EN-UK\n# source_lang: en\n# target_lang: uk\n";
+        // 1. Single entry with 131,072-byte definition -> exceeds 128 KiB once envelope is included.
+        out << "quay\tquay\tnoun\t" << std::string(131072, 'a') << "\tпричал\t\n";
+        // 2. Entry with 65,536-byte translation -> doubled across top-level translation + entries[0].translation.
+        out << "berth\tberth\tnoun\tdock\t" << std::string(65536, 'b') << "\t\n";
+        // 3. Multi-entry: row 0 fits, row 1 exceeds 128 KiB -> offset=0 returns row 0, offset=1 returns 422.
+        out << "pier\tpier\tnoun\tShort pier definition.\tпірс\t\n";
+        out << "pier\tpier\tnoun\t" << std::string(131072, 'c') << "\tпристань\t\n";
+        // 4. JSON escaping expansion: 70,000 '"' chars -> 140,000 serialized bytes.
+        out << "quote\tquote\tnoun\t" << std::string(70000, '"') << "\tцитата\t\n";
+        // 5. Control: 10 KiB definition fits comfortably under 128 KiB.
+        out << "harbor\tharbor\tnoun\t" << std::string(10240, 'h') << "\tгавань\t\n";
+    }
+
+    auto engine = std::make_shared<DummyEngine>();
+    holos::AudioAddonEngines addons;
+    addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+    holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+    std::thread server([&] { gw.serve(); });
+
+    for (const std::string& mode : {"lookup", "translate"}) {
+        for (const std::string& word : {"quay", "berth", "quote"}) {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":")" + word + R"(","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r.status == 422);
+            assert(r.body.size() <= holos::max_dictionary_response_bytes);
+            const auto j = Json::parse(r.body);
+            assert(j["error"] == "dictionary_response_too_large");
+            assert(j["max_response_bytes"] == holos::max_dictionary_response_bytes);
+            assert(j["external_transfer"] == false);
+        }
+
+        // pier offset=0 returns 200 with row 0 only (truncated=true, <= 128 KiB).
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"pier","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","offset":0,"allow_external_transfer":false})");
+            assert(r.status == 200);
+            assert(r.body.size() <= holos::max_dictionary_response_bytes);
+            const auto j = Json::parse(r.body);
+            assert(j["returned_matches"] == 1);
+            assert(j["total_matches"] == 2);
+            assert(j["truncated"] == true);
+            assert(j["entries"].size() == 1);
+            assert(j["entries"][0]["definition"] == "Short pier definition.");
+        }
+        // pier offset=1 lands on oversized row -> bounded 422 dictionary_response_too_large.
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"pier","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","offset":1,"allow_external_transfer":false})");
+            assert(r.status == 422);
+            assert(r.body.size() <= holos::max_dictionary_response_bytes);
+            const auto j = Json::parse(r.body);
+            assert(j["error"] == "dictionary_response_too_large");
+        }
+        // harbor control: 10 KiB row returns 200 found.
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"harbor","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r.status == 200);
+            assert(r.body.size() <= holos::max_dictionary_response_bytes);
+            const auto j = Json::parse(r.body);
+            assert(j["status"] == "found");
+            assert(j["entries"].size() == 1);
+            assert(j["translation"] == "гавань");
+        }
+        // Miss control remains 200 not_found (distinct from 422 dictionary_response_too_large).
+        {
+            const auto r = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok,
+                R"({"text":"missingword","source_lang":"en","target_lang":"uk","mode":")" + mode + R"(","allow_external_transfer":false})");
+            assert(r.status == 200);
+            const auto j = Json::parse(r.body);
+            assert(j["status"] == "not_found");
+        }
+    }
+
+    gw.stop();
+    server.join();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -936,6 +1503,12 @@ int main(int argc, char** argv) {
     test_s120_unicode_canonical_equivalence_over_http();
     test_s121_bounded_lookup_results_over_http();
     test_s133_explicit_stress_before_monolingual_fallback();
+    test_s165_single_codepoint_lookup_and_translate();
+    test_s172_devanagari_vowel_signs_lookup_and_translate();
+    test_s168_split_pack_stressed_homograph_translate();
+    test_s169_resolved_source_language_morphology();
+    test_s156_structured_entry_dedup_key();
+    test_s157_response_byte_cap_enforced_including_first_row();
     std::cout << "dictionary_service_contract: PASS\n";
     return 0;
 }

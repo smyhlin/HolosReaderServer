@@ -389,7 +389,9 @@ struct ContextualStress::State {
     State(const std::filesystem::path& graph, const std::filesystem::path& tokenizer_path) : tokenizer(tokenizer_path) {
         env.DisableTelemetryEvents();
         Ort::SessionOptions options;
-        options.SetIntraOpNumThreads(1);
+        const unsigned hw = std::thread::hardware_concurrency();
+        const int intra_threads = static_cast<int>(std::clamp(hw > 1 ? hw / 2 : 1u, 1u, 4u));
+        options.SetIntraOpNumThreads(intra_threads);
         options.SetInterOpNumThreads(1);
         options.AddConfigEntry("session.intra_op.allow_spinning", "0");
         model = Ort::Session(env, graph.c_str(), options);
@@ -491,7 +493,7 @@ std::string ContextualStress::resolve(std::string_view request, const std::funct
     }
     std::unique_lock lock(state_->mutex, std::try_to_lock);
     if (!lock) throw ContextualBusy("contextual_busy");
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     const auto stop = [&] { return cancelled() || std::chrono::steady_clock::now() >= deadline; };
     Ort::RunOptions run;
     std::jthread monitor([&](std::stop_token quit) {
@@ -507,7 +509,12 @@ std::string ContextualStress::resolve(std::string_view request, const std::funct
     for (const auto& slot : plan.slots) {
         if (stop()) throw ContextualBusy("contextual_timeout");
         const auto segment = std::ranges::find(plan.segments, slot.where.index, &Segment::index);
-        decisions.push_back({slot.where, state_->predict(*segment, slot, run)});
+        try {
+            decisions.push_back({slot.where, state_->predict(*segment, slot, run)});
+        } catch (...) {
+            if (stop()) throw ContextualBusy("contextual_timeout");
+            throw;
+        }
     }
     if (stop()) throw ContextualBusy("contextual_timeout");
     auto result = reply(plan, decisions).dump();

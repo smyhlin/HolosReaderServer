@@ -23,6 +23,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <optional>
@@ -2652,7 +2653,11 @@ struct GatewayState {
             if (!cancelled()) wire.error(422, "contextual_invalid_projection");
         } catch (const ContextualBusy&) {
             if (!cancelled()) wire.error(503, "contextual_busy", "Retry-After: 1\r\n");
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[holos-server] contextual_stress error: %s\n", e.what());
+            if (!cancelled()) wire.error(500, "contextual_inference_failed");
         } catch (...) {
+            std::fprintf(stderr, "[holos-server] contextual_stress error: unknown exception\n");
             if (!cancelled()) wire.error(500, "contextual_inference_failed");
         }
     }

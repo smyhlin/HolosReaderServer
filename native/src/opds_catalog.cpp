@@ -772,14 +772,28 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
     if (!container_raw) return;
     const auto container_xml = decode_xml_to_utf8(*container_raw, OpdsCatalog::kMaxXmlBytes);
     if (!container_xml) return;
-    std::string opf_rel;
+    // S195: Collect normalized rootfile candidates in declaration order and select the
+    // first existing eligible OPF (omitted or application/oebps-package+xml media-type)
+    // using bounded ZIP membership checks before inflating, matching Reader's package choice.
+    std::vector<std::string> opf_candidates;
     for (const auto& el : scan_xml_elements(*container_xml)) {
-        if (el.name == "rootfile") {
-            opf_rel = el.attrs.get("full-path");
-            if (!opf_rel.empty()) break;
+        if (el.name != "rootfile") continue;
+        const auto raw_path = el.attrs.get("full-path");
+        if (raw_path.empty()) continue;
+        const auto normalized = normalize_zip_path({}, raw_path);
+        if (!normalized) continue;
+        const auto mt = to_lower_ascii(trim_ws(el.attrs.get("media-type")));
+        if (mt.empty() || mt == "application/oebps-package+xml") {
+            opf_candidates.push_back(*normalized);
         }
     }
-    const auto opf_zip_path = normalize_zip_path({}, opf_rel);
+    std::optional<std::string> opf_zip_path;
+    for (const auto& cand : opf_candidates) {
+        if (zip.entry_within_bounds(cand, OpdsCatalog::kMaxXmlBytes)) {
+            opf_zip_path = cand;
+            break;
+        }
+    }
     if (!opf_zip_path) return;
     const auto opf_raw = zip.read_entry(*opf_zip_path, OpdsCatalog::kMaxXmlBytes);
     if (!opf_raw) return;

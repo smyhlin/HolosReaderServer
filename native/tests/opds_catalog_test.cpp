@@ -1748,6 +1748,112 @@ int main() {
         }
     }
 
+    // S195: Match Reader's first existing eligible OPF rootfile (omitted or application/oebps-package+xml)
+    {
+        const auto s195_dir = temp_root / "s195_rootfiles";
+        const std::string blue_cover = std::string(png_bytes) + "BLUE";
+        const std::string first_cover = std::string(png_bytes) + "FIRST";
+        const std::string book_opf =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><package version=\"3.0\" xmlns=\"http://www.idpf.org/2007/opf\">"
+            "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+            "<dc:title>Blue River</dc:title><dc:creator>Lee</dc:creator>"
+            "<dc:identifier>urn:s195:blue</dc:identifier></metadata>"
+            "<manifest><item id=\"cov\" href=\"covers/blue.png\" media-type=\"image/png\" properties=\"cover-image\"/></manifest>"
+            "<spine/></package>";
+        const std::string earlier_opf =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><package version=\"3.0\" xmlns=\"http://www.idpf.org/2007/opf\">"
+            "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+            "<dc:title>First Title</dc:title><dc:creator>Kim</dc:creator>"
+            "<dc:identifier>urn:s195:first</dc:identifier></metadata>"
+            "<manifest><item id=\"cov\" href=\"first.png\" media-type=\"image/png\" properties=\"cover-image\"/></manifest>"
+            "<spine/></package>";
+        const std::string docbook_xml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><book><title>Other Title</title></book>";
+
+        auto build_s195_epub = [&](const std::string& rootfiles_xml, bool include_earlier, bool include_book) {
+            std::vector<ZipInput> files;
+            files.push_back({"mimetype", "application/epub+zip", false});
+            files.push_back({"META-INF/container.xml",
+                "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+                "<rootfiles>" + rootfiles_xml + "</rootfiles></container>", true});
+            files.push_back({"other.xml", docbook_xml, true});
+            if (include_earlier) {
+                files.push_back({"alt/earlier.opf", earlier_opf, true});
+                files.push_back({"alt/first.png", first_cover, true});
+            }
+            if (include_book) {
+                files.push_back({"pkg/book.opf", book_opf, true});
+                files.push_back({"pkg/covers/blue.png", blue_cover, true});
+            }
+            return make_zip(files);
+        };
+
+        auto check_s195 = [&](const std::string& name, const std::string& epub,
+                              const std::string& expected_title,
+                              const std::string& expected_author,
+                              const std::string& expected_cover) {
+            const auto d = s195_dir / name;
+            write_bytes(d / "scan-42.epub", epub);
+            holos::OpdsCatalog cat(d);
+            const std::string feed = cat.render_feed(1, 10);
+            require(feed.find("<title>" + expected_title + "</title>") != std::string::npos,
+                    "#195 " + name + " expected title " + expected_title);
+            if (!expected_author.empty()) {
+                require(feed.find("<name>" + expected_author + "</name>") != std::string::npos,
+                        "#195 " + name + " expected author " + expected_author);
+            } else {
+                require(feed.find("<author>") == std::string::npos,
+                        "#195 " + name + " expected no author");
+            }
+            const auto cov_pos = feed.find("/books/");
+            if (!expected_cover.empty()) {
+                require(cov_pos != std::string::npos, "#195 " + name + " has /books/ link");
+                const auto id_end = feed.find('/', cov_pos + 7);
+                const auto book_id = feed.substr(cov_pos + 7, id_end - (cov_pos + 7));
+                const auto ed_str = extract_between(feed, "/cover?edition=", "\"");
+                const auto cov = cat.read_cover(book_id, ed_str);
+                require(cov.has_value() && cov->bytes == expected_cover,
+                        "#195 " + name + " cover resolved relative to selected OPF");
+            } else {
+                require(feed.find("/cover?edition=") == std::string::npos,
+                        "#195 " + name + " expected no cover link");
+            }
+        };
+
+        // 1. book.opf alone
+        check_s195("single",
+            build_s195_epub("<rootfile full-path=\"pkg/book.opf\" media-type=\"application/oebps-package+xml\"/>", false, true),
+            "Blue River", "Lee", blue_cover);
+        // 2. Non-OPF DocBook rootfile before book.opf -> Blue River / Lee wins
+        check_s195("docbook_first",
+            build_s195_epub(
+                "<rootfile full-path=\"other.xml\" media-type=\"application/docbook+xml\"/>"
+                "<rootfile full-path=\"pkg/book.opf\" media-type=\"application/oebps-package+xml\"/>", false, true),
+            "Blue River", "Lee", blue_cover);
+        // 3. Missing OPF rootfile before book.opf -> Blue River / Lee wins
+        check_s195("missing_first",
+            build_s195_epub(
+                "<rootfile full-path=\"absent.opf\" media-type=\"application/oebps-package+xml\"/>"
+                "<rootfile full-path=\"pkg/book.opf\" media-type=\"application/oebps-package+xml\"/>", false, true),
+            "Blue River", "Lee", blue_cover);
+        // 4. Real earlier OPF before book.opf -> First Title / Kim wins
+        check_s195("earlier_opf",
+            build_s195_epub(
+                "<rootfile full-path=\"alt/earlier.opf\" media-type=\"application/oebps-package+xml\"/>"
+                "<rootfile full-path=\"pkg/book.opf\" media-type=\"application/oebps-package+xml\"/>", true, true),
+            "First Title", "Kim", first_cover);
+        // 5. Single OPF with omitted media-type -> Blue River / Lee
+        check_s195("omitted_type",
+            build_s195_epub("<rootfile full-path=\"pkg/book.opf\"/>", false, true),
+            "Blue River", "Lee", blue_cover);
+        // 6. All missing / non-OPF only -> safe filename-stem fallback
+        check_s195("all_missing",
+            build_s195_epub(
+                "<rootfile full-path=\"other.xml\" media-type=\"application/docbook+xml\"/>"
+                "<rootfile full-path=\"absent.opf\" media-type=\"application/oebps-package+xml\"/>", false, false),
+            "scan-42", "", "");
+    }
+
     std::cout << "opds_catalog_contract: PASS\n";
     return 0;
 }

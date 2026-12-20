@@ -2631,6 +2631,73 @@ void run_s173_mixed_holos_supertonic_timing_contract() {
             "S173 Case B authored UTF-16 spans monotonic");
 }
 
+void run_s188_http_output_limit_batch_contract() {
+    struct CatchingOverrunEngine final : holos::Engine {
+        std::string_view voice() const noexcept override { return "holos-uk"; }
+        std::string_view recipe() const noexcept override { return "holos-fp32-speaker84-s188"; }
+        std::string_view backend() const noexcept override { return "fake-s188"; }
+        holos::EngineResult synthesize(std::string_view text, float, holos::PcmSink& sink) override {
+            static const std::vector<std::int16_t> small_chunk(64, 1);
+            static const std::vector<std::int16_t> large_chunk(8 * 1024 * 1024, 1); // 16 MiB
+            try {
+                if (text == "ok") {
+                    return sink.send(small_chunk) ? holos::EngineResult::completed : holos::EngineResult::cancelled;
+                }
+                for (int i = 0; i < 17; ++i) {
+                    if (!sink.send(large_chunk)) return holos::EngineResult::cancelled;
+                }
+                return holos::EngineResult::completed;
+            } catch (...) {
+                // Match HolosEngine::render converting sink exceptions to EngineResult::failed.
+                return holos::EngineResult::failed;
+            }
+        }
+    };
+
+    auto engine = std::make_shared<CatchingOverrunEngine>();
+    holos::Gateway gw("127.0.0.1", 0, key, engine, engine);
+    std::thread srv([&] { gw.serve(); });
+    struct StopGuard {
+        holos::Gateway& g;
+        std::thread& t;
+        ~StopGuard() { g.stop(); t.join(); }
+    } stop_guard{gw, srv};
+
+    const std::string job_id = "18800000000000000000000000000001";
+    const nlohmann::json body = {
+        {"config", {{"recipe", engine->recipe()}, {"speed", 1.0}}},
+        {"chapters", nlohmann::json::array({
+            {{"id", 1}, {"blocks", nlohmann::json::array({{{"id", 1}, {"text", "ok"}}})}},
+            {{"id", 2}, {"blocks", nlohmann::json::array({{{"id", 1}, {"text", "overrun"}}})}}
+        })}
+    };
+    const auto submit = Client(gw.port(), put_req("/v1/jobs/" + job_id, body.dump())).rest();
+    status(submit, 202);
+
+    nlohmann::json terminal;
+    const auto deadline = std::chrono::steady_clock::now() + 60s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto poll = Client(gw.port(), req("/v1/jobs/" + job_id)).rest();
+        status(poll, 200);
+        terminal = nlohmann::json::parse(json_body(poll));
+        if (terminal.at("state") == "ready" || terminal.at("state") == "failed") break;
+        std::this_thread::sleep_for(5ms);
+    }
+    require(terminal.at("state") == "failed", "S188 HTTP job must fail");
+    require(terminal.at("failureCode") == "output_limit",
+            "S188 HTTP job failureCode must be output_limit, got " + terminal.value("failureCode", "<missing>"));
+    require(terminal.at("chapters").size() == 2, "S188 HTTP batch reports 2 chapters");
+    require(terminal.at("chapters").at(0).at("id") == 1 && terminal.at("chapters").at(0).at("ready") == true,
+            "S188 HTTP chapter 1 must remain ready");
+    require(terminal.at("chapters").at(1).at("id") == 2 && terminal.at("chapters").at(1).at("ready") == false,
+            "S188 HTTP chapter 2 must not be ready");
+    status(Client(gw.port(), req("/v1/jobs/" + job_id + "/chapters/1/chapter.wav")).rest(), 200);
+    status(Client(gw.port(), req("/v1/jobs/" + job_id + "/chapters/1/chapter.wav.ready")).rest(), 200);
+    status(Client(gw.port(), req("/v1/jobs/" + job_id + "/chapters/2/chapter.wav")).rest(), 409);
+    status(Client(gw.port(), req("/v1/jobs/" + job_id + "/chapters/2/chapter.wav.ready")).rest(), 409);
+    status(Client(gw.port(), delete_req("/v1/jobs/" + job_id)).rest(), 202);
+}
+
 int main() {
     try {
         run_contract();
@@ -2649,6 +2716,7 @@ int main() {
         run_adaptive_transition_recipe_contract();
         run_s137_http_retry_after_expiry_contract();
         run_s173_mixed_holos_supertonic_timing_contract();
+        run_s188_http_output_limit_batch_contract();
         std::cout << "Gateway socket contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

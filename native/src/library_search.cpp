@@ -76,6 +76,18 @@ bool is_japanese_kana_cp(UChar32 cp) noexcept {
     return (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF);
 }
 
+bool is_devanagari_nonspacing_cp(UChar32 cp) noexcept {
+    // S182: Preserve Devanagari nonspacing vowel signs, nukta, virama, and nasalization
+    // marks during default accent-insensitive folding so distinct words (पुल/पल, फूल/फल)
+    // do not collide while Latin/Ukrainian accent folding remains unchanged.
+    return (cp >= 0x0900 && cp <= 0x0902) ||
+           cp == 0x093A || cp == 0x093C ||
+           (cp >= 0x0941 && cp <= 0x0948) ||
+           cp == 0x094D ||
+           (cp >= 0x0955 && cp <= 0x0957) ||
+           (cp >= 0x0962 && cp <= 0x0963);
+}
+
 bool is_word_char(UChar32 cp) noexcept {
     const auto cat = u_charType(cp);
     return u_isalnum(cp) || cp == 0x0301 ||
@@ -115,7 +127,7 @@ std::string normalize_unicode_impl(const icu::UnicodeString& input, bool accent_
             if (cp == 0x0301) continue;
             if (cp == 0x0450) { out.append(static_cast<UChar32>(0x0435)); continue; }
             if (cp == 0x045D) { out.append(static_cast<UChar32>(0x0438)); continue; }
-            if (is_cyrillic_cp(cp) || is_japanese_kana_cp(cp)) {
+            if (is_cyrillic_cp(cp) || is_japanese_kana_cp(cp) || is_devanagari_nonspacing_cp(cp)) {
                 out.append(cp);
                 continue;
             }

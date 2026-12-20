@@ -3647,6 +3647,112 @@ void test_s194_soft_hyphen_in_books_and_synced_annotations() {
     std::cout << "[PASS] test_s194_soft_hyphen_in_books_and_synced_annotations\n";
 }
 
+void test_s182_preserve_devanagari_nonspacing_vowel_signs() {
+    TempDir tmp("s182_devanagari");
+    const std::string emoji_prefix = "\xF0\x9F\x99\x82 "; // U+1F642 (2 UTF-16 units) + space (1 unit) = 3
+    struct WordCase {
+        int id;
+        const char* word;
+        std::int32_t utf16_len;
+    };
+    const WordCase words[] = {
+        {1, "पुल", 3},
+        {2, "पल", 2},
+        {3, "फूल", 3},
+        {4, "फल", 2},
+    };
+
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        Json blocks = Json::array();
+        for (const auto& w : words) {
+            blocks.push_back({{"blockId", w.id}, {"text", emoji_prefix + w.word}});
+        }
+        // Accent folding controls: cafe/café and замок/за́мок.
+        blocks.push_back({{"blockId", 5}, {"text", "caf\xC3\xA9"}});
+        blocks.push_back({{"blockId", 6}, {"text", "за\xCC\x81мок"}});
+
+        request("PUT", "/v1/search/books/vowel-sign-fixture", Json{
+            {"title", "Vowel sign fixture"},
+            {"language", "hi"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", std::move(blocks)}}})},
+        }.dump());
+
+        for (const auto& w : words) {
+            const std::string ann_id = "ann-s182-" + std::to_string(w.id);
+            request("PUT", "/v1/annotations/" + ann_id, Json{
+                {"id", ann_id},
+                {"bookId", "vowel-sign-fixture"},
+                {"editionId", "vowel-sign-fixture"},
+                {"bookTitle", "Vowel sign fixture"},
+                {"locator", {{"chapterIndex", 0}, {"blockId", w.id}, {"utf16Start", 3}, {"utf16End", 3 + w.utf16_len}}},
+                {"note", emoji_prefix + w.word},
+                {"quote", ""},
+            }.dump());
+        }
+
+        for (const bool accent_insensitive : {true, false}) {
+            for (const auto& w : words) {
+                const std::string expected_snippet = emoji_prefix + w.word;
+                const auto br = request("POST", "/v1/search/query", Json{
+                    {"query", w.word},
+                    {"scope", "book"},
+                    {"bookId", "vowel-sign-fixture"},
+                    {"accentInsensitive", accent_insensitive},
+                }.dump());
+                assert(br["hits"].size() == 1);
+                assert(br["hits"][0]["blockId"] == w.id);
+                assert(br["hits"][0]["matchOffsetUtf16"] == 3);
+                assert(br["hits"][0]["matchLengthUtf16"] == w.utf16_len);
+                assert(br["hits"][0]["snippet"] == expected_snippet);
+
+                const auto ar = request("POST", "/v1/search/query", Json{
+                    {"query", w.word},
+                    {"scope", "annotations"},
+                    {"bookId", "vowel-sign-fixture"},
+                    {"accentInsensitive", accent_insensitive},
+                }.dump());
+                assert(ar["hits"].size() == 1);
+                assert(ar["hits"][0]["id"] == "ann-s182-" + std::to_string(w.id));
+                assert(ar["hits"][0]["matchOffsetUtf16"] == 3);
+                assert(ar["hits"][0]["matchLengthUtf16"] == w.utf16_len);
+                assert(ar["hits"][0]["snippet"] == expected_snippet);
+            }
+        }
+
+        // Verify omitted accentInsensitive defaults to true and still distinguishes पुल/पल/फूल/फल.
+        for (const auto& w : words) {
+            const auto dr = request("POST", "/v1/search/query", Json{
+                {"query", w.word},
+                {"scope", "book"},
+                {"bookId", "vowel-sign-fixture"},
+            }.dump());
+            assert(dr["hits"].size() == 1);
+            assert(dr["hits"][0]["blockId"] == w.id);
+        }
+
+        // Latin accent & Ukrainian stress controls stay folded in default mode, distinct in sensitive mode.
+        const auto cafe_def = request("POST", "/v1/search/query", Json{
+            {"query", "cafe"}, {"scope", "book"}, {"bookId", "vowel-sign-fixture"},
+        }.dump());
+        assert(cafe_def["hits"].size() == 1 && cafe_def["hits"][0]["blockId"] == 5);
+        const auto cafe_sens = request("POST", "/v1/search/query", Json{
+            {"query", "cafe"}, {"scope", "book"}, {"bookId", "vowel-sign-fixture"}, {"accentInsensitive", false},
+        }.dump());
+        assert(cafe_sens["hits"].empty());
+
+        const auto zamok_def = request("POST", "/v1/search/query", Json{
+            {"query", "замок"}, {"scope", "book"}, {"bookId", "vowel-sign-fixture"},
+        }.dump());
+        assert(zamok_def["hits"].size() == 1 && zamok_def["hits"][0]["blockId"] == 6);
+        const auto zamok_sens = request("POST", "/v1/search/query", Json{
+            {"query", "замок"}, {"scope", "book"}, {"bookId", "vowel-sign-fixture"}, {"accentInsensitive", false},
+        }.dump());
+        assert(zamok_sens["hits"].empty());
+    });
+
+    std::cout << "[PASS] test_s182_preserve_devanagari_nonspacing_vowel_signs\n";
+}
+
 } // namespace
 
 int main() {
@@ -3676,6 +3782,7 @@ int main() {
     test_s186_preserve_payload_created_at_ms();
     test_s187_promote_full_locator_quote_for_search_and_export();
     test_s194_soft_hyphen_in_books_and_synced_annotations();
+    test_s182_preserve_devanagari_nonspacing_vowel_signs();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

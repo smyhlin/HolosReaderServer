@@ -355,6 +355,32 @@ std::optional<std::string> read_file_nofollow(const std::filesystem::path& path)
 
 using Json = nlohmann::json;
 
+std::int64_t parse_valid_payload_created_at_ms(const Json& payload) {
+    // Accept strictly positive integer epoch milliseconds through 9999-12-31T23:59:59.999Z
+    // so format_epoch_ms_iso8601 always produces a valid 4-digit UTC year.
+    constexpr std::int64_t kMaxValidEpochMs = 253402300799999LL;
+    const auto it = payload.find("createdAtMs");
+    if (it == payload.end() || !it->is_number_integer()) return 0;
+    if (it->is_number_unsigned()) {
+        const auto u = it->get<std::uint64_t>();
+        return (u > 0 && u <= static_cast<std::uint64_t>(kMaxValidEpochMs))
+            ? static_cast<std::int64_t>(u)
+            : 0;
+    }
+    const auto s = it->get<std::int64_t>();
+    return (s > 0 && s <= kMaxValidEpochMs) ? s : 0;
+}
+
+std::int64_t resolve_annotation_created_ms(const SyncAnnotationSnapshotItem& item, const Json& payload) {
+    const std::int64_t payload_created_ms = parse_valid_payload_created_at_ms(payload);
+    if (payload_created_ms > 0) return payload_created_ms;
+    return item.first_client_updated_at_ms > 0
+        ? item.first_client_updated_at_ms
+        : (item.first_server_received_at_ms > 0
+            ? item.first_server_received_at_ms
+            : (item.client_updated_at_ms > 0 ? item.client_updated_at_ms : item.server_received_at_ms));
+}
+
 Json locator_to_json(const AnnotationLocator& loc) {
     Json j{
         {"chapterHref", loc.chapter_href},
@@ -1123,9 +1149,10 @@ struct LibrarySearchStore::Impl {
                     } else if (legacy_projection) {
                         part.synced_checkpoint.reset();
                     }
-                    // S175: Replay from the sync journal once when upgrading pre-v2 projections
-                    // so existing synced rows recover full Reader locator evidence without a new edit.
-                    if (projection_version < 2 &&
+                    // S175 / S186: Replay from the sync journal once when upgrading pre-v3 projections
+                    // so existing synced rows recover full Reader locator evidence and valid payload.createdAtMs
+                    // without requiring a new edit or rewriting sync events.
+                    if (projection_version < 3 &&
                         part.synced_checkpoint && part.synced_checkpoint->seq > 0) {
                         part.synced_checkpoint.reset();
                     }
@@ -1232,7 +1259,7 @@ struct LibrarySearchStore::Impl {
         }
         Json root{
             {"version", 1},
-            {"syncProjectionVersion", 2},
+            {"syncProjectionVersion", 3},
             {"ownerId", std::string(owner_id)},
             {"generation", next_gen},
             {"syncCheckpoint", checkpoint ? Json{{"seq", checkpoint->seq},
@@ -1562,20 +1589,16 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
         }
         rec.id = ann_id;
         rec.deleted = item.deleted;
-        const std::int64_t created_ms = item.first_client_updated_at_ms > 0
-            ? item.first_client_updated_at_ms
-            : (item.first_server_received_at_ms > 0
-                ? item.first_server_received_at_ms
-                : (item.client_updated_at_ms > 0 ? item.client_updated_at_ms : item.server_received_at_ms));
+        Json payload = Json::parse(item.payload_json, nullptr, false);
+        if (!payload.is_object()) payload = Json::object();
+
+        const std::int64_t created_ms = resolve_annotation_created_ms(item, payload);
         const std::int64_t updated_ms = item.client_updated_at_ms > 0
             ? item.client_updated_at_ms : item.server_received_at_ms;
         const std::string created_iso = created_ms > 0 ? format_epoch_ms_iso8601(created_ms) : now_utc_iso8601();
         const std::string updated_iso = updated_ms > 0 ? format_epoch_ms_iso8601(updated_ms) : now_utc_iso8601();
         rec.created_at = created_iso;
         rec.updated_at = updated_iso;
-
-        Json payload = Json::parse(item.payload_json, nullptr, false);
-        if (!payload.is_object()) payload = Json::object();
 
         std::string pub_id;
         std::string loc_sha;

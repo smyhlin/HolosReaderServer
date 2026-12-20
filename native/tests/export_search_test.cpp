@@ -3120,6 +3120,177 @@ void test_s178_reader_locator_unit_exposed_as_offset_unit() {
     std::cout << "[PASS] test_s178_reader_locator_unit_exposed_as_offset_unit\n";
 }
 
+void test_s186_preserve_payload_created_at_ms() {
+    TempDir tmp("s186_created_at_ms");
+    const std::string sha = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    constexpr std::int64_t jan1_ms = 1767225600000LL; // 2026-01-01T00:00:00Z
+    constexpr std::int64_t jan2_ms = 1767312000000LL; // 2026-01-02T00:00:00Z
+    constexpr std::int64_t jan3_ms = 1767398400000LL; // 2026-01-03T00:00:00Z
+
+    auto push_note = [&](holos::SyncStore& store, std::string_view owner,
+                         const std::string& sync_id, const std::string& event_id,
+                         int base_rev, std::int64_t client_updated_ms,
+                         const std::string& note, std::optional<Json> payload_created_at) {
+        Json payload{
+            {"noteText", note},
+            {"quote", "Original passage"},
+            {"spineIndex", 0},
+            {"blockIndex", 1},
+            {"startOffset", 0},
+            {"endOffset", 16},
+        };
+        if (payload_created_at.has_value()) payload["createdAtMs"] = *payload_created_at;
+        const auto resp = store.push_events(owner, Json{
+            {"deviceId", "dev-s186"},
+            {"events", Json::array({{
+                {"eventId", event_id},
+                {"entityType", "annotation"},
+                {"syncId", sync_id},
+                {"bookSha256", sha},
+                {"editionGroupId", "work:Journal S186|Author"},
+                {"baseRevision", base_rev},
+                {"op", "upsert"},
+                {"clientUpdatedAtMs", client_updated_ms},
+                {"payload", std::move(payload)},
+            }})}
+        }.dump());
+        assert(resp.status == 200);
+        const Json body = Json::parse(resp.body_json);
+        assert(body["results"][0]["status"] == "applied");
+    };
+
+    auto assert_dates = [&](const holos::LibrarySearchStore& search, std::string_view owner,
+                            const std::string& sync_id,
+                            const std::string& expected_created,
+                            const std::string& expected_updated) {
+        bool found_list = false;
+        for (const auto& r : search.list_annotations(owner)) {
+            if (r.id == sync_id) {
+                assert(r.created_at == expected_created);
+                assert(r.updated_at == expected_updated);
+                found_list = true;
+            }
+        }
+        assert(found_list);
+
+        holos::AnnotationExportOptions jopt;
+        jopt.format = holos::AnnotationExportFormat::json;
+        const Json jexp = Json::parse(search.export_annotations(owner, jopt).body);
+        bool found_json = false;
+        for (const auto& a : jexp["annotations"]) {
+            if (a["id"] == sync_id) {
+                assert(a["createdAt"] == expected_created);
+                assert(a["updatedAt"] == expected_updated);
+                found_json = true;
+            }
+        }
+        assert(found_json);
+
+        holos::AnnotationExportOptions mopt;
+        mopt.format = holos::AnnotationExportFormat::markdown;
+        const auto md = search.export_annotations(owner, mopt).body;
+        assert(md.find("- Created: `" + expected_created + "`") != std::string::npos);
+        assert(md.find("- Updated: `" + expected_updated + "`") != std::string::npos);
+    };
+
+    // 1. One-upsert fixture: created Jan 1, edited offline Jan 2 before first push.
+    {
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore search(tmp.path / "search", true);
+        push_note(sync, "owner-a", "ann-s186", "ev-1", 0, jan2_ms, "edited offline", Json(jan1_ms));
+        assert(search.sync_annotations_from("owner-a", sync) == 1);
+        assert_dates(search, "owner-a", "ann-s186", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z");
+    }
+
+    // Restart preserves Jan 1 / Jan 2 across list, JSON and Markdown.
+    {
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore search(tmp.path / "search", true);
+        assert_dates(search, "owner-a", "ann-s186", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z");
+
+        // 2. Subsequent edit (Jan 3) changes only Updated.
+        push_note(sync, "owner-a", "ann-s186", "ev-2", 1, jan3_ms, "edited again", Json(jan1_ms));
+        assert(search.sync_annotations_from("owner-a", sync) == 1);
+        assert_dates(search, "owner-a", "ann-s186", "2026-01-01T00:00:00Z", "2026-01-03T00:00:00Z");
+    }
+
+    // Rebuild from scratch retains Jan 1 / Jan 3.
+    {
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore rebuilt(tmp.path / "search_rebuilt", true);
+        assert(rebuilt.sync_annotations_from("owner-a", sync) == 1);
+        assert_dates(rebuilt, "owner-a", "ann-s186", "2026-01-01T00:00:00Z", "2026-01-03T00:00:00Z");
+    }
+
+    // Pre-v3 materialized projection (syncProjectionVersion == 2 with stale createdAt = Jan 2)
+    // replays once and repairs createdAt to Jan 1 without modifying SyncStore events.
+    {
+        std::filesystem::path ann_file;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(tmp.path / "search")) {
+            if (entry.is_regular_file() && entry.path().filename() == "annotations.json") {
+                ann_file = entry.path();
+                break;
+            }
+        }
+        assert(!ann_file.empty());
+        Json persisted;
+        {
+            std::ifstream in(ann_file);
+            persisted = Json::parse(in);
+        }
+        persisted["syncProjectionVersion"] = 2;
+        for (auto& aj : persisted["annotations"]) {
+            if (aj["id"] == "ann-s186") aj["createdAt"] = "2026-01-02T00:00:00Z";
+        }
+        {
+            std::ofstream out(ann_file);
+            out << persisted.dump(2) << "\n";
+        }
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore upgraded(tmp.path / "search", true);
+        assert(upgraded.sync_annotations_from("owner-a", sync) == 1);
+        assert_dates(upgraded, "owner-a", "ann-s186", "2026-01-01T00:00:00Z", "2026-01-03T00:00:00Z");
+        std::ifstream in(ann_file);
+        const Json after = Json::parse(in);
+        assert(after.at("syncProjectionVersion") == 3);
+        const auto pull = sync.pull_events("owner-a", 0, 10);
+        assert(pull.status == 200);
+        const Json pbody = Json::parse(pull.body_json);
+        assert(pbody["events"].size() == 2);
+        assert(pbody["events"][0]["eventId"] == "ev-1");
+        assert(pbody["events"][1]["eventId"] == "ev-2");
+    }
+
+    // 3. Invalid or missing payload.createdAtMs falls back to firstClientUpdatedAtMs (#160).
+    {
+        TempDir inv_tmp("s186_invalid");
+        holos::SyncStore sync(inv_tmp.path / "sync");
+        holos::LibrarySearchStore search(inv_tmp.path / "search", true);
+        const std::pair<std::string, std::optional<Json>> invalid_cases[] = {
+            {"missing", std::nullopt},
+            {"zero", Json(0)},
+            {"negative", Json(-1000)},
+            {"float", Json(1767225600000.5)},
+            {"string", Json("1767225600000")},
+            {"bool", Json(true)},
+            {"null", Json(nullptr)},
+            {"year10000", Json(253402300800000LL)},
+        };
+        for (std::size_t i = 0; i < std::size(invalid_cases); ++i) {
+            const std::string sid = "ann-s186-inv-" + invalid_cases[i].first;
+            push_note(sync, "owner-a", sid, "ev-inv-" + std::to_string(i), 0, jan2_ms,
+                      "invalid " + invalid_cases[i].first, invalid_cases[i].second);
+        }
+        assert(search.sync_annotations_from("owner-a", sync) == std::size(invalid_cases));
+        for (const auto& [label, _] : invalid_cases) {
+            const std::string sid = "ann-s186-inv-" + label;
+            assert_dates(search, "owner-a", sid, "2026-01-02T00:00:00Z", "2026-01-02T00:00:00Z");
+        }
+    }
+
+    std::cout << "[PASS] test_s186_preserve_payload_created_at_ms\n";
+}
+
 } // namespace
 
 int main() {
@@ -3146,6 +3317,7 @@ int main() {
     test_s167_deleted_sync_annotation_consistency_across_rebuild();
     test_s175_preserve_quote_context_and_spine_occurrence_in_json_export();
     test_s178_reader_locator_unit_exposed_as_offset_unit();
+    test_s186_preserve_payload_created_at_ms();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

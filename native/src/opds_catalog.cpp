@@ -817,9 +817,11 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
     std::unordered_map<std::string, std::string> collection_types;
     std::unordered_map<std::string, std::string> creator_roles;
     auto parse_refines_id = [](std::string_view raw) -> std::string {
-        std::string_view t = trim_ws(raw);
+        // S183: Keep trimmed owning string alive while stripping '#' so long (non-SSO) IDs never dangle.
+        const std::string trimmed = trim_ws(raw);
+        std::string_view t = trimmed;
         if (!t.empty() && t.front() == '#') t.remove_prefix(1);
-        return std::string(trim_ws(t));
+        return trim_ws(t);
     };
     for (const auto& el : scan_xml_elements(*opf_xml)) {
         if (el.name == "package" && unique_id_ref.empty()) {

@@ -346,6 +346,15 @@ std::vector<std::string> candidate_lemmas(std::string_view raw_surface,
         } else if (lang == "en") {
             // Basic English morphology
             if (norm.size() > 4 && norm.ends_with("ies")) add(norm.substr(0, norm.size() - 3) + "y", 10);
+            if (norm.size() > 4 && norm.ends_with("ied")) {
+                // S189: Try consonant + -ied -> -y after exact match (priority 0) and ahead of
+                // generic -ed candidates (12/13). Short 4-letter forms like died/tied are excluded.
+                const char prev = norm[norm.size() - 4];
+                if (prev >= 'a' && prev <= 'z' &&
+                    prev != 'a' && prev != 'e' && prev != 'i' && prev != 'o' && prev != 'u') {
+                    add(norm.substr(0, norm.size() - 3) + "y", 10);
+                }
+            }
             if (norm.size() > 3 && norm.ends_with("es")) {
                 add(norm.substr(0, norm.size() - 2), 11);
                 add(norm.substr(0, norm.size() - 1), 12);

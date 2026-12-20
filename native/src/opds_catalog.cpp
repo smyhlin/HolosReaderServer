@@ -670,7 +670,7 @@ struct CoverCandidateInfo {
 struct BookMetadata {
     std::string title;
     std::vector<std::string> authors;
-    std::string language, identifier, series, summary;
+    std::string language, identifier, series, series_index, summary;
     std::vector<CoverCandidateInfo> cover_candidates;
 };
 
@@ -813,8 +813,10 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
     std::vector<CreatorEntry> creators;
     std::vector<std::pair<std::string, std::string>> collections;
     std::string calibre_series;
+    std::string calibre_series_index;
     std::unordered_map<std::string, std::string> title_types;
     std::unordered_map<std::string, std::string> collection_types;
+    std::unordered_map<std::string, std::string> collection_positions;
     std::unordered_map<std::string, std::vector<std::string>> creator_roles;
     auto parse_refines_id = [](std::string_view raw) -> std::string {
         // S183: Keep trimmed owning string alive while stripping '#' so long (non-SSO) IDs never dangle.
@@ -852,6 +854,8 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
             if (name == "cover" && epub2_cover_id.empty()) epub2_cover_id = el.attrs.get("content");
             else if (name == "calibre:series" && calibre_series.empty()) {
                 calibre_series = trim_ws(el.attrs.get("content"));
+            } else if (name == "calibre:series_index" && calibre_series_index.empty()) {
+                calibre_series_index = trim_ws(el.attrs.get("content"));
             } else if (prop == "belongs-to-collection" && !el.text.empty()) {
                 collections.emplace_back(trim_ws(el.attrs.get("id")), el.text);
             } else if (prop == "title-type" && !el.text.empty()) {
@@ -863,6 +867,12 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
                 const std::string target_id = parse_refines_id(el.attrs.get("refines"));
                 if (!target_id.empty()) {
                     collection_types.emplace(target_id, to_lower_ascii(trim_ws(el.text)));
+                }
+            } else if (prop == "group-position" && !el.text.empty()) {
+                const std::string target_id = parse_refines_id(el.attrs.get("refines"));
+                const std::string pos_val = trim_ws(el.text);
+                if (!target_id.empty() && !pos_val.empty()) {
+                    collection_positions.emplace(target_id, pos_val);
                 }
             } else if (prop == "role" && !el.text.empty()) {
                 const std::string target_id = parse_refines_id(el.attrs.get("refines"));
@@ -940,6 +950,9 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
         if (!id_attr.empty()) {
             if (auto it = collection_types.find(id_attr); it != collection_types.end() && it->second == "series") {
                 meta.series = text;
+                if (auto pit = collection_positions.find(id_attr); pit != collection_positions.end()) {
+                    meta.series_index = pit->second;
+                }
                 break;
             }
         }
@@ -948,12 +961,18 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
         for (const auto& [id_attr, text] : collections) {
             if (id_attr.empty() || collection_types.find(id_attr) == collection_types.end()) {
                 meta.series = text;
+                if (!id_attr.empty()) {
+                    if (auto pit = collection_positions.find(id_attr); pit != collection_positions.end()) {
+                        meta.series_index = pit->second;
+                    }
+                }
                 break;
             }
         }
     }
     if (meta.series.empty() && !calibre_series.empty()) {
         meta.series = calibre_series;
+        meta.series_index = calibre_series_index;
     }
     // S85: Select dc:identifier matching package unique-identifier, falling back to first non-empty identifier.
     if (!unique_id_ref.empty()) {
@@ -1413,7 +1432,7 @@ std::string OpdsCatalog::format_feed_xml(const FeedSnapshot& snapshot, std::size
     xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         << "<feed xmlns=\"http://www.w3.org/2005/Atom\""
         << " xmlns:dc=\"http://purl.org/dc/terms/\""
-        << " xmlns:opds=\"http://opds-spec.org/2010/catalog\">\n"
+        << " xmlns:opds=\"http://opds-spec.org/2010/catalog\"\n"        << " xmlns:calibre=\"http://calibre.kovidgoyal.net/2009/metadata\">\n"
         << "  <id>urn:holos:opds:catalog</id>\n"
         << "  <title>Holos Library</title>\n"
         << "  <updated>" << format_rfc3339_utc(snapshot.latest_mtime) << "</updated>\n"
@@ -1507,6 +1526,9 @@ std::string OpdsCatalog::format_feed_xml(const FeedSnapshot& snapshot, std::size
         append_tag(dc_xml, "    <dc:language>", "</dc:language>\n", meta.language, 128);
         append_tag(dc_xml, "    <dc:identifier>", "</dc:identifier>\n", meta.identifier, 512);
         append_tag(dc_xml, "    <dc:isPartOf>", "</dc:isPartOf>\n", meta.series, 512);
+        if (!meta.series.empty() && !meta.series_index.empty()) {
+            append_tag(dc_xml, "    <calibre:series_index>", "</calibre:series_index>\n", meta.series_index, 64);
+        }
 
         std::string summary = meta.summary;
         if (duplicate_title) {

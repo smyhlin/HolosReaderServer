@@ -221,3 +221,28 @@ When configured with `--search-store <path>` alongside authentication, the gatew
 - **Search hits (`GET/POST /v1/search/query`)**: Each hit preserves source coordinates (`matchOffsetUtf16`, `matchLengthUtf16`) for jump-to-position and reports snippet-relative UTF-16 highlight coordinates (`snippetMatchOffsetUtf16`, `snippetMatchLengthUtf16`, `snippetMatchTruncated`). Long matched phrases keep the opening match visible inside the bounded snippet.
 - **Annotation anchors & export (`GET/PUT/DELETE /v1/annotations*`, `GET/POST /v1/annotations/export`)**: Missing, empty, or unplaced (`chapterIndex < 0` or `blockId < 0`) locators and zero-evidence default coordinates are normalized to `anchorStatus: "unresolved"` (preserving original evidence) and excluded when `includeUnresolved=false`. In `POST /v1/annotations/export`, omitting `annotationIds` exports the full matching scope while supplying an explicit empty array `annotationIds: []` returns zero annotations across Markdown, JSON, plain text, and HTML.
 - **Durability**: `books.json` and `annotations.json` are single atomic commit points (`0600` files, `O_NOFOLLOW`); `.generation` is maintained best-effort and authoritative generations are recovered on reopen. Storage failures return `503` separately from `400` malformed request errors.
+
+### Supertonic & Combined Deployment Compatibility (S191)
+
+Android Reader's "Test and save" check requires a **prepared primary voice** (`live.textModes` containing `reader-prepared-v1`). Standalone Supertonic 3 F1 is healthy for raw OpenAI/legacy requests but does **not** advertise a prepared primary voice, so pairing directly against standalone F1 is rejected without overwriting the saved endpoint.
+
+| Deployment Profile | Descriptor Keys | `live.textModes` | Sample Rate | Advertised Timing | Opus Eligibility |
+| --- | --- | --- | --- | --- | --- |
+| Standalone Supertonic 3 F1 | `live` only (no prepared primary) | omitted / legacy only | 44,100 Hz | none / unverified | no |
+| Combined Holos + prepared Supertonic (native) | `live`, `offline`, `preparedVoiceCatalog` | includes `reader-prepared-v1` | 44,100 Hz | sentence/word when emitted | eligible when supported |
+| Combined Holos + negotiated mixed Supertonic | `live`, `offline`, `mixedVoiceCatalog` | includes `reader-prepared-v1` | 48,000 Hz | sentence/word when emitted | eligible (Opus profile) |
+
+Before pairing, verify `live.textModes` contains `reader-prepared-v1` and confirm the selected preset appears in the relevant `preparedVoiceCatalog` or `mixedVoiceCatalog`. See `docs/operations.md` for combined deployment setup; do not relax client validation or fall back to raw book text.
+
+### Optional Timing Sidecar 404 vs. Explicit Block Track (S193)
+
+When a saved chapter's optional timing sidecar returns `404 Not Found`:
+
+- The ready audio chapter supplies **no verified timing spans**.
+- Block navigation remains available from the chapter's sample index.
+- In Word highlighting mode, Reader may display local word-timeline **estimates** derived from the available word timeline (never claiming verified word alignment).
+
+By contrast, when a valid sidecar returns an **explicit block-only track** or a **per-block downgraded invalid span**:
+
+- The affected block receives **no estimated word highlight**.
+- Valid neighboring sentence/word tracks in the same sidecar remain usable.

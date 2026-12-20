@@ -381,6 +381,86 @@ std::int64_t resolve_annotation_created_ms(const SyncAnnotationSnapshotItem& ite
             : (item.client_updated_at_ms > 0 ? item.client_updated_at_ms : item.server_received_at_ms));
 }
 
+// Match ReaderSyncModels.truncateUtf16Safe(value, 512): count UTF-16 code units across
+// valid UTF-8, avoid splitting surrogate pairs at unit 512, require exact length match
+// with the selected range, and require exact byte equality of the safe preview prefix.
+bool locator_preview_matches_utf16(std::string_view full_utf8,
+                                   std::size_t expected_utf16_len,
+                                   std::string_view preview_utf8,
+                                   std::size_t max_utf16_units = 512) {
+    if (full_utf8.empty() || preview_utf8.empty() || expected_utf16_len <= max_utf16_units) {
+        return false;
+    }
+    std::size_t utf16_units = 0;
+    std::size_t preview_byte_end = 0;
+    bool preview_end_set = false;
+    std::size_t i = 0;
+    while (i < full_utf8.size()) {
+        const auto b0 = static_cast<unsigned char>(full_utf8[i]);
+        std::uint32_t cp = 0;
+        std::size_t char_bytes = 0;
+        if (b0 < 0x80) {
+            cp = b0; char_bytes = 1;
+        } else if ((b0 & 0xE0) == 0xC0 && i + 1 < full_utf8.size()) {
+            const auto b1 = static_cast<unsigned char>(full_utf8[i + 1]);
+            if ((b1 & 0xC0) != 0x80) return false;
+            cp = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+            if (cp < 0x80) return false;
+            char_bytes = 2;
+        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < full_utf8.size()) {
+            const auto b1 = static_cast<unsigned char>(full_utf8[i + 1]);
+            const auto b2 = static_cast<unsigned char>(full_utf8[i + 2]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+            cp = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+            char_bytes = 3;
+        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < full_utf8.size()) {
+            const auto b1 = static_cast<unsigned char>(full_utf8[i + 1]);
+            const auto b2 = static_cast<unsigned char>(full_utf8[i + 2]);
+            const auto b3 = static_cast<unsigned char>(full_utf8[i + 3]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            cp = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) | ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+            if (cp < 0x10000 || cp > 0x10FFFF) return false;
+            char_bytes = 4;
+        } else {
+            return false;
+        }
+        const std::size_t units = (cp > 0xFFFF) ? 2 : 1;
+        if (!preview_end_set && utf16_units + units > max_utf16_units) {
+            preview_byte_end = i;
+            preview_end_set = true;
+        }
+        utf16_units += units;
+        i += char_bytes;
+    }
+    if (!preview_end_set || utf16_units != expected_utf16_len) return false;
+    return full_utf8.substr(0, preview_byte_end) == preview_utf8;
+}
+
+bool locator_anchor_consistent(const Json& lj,
+                               const AnnotationLocator& loc,
+                               std::string_view loc_sha,
+                               std::string_view item_sha) {
+    if (!lj.is_object()) return false;
+    if (!item_sha.empty() && !loc_sha.empty() && loc_sha != item_sha) return false;
+    if (const auto it = lj.find("unit"); it != lj.end()) {
+        if (!it->is_string() || it->get<std::string>() != "utf16_code_unit") return false;
+    }
+    if (const auto it = lj.find("si"); it != lj.end()) {
+        if (!it->is_number_integer() || it->get<std::int64_t>() != loc.chapter_index) return false;
+    }
+    if (const auto it = lj.find("bi"); it != lj.end()) {
+        if (!it->is_number_integer() || it->get<std::int64_t>() != loc.block_id) return false;
+    }
+    if (const auto it = lj.find("s"); it != lj.end()) {
+        if (!it->is_number_integer() || it->get<std::int64_t>() != loc.utf16_start) return false;
+    }
+    if (const auto it = lj.find("e"); it != lj.end()) {
+        if (!it->is_number_integer() || it->get<std::int64_t>() != loc.utf16_end) return false;
+    }
+    return true;
+}
+
 Json locator_to_json(const AnnotationLocator& loc) {
     Json j{
         {"chapterHref", loc.chapter_href},
@@ -1149,10 +1229,10 @@ struct LibrarySearchStore::Impl {
                     } else if (legacy_projection) {
                         part.synced_checkpoint.reset();
                     }
-                    // S175 / S186: Replay from the sync journal once when upgrading pre-v3 projections
-                    // so existing synced rows recover full Reader locator evidence and valid payload.createdAtMs
-                    // without requiring a new edit or rewriting sync events.
-                    if (projection_version < 3 &&
+                    // S175 / S186 / S187: Replay from the sync journal once when upgrading pre-v4 projections
+                    // so existing synced rows recover locator evidence, valid payload.createdAtMs, and full
+                    // locator quotes without requiring a new edit or rewriting sync events.
+                    if (projection_version < 4 &&
                         part.synced_checkpoint && part.synced_checkpoint->seq > 0) {
                         part.synced_checkpoint.reset();
                     }
@@ -1259,7 +1339,7 @@ struct LibrarySearchStore::Impl {
         }
         Json root{
             {"version", 1},
-            {"syncProjectionVersion", 3},
+            {"syncProjectionVersion", 4},
             {"ownerId", std::string(owner_id)},
             {"generation", next_gen},
             {"syncCheckpoint", checkpoint ? Json{{"seq", checkpoint->seq},
@@ -1606,6 +1686,7 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
         std::string loc_frag;
         std::string loc_quote;
         std::string raw_reader_locator_json;
+        Json loc_json;
         if (payload.contains("locatorJson") && payload["locatorJson"].is_string()) {
             const std::string candidate = payload["locatorJson"].get<std::string>();
             const Json lj = Json::parse(candidate, nullptr, false);
@@ -1616,13 +1697,14 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
                 loc_href = optional_string(lj, "href");
                 loc_frag = optional_string(lj, "frag");
                 loc_quote = optional_string(lj, "q");
+                loc_json = lj;
             }
         }
+        const std::string norm_item_sha = normalize_sha256_edition_id(item.book_sha256);
 
         if (!item.deleted || rec.book_id.empty()) {
             // Persist the fallback independently of exact edition matches, which
             // can appear or disappear without another Reader event.
-            const std::string norm_item_sha = normalize_sha256_edition_id(item.book_sha256);
             const std::string known_sha = !norm_item_sha.empty()
                 ? norm_item_sha
                 : (is_sha256_hex(loc_sha) ? loc_sha : std::string{});
@@ -1675,8 +1757,6 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
         }
 
         if (!item.deleted || !payload.empty()) {
-            rec.quote = optional_string(payload, "quote");
-            if (rec.quote.empty()) rec.quote = std::move(loc_quote);
             rec.note = optional_string(payload, "noteText");
             rec.color = optional_string(payload, "colorHex");
 
@@ -1693,6 +1773,19 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
                 ? payload["endOffset"].get<std::int32_t>() : 0;
             loc.anchor_status = effective_annotation_anchor_status(loc);
             loc.reader_locator_json = std::move(raw_reader_locator_json);
+
+            rec.quote = optional_string(payload, "quote");
+            if (rec.quote.empty()) {
+                rec.quote = std::move(loc_quote);
+            } else if (!loc_quote.empty() &&
+                       loc.utf16_start >= 0 && loc.utf16_end > loc.utf16_start &&
+                       locator_anchor_consistent(loc_json, loc, loc_sha, norm_item_sha) &&
+                       locator_preview_matches_utf16(
+                           loc_quote,
+                           static_cast<std::size_t>(loc.utf16_end - loc.utf16_start),
+                           rec.quote)) {
+                rec.quote = std::move(loc_quote);
+            }
             rec.locator = std::move(loc);
         }
 

@@ -3252,7 +3252,7 @@ void test_s186_preserve_payload_created_at_ms() {
         assert_dates(upgraded, "owner-a", "ann-s186", "2026-01-01T00:00:00Z", "2026-01-03T00:00:00Z");
         std::ifstream in(ann_file);
         const Json after = Json::parse(in);
-        assert(after.at("syncProjectionVersion") == 3);
+        assert(after.at("syncProjectionVersion") == 4);
         const auto pull = sync.pull_events("owner-a", 0, 10);
         assert(pull.status == 200);
         const Json pbody = Json::parse(pull.body_json);
@@ -3291,6 +3291,217 @@ void test_s186_preserve_payload_created_at_ms() {
     std::cout << "[PASS] test_s186_preserve_payload_created_at_ms\n";
 }
 
+void test_s187_promote_full_locator_quote_for_search_and_export() {
+    TempDir tmp("s187_full_quote");
+    const std::string sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const std::string other_sha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    constexpr std::int64_t ts_ms = 1767225600000LL;
+
+    auto make_locator = [&](const std::string& lsha, int si, int bi, int s, int e,
+                            const std::string& q, const std::string& unit = "utf16_code_unit") {
+        return Json{
+            {"v", 1}, {"pub", "pub-s187"}, {"sha", lsha},
+            {"si", si}, {"href", "ch1.xhtml"}, {"occ", 0}, {"bi", bi},
+            {"unit", unit}, {"s", s}, {"e", e}, {"q", q},
+        }.dump();
+    };
+
+    auto push_hl = [&](holos::SyncStore& store, const std::string& sync_id, const std::string& event_id,
+                       int start, int end, const std::string& preview,
+                       const std::optional<std::string>& locator_json,
+                       const std::string& note = "") {
+        Json payload{
+            {"kind", "highlight"}, {"colorHex", "#FDE047"},
+            {"noteText", note}, {"quote", preview},
+            {"spineIndex", 0}, {"blockIndex", 2},
+            {"startOffset", start}, {"endOffset", end},
+            {"createdAtMs", ts_ms},
+        };
+        if (locator_json.has_value()) payload["locatorJson"] = *locator_json;
+        const auto resp = store.push_events("owner-a", Json{
+            {"deviceId", "dev-s187"},
+            {"events", Json::array({{
+                {"eventId", event_id}, {"entityType", "annotation"}, {"syncId", sync_id},
+                {"bookSha256", sha}, {"editionGroupId", "work:Long Quote|Author"},
+                {"baseRevision", 0}, {"op", "upsert"}, {"clientUpdatedAtMs", ts_ms},
+                {"payload", std::move(payload)},
+            }})}
+        }.dump());
+        assert(resp.status == 200);
+        assert(Json::parse(resp.body_json)["results"][0]["status"] == "applied");
+    };
+
+    auto assert_all_four_formats = [&](const holos::LibrarySearchStore& search,
+                                       const std::string& sync_id,
+                                       const std::string& expected_quote) {
+        holos::AnnotationExportOptions jopt;
+        jopt.format = holos::AnnotationExportFormat::json;
+        const Json jexp = Json::parse(search.export_annotations("owner-a", jopt).body);
+        bool found_json = false;
+        for (const auto& a : jexp["annotations"]) {
+            if (a["id"] == sync_id) {
+                assert(a["quote"] == expected_quote);
+                found_json = true;
+            }
+        }
+        assert(found_json);
+
+        holos::AnnotationExportOptions mopt;
+        mopt.format = holos::AnnotationExportFormat::markdown;
+        assert(search.export_annotations("owner-a", mopt).body.find(expected_quote) != std::string::npos);
+
+        holos::AnnotationExportOptions topt;
+        topt.format = holos::AnnotationExportFormat::text;
+        assert(search.export_annotations("owner-a", topt).body.find(expected_quote) != std::string::npos);
+
+        holos::AnnotationExportOptions hopt;
+        hopt.format = holos::AnnotationExportFormat::html;
+        assert(search.export_annotations("owner-a", hopt).body.find(expected_quote) != std::string::npos);
+    };
+
+    auto search_has = [&](const holos::LibrarySearchStore& search, const std::string& query,
+                          const std::string& sync_id) {
+        holos::SearchQueryRequest req;
+        req.scope = holos::SearchScope::annotations;
+        req.query = query;
+        const auto res = search.search("owner-a", req);
+        for (const auto& h : res.hits) {
+            if (h.id == sync_id) return true;
+        }
+        return false;
+    };
+
+    // Build test selections matching ReaderSyncModels.truncateUtf16Safe(value, 512):
+    const std::string q512 = std::string(505, 'a') + " quartz"; // 512 UTF-16 units
+    const std::string q513 = std::string(506, 'a') + " quartz"; // 513 UTF-16 units
+    const std::string q600 = std::string(593, 'b') + " quartz"; // 600 UTF-16 units
+    // Surrogate pair (U+1F600, 2 UTF-16 units) spanning cutoff 511/512:
+    const std::string sur_prefix(511, 'c');
+    const std::string q_surrogate = sur_prefix + "\xF0\x9F\x98\x80" + " quartz"; // 511 + 2 + 7 = 520 UTF-16 units
+    const std::string preview_surrogate = sur_prefix; // truncateUtf16Safe backs up to 511
+
+    // Control cases that must NOT promote:
+    const std::string q_mismatch_len = std::string(590, 'd') + " obsidian"; // 599 units vs range 600
+    const std::string q_mismatch_prev = std::string(593, 'e') + " emerald"; // prefix 'e' != preview 'f'
+    const std::string q_mismatch_sha = std::string(593, 'g') + " topaz";
+    const std::string q_mismatch_block = std::string(593, 'h') + " garnet";
+    const std::string q_mismatch_unit = std::string(593, 'j') + " amber";
+    const std::string preview_legacy = std::string(512, 'k');
+
+    {
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore search(tmp.path / "search", true);
+        push_hl(sync, "hl-512", "ev-512", 0, 512, q512, make_locator(sha, 0, 2, 0, 512, q512));
+        push_hl(sync, "hl-513", "ev-513", 0, 513, q513.substr(0, 512), make_locator(sha, 0, 2, 0, 513, q513));
+        push_hl(sync, "hl-600", "ev-600", 10, 610, q600.substr(0, 512), make_locator(sha, 0, 2, 10, 610, q600));
+        push_hl(sync, "hl-sur", "ev-sur", 0, 520, preview_surrogate, make_locator(sha, 0, 2, 0, 520, q_surrogate));
+        push_hl(sync, "hl-bad-len", "ev-bl", 0, 600, q_mismatch_len.substr(0, 512), make_locator(sha, 0, 2, 0, 600, q_mismatch_len));
+        push_hl(sync, "hl-bad-prev", "ev-bp", 0, 601, std::string(512, 'f'), make_locator(sha, 0, 2, 0, 601, q_mismatch_prev));
+        push_hl(sync, "hl-bad-sha", "ev-bs", 0, 599, q_mismatch_sha.substr(0, 512), make_locator(other_sha, 0, 2, 0, 599, q_mismatch_sha));
+        push_hl(sync, "hl-bad-bi", "ev-bb", 0, 600, q_mismatch_block.substr(0, 512), make_locator(sha, 0, 9, 0, 600, q_mismatch_block));
+        push_hl(sync, "hl-bad-unit", "ev-bu", 0, 599, q_mismatch_unit.substr(0, 512), make_locator(sha, 0, 2, 0, 599, q_mismatch_unit, "utf8_byte"));
+        push_hl(sync, "hl-legacy", "ev-leg", 0, 600, preview_legacy, std::nullopt);
+
+        // Also seed a direct record that must stay untouched.
+        holos::AnnotationRecord direct;
+        direct.id = "direct-s187";
+        direct.book_id = sha;
+        direct.edition_id = sha;
+        direct.quote = "direct-only quote";
+        direct.note = "untouched";
+        direct.created_at = "2026-01-01T00:00:00Z";
+        direct.updated_at = "2026-01-01T00:00:00Z";
+        search.upsert_annotation("owner-a", direct);
+
+        assert(search.sync_annotations_from("owner-a", sync) == 10);
+
+        auto verify_store = [&](const holos::LibrarySearchStore& st) {
+            assert_all_four_formats(st, "hl-512", q512);
+            assert_all_four_formats(st, "hl-513", q513);
+            assert_all_four_formats(st, "hl-600", q600);
+            assert_all_four_formats(st, "hl-sur", q_surrogate);
+            assert_all_four_formats(st, "hl-bad-len", q_mismatch_len.substr(0, 512));
+            assert_all_four_formats(st, "hl-bad-prev", std::string(512, 'f'));
+            assert_all_four_formats(st, "hl-bad-sha", q_mismatch_sha.substr(0, 512));
+            assert_all_four_formats(st, "hl-bad-bi", q_mismatch_block.substr(0, 512));
+            assert_all_four_formats(st, "hl-bad-unit", q_mismatch_unit.substr(0, 512));
+            assert_all_four_formats(st, "hl-legacy", preview_legacy);
+            assert_all_four_formats(st, "direct-s187", "direct-only quote");
+
+            // Search finds quartz beyond 512 without any matching note.
+            assert(search_has(st, "quartz", "hl-512"));
+            assert(search_has(st, "quartz", "hl-513"));
+            assert(search_has(st, "quartz", "hl-600"));
+            assert(search_has(st, "quartz", "hl-sur"));
+            assert(!search_has(st, "obsidian", "hl-bad-len"));
+            assert(!search_has(st, "emerald", "hl-bad-prev"));
+            assert(!search_has(st, "topaz", "hl-bad-sha"));
+            assert(!search_has(st, "garnet", "hl-bad-bi"));
+            assert(!search_has(st, "amber", "hl-bad-unit"));
+        };
+
+        verify_store(search);
+    }
+
+    // Restart preserves full promoted quotes and search hits.
+    {
+        holos::LibrarySearchStore restarted(tmp.path / "search", true);
+        assert_all_four_formats(restarted, "hl-600", q600);
+        assert_all_four_formats(restarted, "hl-sur", q_surrogate);
+        assert(search_has(restarted, "quartz", "hl-600"));
+        assert(search_has(restarted, "quartz", "hl-sur"));
+        assert(!search_has(restarted, "obsidian", "hl-bad-len"));
+    }
+
+    // Fresh rebuild from SyncStore retains full promoted quotes and search hits.
+    {
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore rebuilt(tmp.path / "search_rebuilt", true);
+        assert(rebuilt.sync_annotations_from("owner-a", sync) == 10);
+        assert_all_four_formats(rebuilt, "hl-513", q513);
+        assert_all_four_formats(rebuilt, "hl-600", q600);
+        assert_all_four_formats(rebuilt, "hl-sur", q_surrogate);
+        assert(search_has(rebuilt, "quartz", "hl-513"));
+        assert(search_has(rebuilt, "quartz", "hl-600"));
+        assert(search_has(rebuilt, "quartz", "hl-sur"));
+        assert(!search_has(rebuilt, "emerald", "hl-bad-prev"));
+    }
+
+    // Pre-v4 projection (syncProjectionVersion == 3 with truncated quote) replays once and promotes.
+    {
+        std::filesystem::path ann_file;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(tmp.path / "search")) {
+            if (entry.is_regular_file() && entry.path().filename() == "annotations.json") {
+                ann_file = entry.path();
+                break;
+            }
+        }
+        assert(!ann_file.empty());
+        Json persisted;
+        {
+            std::ifstream in(ann_file);
+            persisted = Json::parse(in);
+        }
+        persisted["syncProjectionVersion"] = 3;
+        for (auto& aj : persisted["annotations"]) {
+            if (aj["id"] == "hl-600") aj["quote"] = q600.substr(0, 512);
+        }
+        {
+            std::ofstream out(ann_file);
+            out << persisted.dump(2) << "\n";
+        }
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore upgraded(tmp.path / "search", true);
+        assert(upgraded.sync_annotations_from("owner-a", sync) == 10);
+        assert_all_four_formats(upgraded, "hl-600", q600);
+        assert(search_has(upgraded, "quartz", "hl-600"));
+        std::ifstream in(ann_file);
+        assert(Json::parse(in).at("syncProjectionVersion") == 4);
+    }
+
+    std::cout << "[PASS] test_s187_promote_full_locator_quote_for_search_and_export\n";
+}
+
 } // namespace
 
 int main() {
@@ -3318,6 +3529,7 @@ int main() {
     test_s175_preserve_quote_context_and_spine_occurrence_in_json_export();
     test_s178_reader_locator_unit_exposed_as_offset_unit();
     test_s186_preserve_payload_created_at_ms();
+    test_s187_promote_full_locator_quote_for_search_and_export();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

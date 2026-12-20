@@ -1854,6 +1854,88 @@ int main() {
             "scan-42", "", "");
     }
 
+    // S183: Preserve EPUB 3 title, series, and author refinements with long (non-SSO) IDs.
+    {
+        const auto s183_dir = temp_root / "s183_long_refines";
+        auto make_s183_epub = [&](const std::string& suffix, bool refines_before, bool with_missing) {
+            const std::string t_sub = "alt" + suffix;
+            const std::string t_main = "t" + suffix;
+            const std::string c_trl = "x" + suffix;
+            const std::string c_aut = "a" + suffix;
+            const std::string col_set = "c" + suffix;
+            const std::string col_ser = "d" + suffix;
+            const std::string decls =
+                "<dc:title id=\"" + t_sub + "\">Subtitle long</dc:title>"
+                "<dc:title id=\"" + t_main + "\">Main long</dc:title>"
+                "<dc:creator id=\"" + c_trl + "\">Translator</dc:creator>"
+                "<dc:creator id=\"" + c_aut + "\">Writer</dc:creator>"
+                "<meta id=\"" + col_set + "\" property=\"belongs-to-collection\">Set</meta>"
+                "<meta id=\"" + col_ser + "\" property=\"belongs-to-collection\">Series</meta>";
+            std::string refs =
+                "<meta refines=\"#" + t_sub + "\" property=\"title-type\">subtitle</meta>"
+                "<meta refines=\"  # " + t_main + "  \" property=\"title-type\">main</meta>"
+                "<meta refines=\"#" + c_trl + "\" property=\"role\">trl</meta>"
+                "<meta refines=\"#" + c_aut + "\" property=\"role\">aut</meta>"
+                "<meta refines=\"#" + col_set + "\" property=\"collection-type\">set</meta>"
+                "<meta refines=\"#" + col_ser + "\" property=\"collection-type\">series</meta>";
+            if (with_missing) {
+                refs += "<meta refines=\"#missing-long-target-identifier-9999\" property=\"title-type\">main</meta>"
+                        "<meta refines=\"#missing-long-target-creator-9999\" property=\"role\">aut</meta>"
+                        "<meta refines=\"#missing-long-target-collection-9999\" property=\"collection-type\">series</meta>";
+            }
+            const std::string meta_body =
+                "<dc:identifier id=\"uid\">urn:s183:" + suffix + "</dc:identifier>" +
+                (refines_before ? (refs + decls) : (decls + refs));
+            const std::string container =
+                "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+                "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+            const std::string opf =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><package version=\"3.0\" xmlns=\"http://www.idpf.org/2007/opf\">"
+                "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">" + meta_body + "</metadata>"
+                "<manifest/><spine/></package>";
+            return make_zip({
+                {"mimetype", "application/epub+zip", false},
+                {"META-INF/container.xml", container, true},
+                {"OEBPS/content.opf", opf, true},
+            });
+        };
+
+        const struct Case {
+            const char* name;
+            const char* suffix;
+            bool refines_before;
+            bool with_missing;
+        } cases[] = {
+            {"short_after", "2", false, false},
+            {"long_after", "-publication-credit-3919", false, false},
+            {"short_before", "2", true, false},
+            {"long_before", "-publication-credit-3919", true, false},
+            {"long_after_missing", "-publication-credit-3919", false, true},
+            {"long_before_missing", "-publication-credit-3919", true, true},
+        };
+        for (const auto& c : cases) {
+            const auto d = s183_dir / c.name;
+            write_bytes(d / "book.epub", make_s183_epub(c.suffix, c.refines_before, c.with_missing));
+            holos::OpdsCatalog cat(d);
+            const std::string feed = cat.render_feed(1, 10);
+            const std::string entry = extract_between(feed, "<entry>", "</entry>");
+            require(entry.find("<title>Main long</title>") != std::string::npos,
+                    std::string("#183 ") + c.name + " selects Main long");
+            require(entry.find("Subtitle long") == std::string::npos,
+                    std::string("#183 ") + c.name + " excludes Subtitle long");
+            require(entry.find("<name>Writer</name>") != std::string::npos,
+                    std::string("#183 ") + c.name + " selects Writer");
+            require(entry.find("Translator") == std::string::npos,
+                    std::string("#183 ") + c.name + " excludes Translator");
+            require(entry.find("Series") != std::string::npos,
+                    std::string("#183 ") + c.name + " selects Series");
+            require(entry.find("label=\"Set\"") == std::string::npos &&
+                    entry.find(">Set<") == std::string::npos &&
+                    entry.find("term=\"Set\"") == std::string::npos,
+                    std::string("#183 ") + c.name + " excludes Set");
+        }
+    }
+
     std::cout << "opds_catalog_contract: PASS\n";
     return 0;
 }

@@ -2699,6 +2699,8 @@ void run_s188_http_output_limit_batch_contract() {
     status(Client(gw.port(), req("/v1/jobs/" + job_id + "/chapters/2/chapter.wav")).rest(), 409);
     status(Client(gw.port(), req("/v1/jobs/" + job_id + "/chapters/2/chapter.wav.ready")).rest(), 409);
     status(Client(gw.port(), delete_req("/v1/jobs/" + job_id)).rest(), 202);
+}
+
 void run_s190_supertonic_live_timing_ordering_contract() {
     auto decode_chunked_body = [](const std::string& resp) {
         const auto pos = resp.find("\r\n\r\n");

@@ -1,5 +1,6 @@
 #include "frontend.hpp"
 #include "holos/gateway.hpp"
+#include "holos/supertonic.hpp"
 #include "timing_contract.hpp"
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
@@ -14,10 +15,12 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <memory>
 #include <stdexcept>
@@ -2696,6 +2699,420 @@ void run_s188_http_output_limit_batch_contract() {
     status(Client(gw.port(), req("/v1/jobs/" + job_id + "/chapters/2/chapter.wav")).rest(), 409);
     status(Client(gw.port(), req("/v1/jobs/" + job_id + "/chapters/2/chapter.wav.ready")).rest(), 409);
     status(Client(gw.port(), delete_req("/v1/jobs/" + job_id)).rest(), 202);
+void run_s190_supertonic_live_timing_ordering_contract() {
+    auto decode_chunked_body = [](const std::string& resp) {
+        const auto pos = resp.find("\r\n\r\n");
+        require(pos != std::string::npos, "s190 missing header terminator");
+        std::string_view rem(resp.data() + pos + 4, resp.size() - (pos + 4));
+        std::string out;
+        while (!rem.empty()) {
+            const auto crlf = rem.find("\r\n");
+            require(crlf != std::string_view::npos, "s190 chunk size crlf");
+            const std::size_t sz = std::stoull(std::string(rem.substr(0, crlf)), nullptr, 16);
+            rem.remove_prefix(crlf + 2);
+            if (sz == 0) break;
+            require(rem.size() >= sz + 2, "s190 chunk payload size");
+            out.append(rem.data(), sz);
+            rem.remove_prefix(sz + 2);
+        }
+        return out;
+    };
+    struct ParsedLiveFrames {
+        std::string audio_bytes;
+        std::vector<nlohmann::json> spans;
+        std::vector<std::size_t> span_audio_byte_offsets;
+        std::optional<nlohmann::json> end;
+    };
+    auto parse_live_frames = [](const std::string& body) -> ParsedLiveFrames {
+        ParsedLiveFrames res;
+        std::size_t off = 0;
+        while (off < body.size()) {
+            require(off + 5 <= body.size(), "s190 truncated live frame header");
+            const auto ftype = static_cast<std::uint8_t>(body[off]);
+            const std::uint32_t flen =
+                (static_cast<std::uint32_t>(static_cast<unsigned char>(body[off + 1])) << 24) |
+                (static_cast<std::uint32_t>(static_cast<unsigned char>(body[off + 2])) << 16) |
+                (static_cast<std::uint32_t>(static_cast<unsigned char>(body[off + 3])) << 8) |
+                static_cast<std::uint32_t>(static_cast<unsigned char>(body[off + 4]));
+            off += 5;
+            require(off + flen <= body.size(), "s190 truncated live frame payload");
+            const std::string_view pl(body.data() + off, flen);
+            off += flen;
+            if (ftype == holos::kLiveFrameAudio) {
+                res.audio_bytes.append(pl.data(), pl.size());
+            } else if (ftype == holos::kLiveFrameTimingSpan) {
+                res.span_audio_byte_offsets.push_back(res.audio_bytes.size());
+                res.spans.push_back(nlohmann::json::parse(pl));
+            } else if (ftype == holos::kLiveFrameTimingEnd) {
+                require(!res.end.has_value(), "s190 duplicate TIMING_END frame");
+                res.end = nlohmann::json::parse(pl);
+            } else {
+                require(false, "s190 unexpected live frame type");
+            }
+        }
+        return res;
+    };
+
+    // 1. Direct helper guards: count == 0 and non-finite sample must not emit timing or PCM.
+    {
+        int count_calls = 0;
+        int send_calls = 0;
+        std::size_t sent_samples = 0;
+        holos::PcmSink sink([] { return false; }, [&](std::span<const std::int16_t> pcm) {
+            ++send_calls;
+            sent_samples += pcm.size();
+            return true;
+        });
+        require(holos::emit_supertonic_float_pcm(nullptr, 0, sink, [&](std::size_t) { ++count_calls; }) ==
+                holos::EngineResult::failed, "s190 zero count fails");
+        require(count_calls == 0 && send_calls == 0, "s190 zero count emits no span or PCM");
+
+        std::vector<float> bad(10000, 0.1f);
+        bad[5000] = std::numeric_limits<float>::quiet_NaN();
+        require(holos::emit_supertonic_float_pcm(bad.data(), bad.size(), sink, [&](std::size_t) { ++count_calls; }) ==
+                holos::EngineResult::failed, "s190 NaN sample fails");
+        require(count_calls == 0 && send_calls == 0, "s190 NaN sample emits no span or PCM");
+
+        std::vector<float> ok(132300, 0.0f);
+        for (std::size_t i = 0; i < ok.size(); ++i) {
+            ok[i] = std::sin(static_cast<float>(i) * 0.05f) * 0.2f;
+        }
+        int sends_at_count = -1;
+        require(holos::emit_supertonic_float_pcm(ok.data(), ok.size(), sink, [&](std::size_t n) {
+                    ++count_calls;
+                    sends_at_count = send_calls;
+                    require(n == 132300, "s190 on_rendered_count receives exact frame count");
+                }) == holos::EngineResult::completed, "s190 valid buffer succeeds");
+        require(count_calls == 1 && sends_at_count == 0 && sent_samples == 132300,
+                "s190 on_rendered_count fires exactly once before first PCM chunk");
+    }
+
+    // Engine matching Supertonic::synthesize_prepared's exact span planning + emit_supertonic_float_pcm loop.
+    struct SupertonicPreparedFake final : holos::Engine {
+        std::string voice_, recipe_, gran_;
+        bool prepared_;
+        SupertonicPreparedFake(std::string voice, std::string recipe, std::string gran, bool prepared)
+            : voice_(std::move(voice)), recipe_(std::move(recipe)), gran_(std::move(gran)), prepared_(prepared) {}
+        std::string_view backend() const noexcept override { return "supertonic-3-ort-cpu"; }
+        std::string_view model_id() const noexcept override { return "supertonic-3"; }
+        std::string_view voice() const noexcept override { return voice_; }
+        std::string_view recipe() const noexcept override { return recipe_; }
+        int rate() const noexcept override { return 44100; }
+        std::string_view offline_timing_granularity() const noexcept override { return gran_; }
+        bool supports_prepared_text() const noexcept override { return prepared_; }
+        bool valid_prepared_text(std::string_view text) const override { return !text.empty(); }
+        holos::EngineResult synthesize(std::string_view, float, holos::PcmSink& sink) override {
+            static const std::vector<float> wave = [] {
+                std::vector<float> v(132300 * 2);
+                for (std::size_t i = 0; i < v.size(); ++i) {
+                    v[i] = std::sin(static_cast<float>(i) * 0.04f) * 0.25f;
+                }
+                return v;
+            }();
+            return holos::emit_supertonic_float_pcm(wave.data(), wave.size(), sink);
+        }
+        holos::EngineResult synthesize_prepared(std::string_view text, float speed, holos::PcmSink& sink) override {
+            if (!prepared_) return holos::EngineResult::failed;
+            const auto limit = static_cast<std::size_t>(std::clamp(180.f * speed, 90.f, 240.f));
+            const auto spans = holos::frontend::plan_speech_spans(text, limit, true);
+            require(spans.size() == 2, "s190 test text splits into 2 sentences");
+            static const std::vector<float> span_wave = [] {
+                std::vector<float> v(132300); // exact 3.0s at 44.1 kHz
+                for (std::size_t i = 0; i < v.size(); ++i) {
+                    v[i] = std::sin(static_cast<float>(i) * 0.04f) * 0.25f;
+                }
+                return v;
+            }();
+            std::uint64_t rendered_frames = 0;
+            holos::PcmSink counted([&] { return sink.cancelled(); }, [&](std::span<const std::int16_t> pcm) {
+                if (!sink.send(pcm)) return false;
+                rendered_frames += pcm.size();
+                return true;
+            });
+            for (std::size_t i = 0; i < spans.size(); ++i) {
+                if (sink.cancelled()) return holos::EngineResult::cancelled;
+                const std::uint64_t span_start = rendered_frames;
+                const auto on_count = [&](std::size_t frame_count) {
+                    if (frame_count > 0 && spans[i].utf16_end > spans[i].utf16_start) {
+                        sink.emit_span({spans[i].utf16_start, spans[i].utf16_end,
+                                        span_start, span_start + frame_count});
+                    }
+                };
+                const auto r = holos::emit_supertonic_float_pcm(span_wave.data(), span_wave.size(), counted, on_count);
+                if (r != holos::EngineResult::completed) return r;
+            }
+            return holos::EngineResult::completed;
+        }
+    };
+
+    // Standalone 44.1 kHz Supertonic gateway (primary = prepared sentence, extra = block-only).
+    auto st_sent44 = std::make_shared<SupertonicPreparedFake>(
+        "supertonic-3-f2", "supertonic-3-f2-uk-5step-prepared-r2", "sentence", true);
+    auto st_block44 = std::make_shared<SupertonicPreparedFake>(
+        "supertonic-3-f1", "supertonic-3-f1-uk-5step-r2", "block", false);
+
+    const std::string live_text = "Перше довге речення. Друге довге речення.";
+    std::string legacy_pcm44;
+    {
+        holos::Gateway gw44("127.0.0.1", 0, key, st_sent44, st_sent44);
+        std::thread worker([&] { gw44.serve(); });
+        struct StopGuard {
+            holos::Gateway& g;
+            std::thread& t;
+            ~StopGuard() { g.stop(); t.join(); }
+        } stop{gw44, worker};
+
+        // 2a. Unframed baseline PCM at 44.1 kHz.
+        {
+            const nlohmann::json body = {
+                {"text", live_text},
+                {"textMode", "reader-prepared-v1"}
+            };
+            auto resp = Client(gw44.port(), req("/v1/synthesize", body.dump())).rest();
+            status(resp, 200);
+            require(resp.find("X-Holos-Sample-Rate: 44100") != std::string::npos, "s190 baseline 44.1k rate");
+            legacy_pcm44 = decode_chunked_body(resp);
+            require(legacy_pcm44.size() == 264600 * 2, "s190 baseline 44.1k PCM byte length exact");
+        }
+
+        // 2b. Framed live timing PCM at 44.1 kHz.
+        {
+            const nlohmann::json body = {
+                {"text", live_text},
+                {"textMode", "reader-prepared-v1"},
+                {"liveTimingVersion", 1}
+            };
+            auto resp = Client(gw44.port(), req("/v1/synthesize", body.dump())).rest();
+            status(resp, 200);
+            require(resp.find("X-Holos-Sample-Rate: 44100") != std::string::npos, "s190 framed 44.1k rate");
+            require(resp.find("X-Holos-Timing-Granularity: sentence") != std::string::npos, "s190 framed 44.1k sentence");
+            const auto frames = parse_live_frames(decode_chunked_body(resp));
+            require(frames.audio_bytes == legacy_pcm44, "s190 44.1k PCM bytes unchanged");
+            require(frames.spans.size() == 2 && frames.end.has_value(), "s190 44.1k emits 2 spans + TIMING_END");
+            require(frames.spans[0].at("startFrame") == 0 && frames.spans[0].at("endFrame") == 132300,
+                    "s190 44.1k span 0 exact");
+            require(frames.spans[1].at("startFrame") == 132300 && frames.spans[1].at("endFrame") == 264600,
+                    "s190 44.1k span 1 exact");
+            require(frames.span_audio_byte_offsets[0] == 0, "s190 44.1k span 0 emitted before byte 0");
+            require(frames.span_audio_byte_offsets[1] == 132300 * 2,
+                    "s190 44.1k span 1 emitted before span 1 audio");
+            for (std::size_t si = 0; si < frames.spans.size(); ++si) {
+                require(frames.span_audio_byte_offsets[si] <= frames.spans[si].at("startFrame").get<std::uint64_t>() * 2,
+                        "s190 #136 ordering assertion 44.1k");
+            }
+            require(frames.spans[0].at("utf16Start") < frames.spans[0].at("utf16End") &&
+                    frames.spans[0].at("utf16End") <= frames.spans[1].at("utf16Start") &&
+                    frames.spans[1].at("utf16Start") < frames.spans[1].at("utf16End"),
+                    "s190 44.1k monotonic UTF-16 ranges");
+            require(frames.end->at("speechFrames") == 264600 &&
+                    frames.end->at("breakFrames") == 0 &&
+                    frames.end->at("totalFrames") == 264600 &&
+                    frames.end->at("spanCount") == 2,
+                    "s190 44.1k TIMING_END totals exact");
+        }
+
+    }
+
+    // 5. Standalone block-only control (non-prepared Supertonic voice).
+    {
+        holos::Gateway gw_block("127.0.0.1", 0, key, st_block44, st_block44);
+        std::thread worker([&] { gw_block.serve(); });
+        struct StopGuard {
+            holos::Gateway& g;
+            std::thread& t;
+            ~StopGuard() { g.stop(); t.join(); }
+        } stop{gw_block, worker};
+        const nlohmann::json body = {
+            {"text", live_text},
+            {"liveTimingVersion", 1}
+        };
+        auto resp = Client(gw_block.port(), req("/v1/synthesize", body.dump())).rest();
+        status(resp, 200);
+        require(resp.find("X-Holos-Timing-Granularity: block") != std::string::npos,
+                "s190 block-only control advertises block granularity");
+        const auto frames = parse_live_frames(decode_chunked_body(resp));
+        require(frames.spans.empty() && frames.end.has_value(), "s190 block-only emits 0 spans");
+        require(frames.end->at("speechFrames") == 264600 && frames.end->at("spanCount") == 0,
+                "s190 block-only TIMING_END exact");
+    }
+
+    // 3 & 4. Mixed 48 kHz gateway (Pcm48Engine resampling 44.1 -> 48 kHz) for PCM & Ogg Opus.
+    {
+        // Use a real 24 kHz primary so Gateway creates mixedVoiceCatalog (48 kHz Pcm48Engine for 44.1 kHz voices).
+        struct Primary24 final : holos::Engine {
+            std::string_view backend() const noexcept override { return "ort-cpu"; }
+            std::string_view model_id() const noexcept override { return "holos-tts"; }
+            std::string_view voice() const noexcept override { return "holos-uk"; }
+            std::string_view recipe() const noexcept override { return "holos-fp32-speaker84-r4"; }
+            int rate() const noexcept override { return 24000; }
+            std::string_view offline_timing_granularity() const noexcept override { return "sentence"; }
+            bool supports_prepared_text() const noexcept override { return true; }
+            bool valid_prepared_text(std::string_view text) const override { return !text.empty(); }
+            holos::EngineResult synthesize(std::string_view, float, holos::PcmSink& sink) override {
+                std::array<std::int16_t, 64> pcm{};
+                return sink.send(pcm) ? holos::EngineResult::completed : holos::EngineResult::cancelled;
+            }
+            holos::EngineResult synthesize_prepared(std::string_view, float, holos::PcmSink& sink) override {
+                std::array<std::int16_t, 64> pcm{};
+                return sink.send(pcm) ? holos::EngineResult::completed : holos::EngineResult::cancelled;
+            }
+        };
+        auto p24 = std::make_shared<Primary24>();
+        holos::AdaptiveEngines adaptive;
+        adaptive.live = {st_sent44};
+        adaptive.offline = {st_sent44};
+        holos::Gateway gw48("127.0.0.1", 0, key, p24, p24, std::move(adaptive));
+        std::thread worker([&] { gw48.serve(); });
+        struct StopGuard {
+            holos::Gateway& g;
+            std::thread& t;
+            ~StopGuard() { g.stop(); t.join(); }
+        } stop{gw48, worker};
+
+        const std::string cap_req =
+            "GET /v1/capabilities HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + std::string(key) +
+            "\r\nx-holos-voice-catalog: mixed-pcm-v1\r\nConnection: close\r\n\r\n";
+        auto cap_resp = Client(gw48.port(), cap_req).rest();
+        status(cap_resp, 200);
+        const auto caps = nlohmann::json::parse(json_body(cap_resp));
+        std::string r_st_live48;
+        for (const auto& v : caps.at("mixedVoiceCatalog").at("live")) {
+            if (v.at("voice") == "supertonic-3-f2") {
+                r_st_live48 = v.at("recipe").get<std::string>();
+                require(v.at("sampleRate") == 48000, "s190 mixed live voice at 48 kHz");
+            }
+        }
+        require(!r_st_live48.empty(), "s190 discovered mixed 48 kHz supertonic recipe");
+
+        // 3. Mixed 48 kHz live PCM.
+        {
+            const nlohmann::json body = {
+                {"text", live_text},
+                {"voice", "supertonic-3-f2"},
+                {"recipe", r_st_live48},
+                {"textMode", "reader-prepared-v1"},
+                {"adaptiveVoiceVersion", 1},
+                {"liveTimingVersion", 1}
+            };
+            auto resp = Client(gw48.port(), req("/v1/synthesize", body.dump())).rest();
+            status(resp, 200);
+            require(resp.find("X-Holos-Sample-Rate: 48000") != std::string::npos, "s190 mixed 48k rate");
+            require(resp.find("X-Holos-Timing-Granularity: sentence") != std::string::npos, "s190 mixed 48k sentence");
+            const auto frames = parse_live_frames(decode_chunked_body(resp));
+            require(frames.spans.size() == 2 && frames.end.has_value(), "s190 mixed 48k emits 2 spans + end");
+            require(frames.spans[0].at("startFrame") == 0 && frames.spans[0].at("endFrame") == 144000,
+                    "s190 mixed 48k span 0 exact");
+            require(frames.spans[1].at("startFrame") == 144000 && frames.spans[1].at("endFrame") == 288000,
+                    "s190 mixed 48k span 1 exact");
+            require(frames.span_audio_byte_offsets[0] == 0, "s190 mixed 48k span 0 emitted before byte 0");
+            require(frames.span_audio_byte_offsets[1] == 143999 * 2,
+                    "s190 mixed 48k span 1 emitted at 143,999 frames (before frame 144,000)");
+            for (std::size_t si = 0; si < frames.spans.size(); ++si) {
+                require(frames.span_audio_byte_offsets[si] <= frames.spans[si].at("startFrame").get<std::uint64_t>() * 2,
+                        "s190 #136 ordering assertion mixed 48k");
+            }
+            require(frames.spans[0].at("utf16Start") < frames.spans[0].at("utf16End") &&
+                    frames.spans[0].at("utf16End") <= frames.spans[1].at("utf16Start") &&
+                    frames.spans[1].at("utf16Start") < frames.spans[1].at("utf16End"),
+                    "s190 mixed 48k monotonic UTF-16 ranges");
+            require(frames.end->at("speechFrames") == 288000 &&
+                    frames.end->at("breakFrames") == 0 &&
+                    frames.end->at("totalFrames") == 288000 &&
+                    frames.end->at("spanCount") == 2,
+                    "s190 mixed 48k TIMING_END totals exact");
+        }
+
+#ifdef HOLOS_OGG_OPUS
+        // 4. Mixed 48 kHz live Ogg Opus: verify span ordering + pre-skip + RFC 7845 end trimming.
+        {
+            const nlohmann::json body = {
+                {"text", live_text},
+                {"voice", "supertonic-3-f2"},
+                {"recipe", r_st_live48},
+                {"textMode", "reader-prepared-v1"},
+                {"adaptiveVoiceVersion", 1},
+                {"audioFormat", "ogg_opus"},
+                {"liveTimingVersion", 1}
+            };
+            auto resp = Client(gw48.port(), req("/v1/synthesize", body.dump())).rest();
+            status(resp, 200);
+            require(resp.find("X-Holos-Sample-Rate: 48000") != std::string::npos, "s190 opus48 rate");
+            require(resp.find("X-Holos-Audio-Format: ogg_opus") != std::string::npos, "s190 opus48 format");
+            const auto f48 = parse_live_frames(decode_chunked_body(resp));
+            require(f48.spans.size() == 2 && f48.end.has_value(), "s190 opus48 emits 2 spans + end");
+            require(f48.span_audio_byte_offsets[0] == 0, "s190 opus48 span 0 before first OggS byte");
+            require(f48.audio_bytes.starts_with("OggS"), "s190 opus48 valid OggS stream");
+            const int pre_skip = f48.end->at("preSkip48k").get<int>();
+            require(pre_skip > 0 && f48.end->at("opusOutputSampleRate") == 48000,
+                    "s190 opus48 reports positive preSkip48k and 48 kHz rate");
+            require(f48.end->at("speechFrames") == 288000 && f48.end->at("totalFrames") == 288000,
+                    "s190 opus48 TIMING_END exact");
+
+            auto count_decoded_opus_frames = [&](std::string_view ogg_bytes, bool require_eos,
+                                                 std::uint64_t& last_granule) -> std::uint64_t {
+                ogg_sync_state oy;
+                ogg_sync_init(&oy);
+                char* buf = ogg_sync_buffer(&oy, static_cast<long>(ogg_bytes.size()));
+                std::memcpy(buf, ogg_bytes.data(), ogg_bytes.size());
+                ogg_sync_wrote(&oy, static_cast<long>(ogg_bytes.size()));
+                ogg_stream_state os;
+                bool os_init = false;
+                bool saw_eos = false;
+                int err = OPUS_OK;
+                OpusDecoder* dec = opus_decoder_create(48000, 1, &err);
+                require(dec && err == OPUS_OK, "s190 opus decoder created");
+                std::vector<opus_int16> pcm(5760);
+                std::uint64_t decoded = 0;
+                int packet_idx = 0;
+                last_granule = 0;
+                ogg_page og;
+                while (ogg_sync_pageout(&oy, &og) == 1) {
+                    if (!os_init) {
+                        require(ogg_stream_init(&os, ogg_page_serialno(&og)) == 0, "s190 ogg stream init");
+                        os_init = true;
+                    }
+                    ogg_stream_pagein(&os, &og);
+                    ogg_packet op;
+                    while (ogg_stream_packetout(&os, &op) == 1) {
+                        if (packet_idx >= 2) {
+                            const int n = opus_decode(dec, op.packet, static_cast<opus_int32>(op.bytes),
+                                                      pcm.data(), static_cast<int>(pcm.size()), 0);
+                            require(n > 0, "s190 opus decode frame");
+                            decoded += static_cast<std::uint64_t>(n);
+                            if (op.granulepos >= 0) last_granule = static_cast<std::uint64_t>(op.granulepos);
+                            if (op.e_o_s) saw_eos = true;
+                        }
+                        ++packet_idx;
+                    }
+                }
+                opus_decoder_destroy(dec);
+                if (os_init) ogg_stream_clear(&os);
+                ogg_sync_clear(&oy);
+                if (require_eos) require(saw_eos, "s190 opus48 stream has EOS packet");
+                return decoded;
+            };
+
+            std::uint64_t prefix_granule = 0;
+            const auto prefix_decoded = count_decoded_opus_frames(
+                std::string_view(f48.audio_bytes).substr(0, f48.span_audio_byte_offsets[1]),
+                false, prefix_granule);
+            const std::uint64_t prefix_trimmed = prefix_decoded > static_cast<std::uint64_t>(pre_skip)
+                ? prefix_decoded - static_cast<std::uint64_t>(pre_skip)
+                : 0;
+            require(prefix_trimmed <= 144000,
+                    "s190 opus48 span 1 precedes frame 144,000 after pre-skip (" +
+                    std::to_string(prefix_trimmed) + ")");
+
+            std::uint64_t final_granule = 0;
+            const auto full_decoded = count_decoded_opus_frames(f48.audio_bytes, true, final_granule);
+            require(final_granule > static_cast<std::uint64_t>(pre_skip), "s190 opus48 valid EOS granulepos");
+            const auto trimmed_total = final_granule - static_cast<std::uint64_t>(pre_skip);
+            require(trimmed_total == 288000,
+                    "s190 opus48 trimmed EOS duration exact, got " + std::to_string(trimmed_total));
+            require(full_decoded >= final_granule, "s190 opus48 decoded covers final granulepos");
+        }
+#endif
+    }
 }
 
 int main() {
@@ -2717,6 +3134,7 @@ int main() {
         run_s137_http_retry_after_expiry_contract();
         run_s173_mixed_holos_supertonic_timing_contract();
         run_s188_http_output_limit_batch_contract();
+        run_s190_supertonic_live_timing_ordering_contract();
         std::cout << "Gateway socket contract checks passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -1936,6 +1936,70 @@ int main() {
         }
     }
 
+    // S185: Publish EPUB 3 group-position / matching calibre:series_index without borrowing from boxed sets.
+    {
+        const auto s185_dir = std::filesystem::temp_directory_path() / "s185_series_index";
+        auto make_s185_epub = [](const std::string& meta_inner) {
+            const std::string container =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                "<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+                "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles>"
+                "</container>";
+            const std::string opf =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"id1\">"
+                "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+                "<dc:identifier id=\"id1\">urn:uuid:s185</dc:identifier>"
+                "<dc:language>uk</dc:language>"
+                + meta_inner +
+                "</metadata>"
+                "<manifest><item id=\"n\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/></manifest>"
+                "<spine><itemref idref=\"n\"/></spine>"
+                "</package>";
+            return make_zip({
+                {"mimetype", "application/epub+zip", false},
+                {"META-INF/container.xml", container, true},
+                {"OEBPS/content.opf", opf, true},
+            });
+        };
+        // EPUB 3 series with fractional position 1.5, plus a boxed set with position 9 and unrelated calibre:series_index 99.
+        write_bytes(s185_dir / "mirror.epub", make_s185_epub(
+            "<dc:title>Mirror</dc:title>"
+            "<meta property=\"belongs-to-collection\" id=\"s_set\">Boxed Set</meta>"
+            "<meta refines=\"#s_set\" property=\"collection-type\">set</meta>"
+            "<meta refines=\"#s_set\" property=\"group-position\">9</meta>"
+            "<meta property=\"belongs-to-collection\" id=\"s_main\">Tide Cycle</meta>"
+            "<meta refines=\"#s_main\" property=\"collection-type\">series</meta>"
+            "<meta refines=\"#s_main\" property=\"group-position\">1.5</meta>"
+            "<meta name=\"calibre:series\" content=\"Other\"/>"
+            "<meta name=\"calibre:series_index\" content=\"99\"/>"
+        ));
+        // EPUB 3 series without position (must keep name visible and NOT borrow calibre:series_index or synthesize 0).
+        write_bytes(s185_dir / "nopos.epub", make_s185_epub(
+            "<dc:title>NoPos</dc:title>"
+            "<meta property=\"belongs-to-collection\" id=\"s_main\">Tide Cycle</meta>"
+            "<meta refines=\"#s_main\" property=\"collection-type\">series</meta>"
+            "<meta name=\"calibre:series\" content=\"Other\"/>"
+            "<meta name=\"calibre:series_index\" content=\"7\"/>"
+        ));
+        holos::OpdsCatalog cat(s185_dir);
+        const std::string feed = cat.render_feed(1, 10);
+        require(feed.find("xmlns:calibre=\"http://calibre.kovidgoyal.net/2009/metadata\"") != std::string::npos,
+                "#185 feed declares calibre namespace");
+        // Verify Mirror entry
+        const auto mpos = feed.find("<title>Mirror</title>");
+        require(mpos != std::string::npos, "#185 Mirror present");
+        const auto mentry = feed.substr(mpos, feed.find("</entry>", mpos) - mpos);
+        require(mentry.find("<dc:isPartOf>Tide Cycle</dc:isPartOf>") != std::string::npos, "#185 Mirror series");
+        require(mentry.find("<calibre:series_index>1.5</calibre:series_index>") != std::string::npos, "#185 Mirror preserves 1.5");
+        // Verify NoPos entry
+        const auto npos = feed.find("<title>NoPos</title>");
+        require(npos != std::string::npos, "#185 NoPos present");
+        const auto nentry = feed.substr(npos, feed.find("</entry>", npos) - npos);
+        require(nentry.find("<dc:isPartOf>Tide Cycle</dc:isPartOf>") != std::string::npos, "#185 NoPos series visible");
+        require(nentry.find("<calibre:series_index>") == std::string::npos, "#185 NoPos does not borrow/synthesize index");
+    }
+
     std::cout << "opds_catalog_contract: PASS\n";
     return 0;
 }

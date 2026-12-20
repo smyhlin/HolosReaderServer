@@ -1467,6 +1467,21 @@ std::string OpdsCatalog::format_feed_xml(const FeedSnapshot& snapshot, std::size
         const auto& meta = book.meta;
         const bool duplicate_title = (idx > 0 && books[idx - 1]->folded_title == book.folded_title) ||
             (idx + 1 < total && books[idx + 1]->folded_title == book.folded_title);
+        // S184: Detect primary-ID collisions and equal basenames across the catalog snapshot.
+        bool duplicate_id = false;
+        bool duplicate_basename = false;
+        const std::string base_name = book.relative.filename().generic_string();
+        if (duplicate_title) {
+            for (std::size_t j = 0; j < total; ++j) {
+                if (j == idx || books[j]->folded_title != book.folded_title) continue;
+                if (!meta.identifier.empty() && books[j]->meta.identifier == meta.identifier) {
+                    duplicate_id = true;
+                }
+                if (books[j]->relative.filename().generic_string() == base_name) {
+                    duplicate_basename = true;
+                }
+            }
+        }
         const auto digest = acquisition_digest(book);
         const auto cover = resolve_page_cover(book);
         const bool has_cover = cover.has_value();
@@ -1532,9 +1547,15 @@ std::string OpdsCatalog::format_feed_xml(const FeedSnapshot& snapshot, std::size
 
         std::string summary = meta.summary;
         if (duplicate_title) {
-            const std::string edition_tag = !meta.identifier.empty()
-                ? ("Edition: " + meta.identifier)
-                : ("File: " + book.relative.generic_string());
+            std::string edition_tag;
+            if (!meta.identifier.empty() && !duplicate_id) {
+                edition_tag = "Edition: " + meta.identifier;
+            } else {
+                const std::string short_id = book.id.size() > 8 ? book.id.substr(0, 8) : book.id;
+                edition_tag = duplicate_basename
+                    ? ("File: " + base_name + " [" + short_id + "]")
+                    : ("File: " + base_name);
+            }
             summary = summary.empty() ? edition_tag : (edition_tag + " - " + summary);
         }
         append_tag(dc_xml, "    <summary>", "</summary>\n", summary, 2048);

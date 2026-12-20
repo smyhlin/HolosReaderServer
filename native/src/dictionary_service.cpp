@@ -970,7 +970,9 @@ DictionaryLookupResponse DictionaryService::lookup(const DictionaryLookupRequest
     }
 
     resp.returned_matches = bounded.size();
-    resp.truncated = bounded.size() < resp.total_matches;
+    // Forward-only pagination: true when additional matches remain after the returned page.
+    // start_idx <= resp.total_matches is guaranteed above, so subtraction cannot underflow.
+    resp.truncated = bounded.size() < (resp.total_matches - start_idx);
     resp.entries = std::move(bounded);
     return resp;
 }

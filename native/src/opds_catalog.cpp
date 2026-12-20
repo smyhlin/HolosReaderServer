@@ -815,7 +815,7 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
     std::string calibre_series;
     std::unordered_map<std::string, std::string> title_types;
     std::unordered_map<std::string, std::string> collection_types;
-    std::unordered_map<std::string, std::string> creator_roles;
+    std::unordered_map<std::string, std::vector<std::string>> creator_roles;
     auto parse_refines_id = [](std::string_view raw) -> std::string {
         // S183: Keep trimmed owning string alive while stripping '#' so long (non-SSO) IDs never dangle.
         const std::string trimmed = trim_ws(raw);
@@ -867,7 +867,10 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
             } else if (prop == "role" && !el.text.empty()) {
                 const std::string target_id = parse_refines_id(el.attrs.get("refines"));
                 if (!target_id.empty()) {
-                    creator_roles.emplace(target_id, to_lower_ascii(trim_ws(el.text)));
+                    const std::string role_val = to_lower_ascii(trim_ws(el.text));
+                    if (!role_val.empty()) {
+                        creator_roles[target_id].push_back(role_val);
+                    }
                 }
             }
         } else if (el.name == "item") {
@@ -890,25 +893,43 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
     // S179: Select authors using EPUB 3 role refinements and EPUB 2 opf:role attributes before
     // applying the 16-author limit. Prefer explicit authors ("aut"/"author"), falling back to
     // unqualified creators (empty role); omit creators explicitly marked as non-authors (e.g. trl/ill).
+    // S180: Accumulate all role refinements per creator (including forward references).
+    // Treat creator as author if ANY role is "aut"/"author"; deduplicate credit and preserve order.
     {
-        auto effective_role = [&](const CreatorEntry& c) -> std::string_view {
+        auto has_author_role = [&](const CreatorEntry& c) -> bool {
             if (!c.id.empty()) {
-                if (auto it = creator_roles.find(c.id); it != creator_roles.end() && !it->second.empty()) {
-                    return it->second;
+                if (auto it = creator_roles.find(c.id); it != creator_roles.end()) {
+                    for (const auto& r : it->second) {
+                        if (r == "aut" || r == "author") return true;
+                    }
                 }
             }
-            return c.attr_role;
+            return c.attr_role == "aut" || c.attr_role == "author";
+        };
+        auto has_any_role = [&](const CreatorEntry& c) -> bool {
+            if (!c.id.empty()) {
+                if (auto it = creator_roles.find(c.id); it != creator_roles.end() && !it->second.empty()) {
+                    return true;
+                }
+            }
+            return !c.attr_role.empty();
+        };
+        auto push_unique_author = [&](const std::string& name) {
+            if (meta.authors.size() >= 16) return;
+            for (const auto& existing : meta.authors) {
+                if (existing == name) return;
+            }
+            meta.authors.push_back(name);
         };
         for (const auto& c : creators) {
-            const std::string_view r = effective_role(c);
-            if ((r == "aut" || r == "author") && meta.authors.size() < 16) {
-                meta.authors.push_back(c.name);
+            if (has_author_role(c)) {
+                push_unique_author(c.name);
             }
         }
         if (meta.authors.empty()) {
             for (const auto& c : creators) {
-                if (effective_role(c).empty() && meta.authors.size() < 16) {
-                    meta.authors.push_back(c.name);
+                if (!has_any_role(c)) {
+                    push_unique_author(c.name);
                 }
             }
         }

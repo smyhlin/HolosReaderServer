@@ -1936,6 +1936,61 @@ int main() {
         }
     }
 
+    // S180: Multiple role refinements per creator (ill+aut, aut+ill, trl+aut, duplicate aut, forward ref).
+    {
+        const auto s180_dir = std::filesystem::temp_directory_path() / "s180_multi_role";
+        auto make_s180_epub = [](const std::string& extra_roles_before, const std::string& extra_roles_after, bool with_sam, bool sole_ill) {
+            const std::string container =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                "<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+                "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles>"
+                "</container>";
+            std::string creators = "<dc:creator id=\"c1\">Ari</dc:creator>";
+            if (with_sam) creators += "<dc:creator id=\"c2\">Sam</dc:creator>";
+            if (sole_ill) creators = "<dc:creator id=\"c1\">Ari</dc:creator>";
+            const std::string opf =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"id1\">"
+                "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+                "<dc:identifier id=\"id1\">urn:uuid:s180</dc:identifier>"
+                "<dc:title>Tale</dc:title>"
+                "<dc:language>uk</dc:language>"
+                + extra_roles_before + creators + extra_roles_after +
+                "</metadata>"
+                "<manifest><item id=\"n\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/></manifest>"
+                "<spine><itemref idref=\"n\"/></spine>"
+                "</package>";
+            return make_zip({
+                {"mimetype", "application/epub+zip", false},
+                {"META-INF/container.xml", container, true},
+                {"OEBPS/content.opf", opf, true},
+            });
+        };
+        auto count_occ = [](const std::string& hay, const std::string& needle) {
+            std::size_t n = 0, pos = 0;
+            while ((pos = hay.find(needle, pos)) != std::string::npos) { ++n; pos += needle.size(); }
+            return n;
+        };
+        const struct Case { const char* name; const char* before; const char* after; bool sam; bool sole_ill; bool expect_ari; bool expect_sam; } cases[] = {
+            {"ill_aut_after", "", "<meta refines=\"#c1\" property=\"role\">ill</meta><meta refines=\"#c1\" property=\"role\">aut</meta>", true, false, true, false},
+            {"aut_ill_after", "", "<meta refines=\"#c1\" property=\"role\">aut</meta><meta refines=\"#c1\" property=\"role\">ill</meta>", true, false, true, false},
+            {"trl_aut_before", "<meta refines=\"#c1\" property=\"role\">trl</meta><meta refines=\"#c1\" property=\"role\">aut</meta>", "", true, false, true, false},
+            {"dup_aut", "", "<meta refines=\"#c1\" property=\"role\">aut</meta><meta refines=\"#c1\" property=\"role\">aut</meta>", false, false, true, false},
+            {"sole_ill_with_sam", "", "<meta refines=\"#c1\" property=\"role\">ill</meta>", true, false, false, true},
+            {"sole_ill_only", "", "<meta refines=\"#c1\" property=\"role\">ill</meta>", false, true, false, false},
+        };
+        for (const auto& c : cases) {
+            const auto d = s180_dir / c.name;
+            write_bytes(d / "book.epub", make_s180_epub(c.before, c.after, c.sam, c.sole_ill));
+            holos::OpdsCatalog cat(d);
+            const std::string entry = extract_between(cat.render_feed(1, 10), "<entry>", "</entry>");
+            require(count_occ(entry, "<name>Ari</name>") == (c.expect_ari ? 1u : 0u),
+                    std::string("#180 ") + c.name + " Ari author count");
+            require(count_occ(entry, "<name>Sam</name>") == (c.expect_sam ? 1u : 0u),
+                    std::string("#180 ") + c.name + " Sam fallback count");
+        }
+    }
+
     std::cout << "opds_catalog_contract: PASS\n";
     return 0;
 }

@@ -109,6 +109,8 @@ std::string normalize_unicode_impl(const icu::UnicodeString& input, bool accent_
             out.append(static_cast<UChar32>(0x0027));
             continue;
         }
+        // S194: U+00AD SOFT HYPHEN is invisible hyphenation data, never part of the comparison key.
+        if (cp == 0x00AD) continue;
         if (accent_insensitive) {
             if (cp == 0x0301) continue;
             if (cp == 0x0450) { out.append(static_cast<UChar32>(0x0435)); continue; }
@@ -166,6 +168,19 @@ std::vector<TokenSpan> extract_token_spans(const icu::UnicodeString& text) {
             if (is_word_char(cp)) {
                 i += step;
                 end = i;
+            } else if (cp == 0x00AD) {
+                // S194: internal U+00AD soft hyphen(s) are transparent when a word char follows;
+                // the span retains them so UTF-16 coordinates cover the original text.
+                // Visible hyphens (U+002D) are never skipped.
+                std::int32_t next = i + step;
+                while (next < len && text.char32At(next) == 0x00AD) {
+                    next += U16_LENGTH(static_cast<UChar32>(0x00AD));
+                }
+                if (end > start && next < len && is_word_char(text.char32At(next))) {
+                    i = next;
+                } else {
+                    break;
+                }
             } else if (is_apostrophe_cp(cp)) {
                 const std::int32_t next = i + step;
                 if (next < len && u_isalnum(text.char32At(next))) {

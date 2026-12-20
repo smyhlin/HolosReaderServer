@@ -3502,6 +3502,151 @@ void test_s187_promote_full_locator_quote_for_search_and_export() {
     std::cout << "[PASS] test_s187_promote_full_locator_quote_for_search_and_export\n";
 }
 
+void test_s194_soft_hyphen_in_books_and_synced_annotations() {
+    const std::string shy = "\xC2\xAD"; // U+00AD
+    const std::string word_plain = "бібліотека";
+    const std::string word_shy = "бібліо" + shy + "тека";
+    const std::string word_hyph = "бібліо-тека";
+    const std::string sha = "1941941941941941941941941941941941941941941941941941941941941941";
+
+    auto verify_books = [&](const auto& request) {
+        for (bool accent_insensitive : {false, true}) {
+            for (const std::string& q : {word_plain, word_shy}) {
+                const auto res = request("POST", "/v1/search/query", Json{
+                    {"query", q},
+                    {"scope", "books"},
+                    {"accentInsensitive", accent_insensitive},
+                    {"bookId", "shy-demo"},
+                }.dump());
+                assert(res["hits"].size() == 2);
+                bool saw_b0 = false, saw_b1 = false;
+                for (const auto& h : res["hits"]) {
+                    const int bid = h["blockId"].template get<int>();
+                    assert(bid == 0 || bid == 1);
+                    if (bid == 0) {
+                        assert(h["matchOffsetUtf16"] == 0);
+                        assert(h["matchLengthUtf16"] == 11);
+                        assert(h["snippet"] == word_shy);
+                        saw_b0 = true;
+                    } else {
+                        assert(h["matchOffsetUtf16"] == 0);
+                        assert(h["matchLengthUtf16"] == 10);
+                        assert(h["snippet"] == word_plain);
+                        saw_b1 = true;
+                    }
+                }
+                assert(saw_b0 && saw_b1);
+            }
+        }
+    };
+
+    // Clean dedicated fixture matching the card (blocks 0, 1, 2) + extra control + reopen + synced highlight.
+    TempDir clean_tmp("s194_clean");
+    const std::string loc_json = Json{
+        {"v", 1}, {"pub", "pub-s194"}, {"sha", sha},
+        {"si", 0}, {"href", "ch1.xhtml"}, {"occ", 0}, {"bi", 0},
+        {"unit", "utf16_code_unit"}, {"s", 0}, {"e", 11}, {"q", word_shy},
+    }.dump();
+
+    with_search_gateway(clean_tmp.path, [&](const auto& request) {
+        request("PUT", "/v1/search/books/shy-demo", Json{
+            {"title", "Demo"},
+            {"chapters", Json::array({{
+                {"index", 0},
+                {"blocks", Json::array({
+                    {{"blockId", 0}, {"text", word_shy}},
+                    {{"blockId", 1}, {"text", word_plain}},
+                    {{"blockId", 2}, {"text", word_hyph}},
+                })},
+            }})},
+        }.dump());
+        verify_books(request);
+
+        // Extra control: consecutive soft hyphens + combining acute stress mark.
+        const std::string word_dbl_shy_stress = "бібліо" + shy + shy + "\xCC\x81тека";
+        request("PUT", "/v1/search/books/shy-extra", Json{
+            {"title", "Extra"},
+            {"chapters", Json::array({{
+                {"index", 0},
+                {"blocks", Json::array({
+                    {{"blockId", 0}, {"text", word_dbl_shy_stress}},
+                    {{"blockId", 1}, {"text", word_hyph}},
+                })},
+            }})},
+        }.dump());
+        const auto rx = request("POST", "/v1/search/query", Json{
+            {"query", word_plain},
+            {"scope", "books"},
+            {"accentInsensitive", true},
+            {"bookId", "shy-extra"},
+        }.dump());
+        assert(rx["hits"].size() == 1);
+        assert(rx["hits"][0]["blockId"] == 0);
+        assert(rx["hits"][0]["matchOffsetUtf16"] == 0);
+        assert(rx["hits"][0]["matchLengthUtf16"] == 13);
+
+        // Push synced highlight containing U+00AD and verify annotation-scope search + unchanged quote/locator.
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "dev-s194"},
+            {"deviceLabel", "Phone"},
+            {"events", Json::array({{
+                {"eventId", "ev-s194-1"}, {"entityType", "annotation"}, {"syncId", "ann-s194"},
+                {"bookSha256", sha}, {"editionGroupId", "work:shy"}, {"baseRevision", 0},
+                {"op", "upsert"}, {"clientUpdatedAtMs", 1767225600000LL},
+                {"payload", {
+                    {"kind", "highlight"}, {"colorHex", "#FDE047"},
+                    {"spineIndex", 0}, {"blockIndex", 0},
+                    {"startOffset", 0}, {"endOffset", 11},
+                    {"quote", word_shy}, {"noteText", ""},
+                    {"locatorJson", loc_json},
+                }},
+            }})},
+        }.dump());
+
+        for (bool accent_insensitive : {false, true}) {
+            for (const std::string& q : {word_plain, word_shy}) {
+                const auto ares = request("POST", "/v1/search/query", Json{
+                    {"query", q},
+                    {"scope", "annotations"},
+                    {"accentInsensitive", accent_insensitive},
+                }.dump());
+                assert(ares["hits"].size() == 1);
+                assert(ares["hits"][0]["id"] == "ann-s194");
+                assert(ares["hits"][0]["matchOffsetUtf16"] == 0);
+                assert(ares["hits"][0]["matchLengthUtf16"] == 11);
+            }
+        }
+        const auto exp = request("GET", "/v1/annotations/export?format=json", "");
+        bool found = false;
+        for (const auto& a : exp["annotations"]) {
+            if (a["id"] == "ann-s194") {
+                assert(a["quote"] == word_shy);
+                assert(a["locator"]["readerLocator"]["q"] == word_shy);
+                assert(a["locator"]["utf16Start"] == 0);
+                assert(a["locator"]["utf16End"] == 11);
+                found = true;
+            }
+        }
+        assert(found);
+    });
+
+    // Reopen fresh gateway on the same persisted directory and verify postings rebuilt cleanly.
+    with_search_gateway(clean_tmp.path, [&](const auto& request) {
+        verify_books(request);
+        const auto ares = request("POST", "/v1/search/query", Json{
+            {"query", word_plain},
+            {"scope", "annotations"},
+            {"accentInsensitive", true},
+        }.dump());
+        assert(ares["hits"].size() == 1);
+        assert(ares["hits"][0]["id"] == "ann-s194");
+        assert(ares["hits"][0]["matchOffsetUtf16"] == 0);
+        assert(ares["hits"][0]["matchLengthUtf16"] == 11);
+    });
+
+    std::cout << "[PASS] test_s194_soft_hyphen_in_books_and_synced_annotations\n";
+}
+
 } // namespace
 
 int main() {
@@ -3530,6 +3675,7 @@ int main() {
     test_s178_reader_locator_unit_exposed_as_offset_unit();
     test_s186_preserve_payload_created_at_ms();
     test_s187_promote_full_locator_quote_for_search_and_export();
+    test_s194_soft_hyphen_in_books_and_synced_annotations();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

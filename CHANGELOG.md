@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.2.2
+
+- Improve dictionary lookup and translation: strip punctuation inside single quotes (`‘book.’`, `‘замо́к!’`), distinguish English CVC silent-e vs. doubled-consonant stems (`hoping`/`hopping`, `hoped`/`hopped`) and `-ied` verbs, handle UTF-8 BOM headers in `.hdict` packs, and clear `truncated` on final pages.
+- Improve OPDS EPUB indexing: exclude `<collection>` metadata from overriding package title/author, preserve long-ID EPUB 3 refinements, select the first existing OPF rootfile, publish volume positions, disambiguate same-title downloads, and honor creator roles when `aut` is not first.
+- Improve library search and sync/export: preserve nonspacing Devanagari vowel signs and internal soft hyphens in search, keep Reader's original note creation timestamp, index/export full synced highlights, and mark deleted notes when `includeDeleted` is enabled.
+- Improve TTS/Supertonic & docs: emit prepared Supertonic live sentence timing before PCM, report chapter PCM limit cleanly instead of storage error, and document per-owner private voice quota overrides, Supertonic "Test and save" setup, and timing sidecar 404 behavior.
+
 ## v0.2.1
 
 - Fix NVIDIA CUDA execution provider initialization (`RTLD_GLOBAL` symbol visibility for `Provider_GetHost`, allow lightweight scalar/shape nodes on CPU EP alongside `ort-cuda`, and set `arena_extend_strategy=kSameAsRequested` for bounded VRAM growth on shared GPUs).

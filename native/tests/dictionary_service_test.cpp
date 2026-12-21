@@ -1488,6 +1488,390 @@ void test_s157_response_byte_cap_enforced_including_first_row() {
     server.join();
 }
 
+void test_s181_dictionary_truncated_pagination() {
+    const std::string tok = "s181-truncated-token-0123456789abcdef";
+
+    // 1. Five ordered hits for both Lookup and Translate across offsets 0/10, 0/2, 2/2, 4/2, 5/2, 9/2.
+    {
+        TempDir dir("holos_dict_s181");
+        {
+            std::ofstream out(dir.path / "en_uk.hdict");
+            out << "# id: s181-en-uk\n# name: S181 EN-UK\n# source_lang: en\n# target_lang: uk\n";
+            for (int i = 1; i <= 5; ++i) {
+                out << "open\topen\tverb\tSense " << i << "\tвідкривати_" << i << "\n";
+            }
+        }
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        const struct Case {
+            std::size_t offset;
+            std::size_t limit;
+            std::size_t expected_returned;
+            bool expected_truncated;
+        } cases[] = {
+            {0, 10, 5, false},
+            {0, 2, 2, true},
+            {2, 2, 2, true},
+            {4, 2, 1, false},
+            {5, 2, 0, false},
+            {9, 2, 0, false},
+        };
+
+        for (const std::string mode : {"lookup", "translate"}) {
+            std::vector<std::string> full_order;
+            for (const auto& c : cases) {
+                const Json body{
+                    {"text", "open"},
+                    {"source_lang", "en"},
+                    {"target_lang", "uk"},
+                    {"mode", mode},
+                    {"offset", c.offset},
+                    {"limit", c.limit},
+                };
+                const auto res = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok, body.dump());
+                assert(res.status == 200);
+                assert(res.body.size() <= holos::max_dictionary_response_bytes);
+                const auto j = Json::parse(res.body);
+                assert(j["total_matches"] == 5);
+                assert(j["returned_matches"] == c.expected_returned);
+                assert(j["entries"].size() == c.expected_returned);
+                assert(j["truncated"] == c.expected_truncated);
+                if (c.offset == 0 && c.limit == 10) {
+                    for (const auto& e : j["entries"]) {
+                        full_order.push_back(e["translation"].get<std::string>());
+                    }
+                    assert(full_order.size() == 5);
+                } else {
+                    for (std::size_t i = 0; i < c.expected_returned; ++i) {
+                        assert(j["entries"][i]["translation"] == full_order[c.offset + i]);
+                    }
+                }
+            }
+        }
+
+        gw.stop();
+        server.join();
+    }
+
+    // 2. Byte-budget shortened nonfinal page still sets truncated=true and continues cleanly without duplicates.
+    {
+        TempDir dir("holos_dict_s181_bytes");
+        const std::string long_def(40 * 1024, 'd');
+        {
+            std::ofstream out(dir.path / "en_uk_bytes.hdict");
+            out << "# id: s181-bytes\n# name: S181 Bytes\n# source_lang: en\n# target_lang: uk\n";
+            for (int i = 1; i <= 5; ++i) {
+                out << "wide\twide\tadj\t" << long_def << "_" << i << "\tширокий_" << i << "\n";
+            }
+        }
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        for (const std::string mode : {"lookup", "translate"}) {
+            std::size_t offset = 0;
+            std::vector<std::string> seen;
+            int pages = 0;
+            while (true) {
+                ++pages;
+                assert(pages <= 5);
+                const Json body{
+                    {"text", "wide"},
+                    {"source_lang", "en"},
+                    {"target_lang", "uk"},
+                    {"mode", mode},
+                    {"offset", offset},
+                    {"limit", 5},
+                };
+                const auto res = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok, body.dump());
+                assert(res.status == 200);
+                assert(res.body.size() <= holos::max_dictionary_response_bytes);
+                const auto j = Json::parse(res.body);
+                assert(j["total_matches"] == 5);
+                const std::size_t ret = j["returned_matches"].get<std::size_t>();
+                assert(ret >= 1 && ret <= 5 - offset);
+                const bool more = (offset + ret) < 5;
+                assert(j["truncated"] == more);
+                for (const auto& e : j["entries"]) {
+                    const std::string tr = e["translation"].get<std::string>();
+                    assert(std::find(seen.begin(), seen.end(), tr) == seen.end());
+                    seen.push_back(tr);
+                }
+                offset += ret;
+                if (!j["truncated"].get<bool>()) break;
+            }
+            assert(pages >= 2);
+            assert(seen.size() == 5);
+            assert(offset == 5);
+        }
+
+        gw.stop();
+        server.join();
+    }
+}
+
+void test_s189_english_ied_verbs_before_generic_ed() {
+    const std::string tok = "s189-ied-token-0123456789abcdef0";
+
+    // 1. Pack with study, try (no trie), plus died/tied/dy/ty controls, plural, and non-English controls.
+    {
+        TempDir dir("holos_dict_s189_no_trie");
+        {
+            std::ofstream out(dir.path / "en_uk.hdict");
+            out << "# id: s189-en-uk\n# name: S189 EN-UK\n# source_lang: en\n# target_lang: uk\n";
+            out << "study\tstudy\tverb\tLearn\tвивчати\n";
+            out << "try\ttry\tverb\tAttempt\tспробувати\n";
+            out << "die\tdie\tverb\tPerish\tпомирати\n";
+            out << "dy\tdy\tnoun\tFake dy\tфейк_dy\n";
+            out << "tie\ttie\tverb\tFasten\tзав'язати\n";
+            out << "ty\tty\tnoun\tFake ty\tфейк_ty\n";
+            out << "dog\tdog\tnoun\tCanine\tсобака\n";
+        }
+        {
+            std::ofstream out(dir.path / "es_uk.hdict");
+            out << "# id: s189-es-uk\n# name: S189 ES-UK\n# source_lang: es\n# target_lang: uk\n";
+            out << "varied\tvaried\tadj\tSpanish test\tісп_точне\n";
+            out << "vary\tvary\tverb\tShould not fire for es\tісп_неправильно\n";
+        }
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        for (const std::string mode : {"lookup", "translate"}) {
+            auto query = [&](const std::string& text, const std::string& src = "en") {
+                const Json body{
+                    {"text", text}, {"source_lang", src}, {"target_lang", "uk"},
+                    {"mode", mode}, {"allow_external_transfer", false},
+                };
+                const auto res = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok, body.dump());
+                assert(res.status == 200);
+                return Json::parse(res.body);
+            };
+
+            const auto studied = query("studied");
+            assert(studied["status"] == "found");
+            assert(studied["entries"].size() == 1);
+            assert(studied["entries"][0]["lemma"] == "study");
+            assert(studied["translation"] == "вивчати");
+
+            const auto tried = query("tried");
+            assert(tried["status"] == "found");
+            assert(tried["entries"].size() == 1);
+            assert(tried["entries"][0]["lemma"] == "try");
+            assert(tried["translation"] == "спробувати");
+
+            const auto studies = query("studies");
+            assert(studies["status"] == "found");
+            assert(studies["entries"][0]["lemma"] == "study");
+            assert(studies["translation"] == "вивчати");
+
+            const auto dogs = query("dogs");
+            assert(dogs["status"] == "found");
+            assert(dogs["entries"][0]["lemma"] == "dog");
+
+            // Short 4-letter forms died/tied must NOT map to unrelated dy/ty.
+            const auto died = query("died");
+            assert(died["status"] == "not_found");
+            const auto tied = query("tied");
+            assert(tied["status"] == "not_found");
+
+            // Non-English source must not run English -ied -> -y rule.
+            const auto es_exact = query("varied", "es");
+            assert(es_exact["status"] == "found");
+            assert(es_exact["entries"].size() == 1);
+            assert(es_exact["entries"][0]["translation"] == "ісп_точне");
+        }
+
+        gw.stop();
+        server.join();
+    }
+
+    // 2. Pack with BOTH try and trie: try ranks first and trie is retained as alternative;
+    //    exact inflected entry retains priority over -ied -> -y.
+    {
+        TempDir dir("holos_dict_s189_with_trie");
+        {
+            std::ofstream out(dir.path / "en_uk.hdict");
+            out << "# id: s189-trie\n# name: S189 Trie\n# source_lang: en\n# target_lang: uk\n";
+            out << "try\ttry\tverb\tAttempt\tспробувати\n";
+            out << "trie\ttrie\tnoun\tPrefix tree\tпрефіксне дерево\n";
+            out << "study\tstudy\tverb\tLearn\tвивчати\n";
+            out << "studied\tstudied\tadj\tDeliberate\tпродуманий\n";
+        }
+        auto engine = std::make_shared<DummyEngine>();
+        holos::AudioAddonEngines addons;
+        addons.dictionary_service = std::make_shared<holos::DictionaryService>(dir.path);
+        holos::Gateway gw("127.0.0.1", 0, tok, engine, {}, {}, addons);
+        std::thread server([&] { gw.serve(); });
+
+        for (const std::string mode : {"lookup", "translate"}) {
+            auto query = [&](const std::string& text) {
+                const Json body{
+                    {"text", text}, {"source_lang", "en"}, {"target_lang", "uk"},
+                    {"mode", mode}, {"allow_external_transfer", false},
+                };
+                const auto res = http_request(gw.port(), "POST", "/v1/dictionary/lookup", tok, body.dump());
+                assert(res.status == 200);
+                return Json::parse(res.body);
+            };
+
+            const auto tried = query("tried");
+            assert(tried["status"] == "ambiguous");
+            assert(tried["entries"].size() == 2);
+            assert(tried["entries"][0]["lemma"] == "try");
+            assert(tried["entries"][0]["translation"] == "спробувати");
+            assert(tried["entries"][1]["lemma"] == "trie");
+            assert(tried["entries"][1]["translation"] == "префіксне дерево");
+            assert(tried["translation"] == "спробувати");
+
+            const auto studied = query("studied");
+            assert(studied["entries"].size() == 2);
+            assert(studied["entries"][0]["lemma"] == "studied");
+            assert(studied["entries"][0]["translation"] == "продуманий");
+            assert(studied["entries"][1]["lemma"] == "study");
+            assert(studied["translation"] == "продуманий");
+        }
+
+        gw.stop();
+        server.join();
+    }
+}
+
+
+void test_s197_s198_s200_wave2_dictionary_contracts() {
+    namespace fs = std::filesystem;
+    const auto base = fs::temp_directory_path() / ("holos_dict_w2_" + std::to_string(getpid()));
+    fs::remove_all(base);
+    fs::create_directories(base);
+
+    auto do_lookup = [](const holos::DictionaryService& svc,
+                        const std::string& text,
+                        const std::string& src,
+                        const std::string& dst,
+                        const std::string& mode) {
+        holos::DictionaryLookupRequest req;
+        req.text = text;
+        req.source_lang = src;
+        req.target_lang = dst;
+        req.mode = mode;
+        return svc.lookup(req);
+    };
+
+    // S198: UTF-8 BOM before first # source_lang header with CRLF
+    {
+        const auto d_plain = base / "s198_plain";
+        const auto d_bom = base / "s198_bom";
+        fs::create_directories(d_plain);
+        fs::create_directories(d_bom);
+        const std::string body =
+            "# source_lang: en\r\n"
+            "# target_lang: uk\r\n"
+            "# id: books\r\n"
+            "breakwater\tbreakwater\tnoun\tCoastal barrier\tхвилелом\r\n";
+        {
+            std::ofstream out(d_plain / "test.hdict", std::ios::binary);
+            out << body;
+        }
+        {
+            std::ofstream out(d_bom / "test.hdict", std::ios::binary);
+            out << "\xEF\xBB\xBF" << body;
+        }
+        holos::DictionaryService svc_plain(d_plain);
+        holos::DictionaryService svc_bom(d_bom);
+        assert(svc_plain.sources().size() == 1 && svc_bom.sources().size() == 1);
+        assert(svc_bom.sources()[0].id == "books");
+        assert(svc_bom.sources()[0].entry_count == 1);
+        assert(svc_bom.language_pairs().size() == svc_plain.language_pairs().size());
+        bool has_en_uk = false;
+        for (const auto& lp : svc_bom.language_pairs()) {
+            if (lp.source == "en" && lp.target == "uk") has_en_uk = true;
+        }
+        assert(has_en_uk);
+        const auto res = do_lookup(svc_bom, "breakwater", "en", "uk", "translate");
+        assert(res.status == "found");
+        assert(res.translation == "хвилелом");
+        assert(res.entries.size() == 1 && res.entries[0].lemma == "breakwater");
+    }
+
+    // S197 & S200: Outer single-quoted punctuation + English hoping/hopping/caring ranking
+    {
+        const auto d_en = base / "s197_s200";
+        fs::create_directories(d_en);
+        {
+            std::ofstream out(d_en / "en_uk.hdict", std::ios::binary);
+            out << "# source_lang: en\n# target_lang: uk\n"
+                << "book\tbook\tnoun\tprinted work\tкни́га\n"
+                << "hop\thop\tverb\tjump\tстрибати\n"
+                << "hope\thope\tverb\texpect\tсподіватися\n"
+                << "car\tcar\tnoun\tvehicle\tавтомобіль\n"
+                << "care\tcare\tverb\tbe concerned\tдбати\n"
+                << "read\tread\tverb\tread\tчитати\n"
+                << "call\tcall\tverb\tphone\tтелефонувати\n";
+        }
+        {
+            std::ofstream out(d_en / "uk_en.hdict", std::ios::binary);
+            out << "# source_lang: uk\n# target_lang: en\n"
+                << "замок\tза́мок\tnoun\tcastle\tcastle\n"
+                << "замок\tзамо́к\tnoun\tlock\tlock\n"
+                << "м'яч\tм'яч\tnoun\tball\tball\n"
+                << "книга\tкнига\tnoun\tbook\tbook\n";
+        }
+        holos::DictionaryService svc(d_en);
+
+        // S197
+        for (const std::string& mode : {"translate", "lookup"}) {
+            auto r_book = do_lookup(svc, "\xE2\x80\x98" "book.\xE2\x80\x99", "en", "uk", mode);
+            assert(r_book.status == "found" && !r_book.entries.empty() && r_book.entries[0].lemma == "book");
+            assert(r_book.query == "\xE2\x80\x98" "book.\xE2\x80\x99");
+
+            auto r_lock = do_lookup(svc, "\xE2\x80\x98замо\xCC\x81к!\xE2\x80\x99", "uk", "en", mode);
+            assert(!r_lock.entries.empty() && r_lock.entries[0].translation == "lock");
+
+            auto r_castle = do_lookup(svc, "\xE2\x80\x98за\xCC\x81мок!\xE2\x80\x99", "uk", "en", mode);
+            assert(!r_castle.entries.empty() && r_castle.entries[0].translation == "castle");
+
+            auto r_ball = do_lookup(svc, "'м\xE2\x80\x99яч!'", "uk", "en", mode);
+            assert(r_ball.status == "found" && !r_ball.entries.empty() && r_ball.entries[0].lemma == "м'яч");
+
+            auto r_knyha = do_lookup(svc, "\xE2\x80\x98книга,\xE2\x80\x99", "uk", "en", mode);
+            assert(r_knyha.status == "found" && !r_knyha.entries.empty() && r_knyha.entries[0].lemma == "книга");
+        }
+
+        // S200
+        for (const std::string& mode : {"translate", "lookup"}) {
+            for (const std::string& q : {"hoping", "hoped"}) {
+                auto r = do_lookup(svc, q, "en", "uk", mode);
+                assert(!r.entries.empty() && r.entries[0].lemma == "hope");
+                assert(r.translation == "сподіватися");
+            }
+            for (const std::string& q : {"hopping", "hopped"}) {
+                auto r = do_lookup(svc, q, "en", "uk", mode);
+                assert(!r.entries.empty() && r.entries[0].lemma == "hop");
+                assert(r.translation == "стрибати");
+            }
+            for (const std::string& q : {"caring", "cared"}) {
+                auto r = do_lookup(svc, q, "en", "uk", mode);
+                assert(!r.entries.empty() && r.entries[0].lemma == "care");
+                assert(r.translation == "дбати");
+            }
+            auto r_read = do_lookup(svc, "reading", "en", "uk", mode);
+            assert(!r_read.entries.empty() && r_read.entries[0].lemma == "read");
+            for (const std::string& q : {"calling", "called"}) {
+                auto r = do_lookup(svc, q, "en", "uk", mode);
+                assert(!r.entries.empty() && r.entries[0].lemma == "call");
+            }
+        }
+    }
+    fs::remove_all(base);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1509,6 +1893,9 @@ int main(int argc, char** argv) {
     test_s169_resolved_source_language_morphology();
     test_s156_structured_entry_dedup_key();
     test_s157_response_byte_cap_enforced_including_first_row();
+    test_s181_dictionary_truncated_pagination();
+    test_s189_english_ied_verbs_before_generic_ed();
+    test_s197_s198_s200_wave2_dictionary_contracts();
     std::cout << "dictionary_service_contract: PASS\n";
     return 0;
 }

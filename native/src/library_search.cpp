@@ -76,6 +76,18 @@ bool is_japanese_kana_cp(UChar32 cp) noexcept {
     return (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF);
 }
 
+bool is_devanagari_nonspacing_cp(UChar32 cp) noexcept {
+    // S182: Preserve Devanagari nonspacing vowel signs, nukta, virama, and nasalization
+    // marks during default accent-insensitive folding so distinct words (पुल/पल, फूल/फल)
+    // do not collide while Latin/Ukrainian accent folding remains unchanged.
+    return (cp >= 0x0900 && cp <= 0x0902) ||
+           cp == 0x093A || cp == 0x093C ||
+           (cp >= 0x0941 && cp <= 0x0948) ||
+           cp == 0x094D ||
+           (cp >= 0x0955 && cp <= 0x0957) ||
+           (cp >= 0x0962 && cp <= 0x0963);
+}
+
 bool is_word_char(UChar32 cp) noexcept {
     const auto cat = u_charType(cp);
     return u_isalnum(cp) || cp == 0x0301 ||
@@ -109,11 +121,13 @@ std::string normalize_unicode_impl(const icu::UnicodeString& input, bool accent_
             out.append(static_cast<UChar32>(0x0027));
             continue;
         }
+        // S194: U+00AD SOFT HYPHEN is invisible hyphenation data, never part of the comparison key.
+        if (cp == 0x00AD) continue;
         if (accent_insensitive) {
             if (cp == 0x0301) continue;
             if (cp == 0x0450) { out.append(static_cast<UChar32>(0x0435)); continue; }
             if (cp == 0x045D) { out.append(static_cast<UChar32>(0x0438)); continue; }
-            if (is_cyrillic_cp(cp) || is_japanese_kana_cp(cp)) {
+            if (is_cyrillic_cp(cp) || is_japanese_kana_cp(cp) || is_devanagari_nonspacing_cp(cp)) {
                 out.append(cp);
                 continue;
             }
@@ -166,6 +180,19 @@ std::vector<TokenSpan> extract_token_spans(const icu::UnicodeString& text) {
             if (is_word_char(cp)) {
                 i += step;
                 end = i;
+            } else if (cp == 0x00AD) {
+                // S194: internal U+00AD soft hyphen(s) are transparent when a word char follows;
+                // the span retains them so UTF-16 coordinates cover the original text.
+                // Visible hyphens (U+002D) are never skipped.
+                std::int32_t next = i + step;
+                while (next < len && text.char32At(next) == 0x00AD) {
+                    next += U16_LENGTH(static_cast<UChar32>(0x00AD));
+                }
+                if (end > start && next < len && is_word_char(text.char32At(next))) {
+                    i = next;
+                } else {
+                    break;
+                }
             } else if (is_apostrophe_cp(cp)) {
                 const std::int32_t next = i + step;
                 if (next < len && u_isalnum(text.char32At(next))) {
@@ -354,6 +381,112 @@ std::optional<std::string> read_file_nofollow(const std::filesystem::path& path)
 }
 
 using Json = nlohmann::json;
+
+std::int64_t parse_valid_payload_created_at_ms(const Json& payload) {
+    // Accept strictly positive integer epoch milliseconds through 9999-12-31T23:59:59.999Z
+    // so format_epoch_ms_iso8601 always produces a valid 4-digit UTC year.
+    constexpr std::int64_t kMaxValidEpochMs = 253402300799999LL;
+    const auto it = payload.find("createdAtMs");
+    if (it == payload.end() || !it->is_number_integer()) return 0;
+    if (it->is_number_unsigned()) {
+        const auto u = it->get<std::uint64_t>();
+        return (u > 0 && u <= static_cast<std::uint64_t>(kMaxValidEpochMs))
+            ? static_cast<std::int64_t>(u)
+            : 0;
+    }
+    const auto s = it->get<std::int64_t>();
+    return (s > 0 && s <= kMaxValidEpochMs) ? s : 0;
+}
+
+std::int64_t resolve_annotation_created_ms(const SyncAnnotationSnapshotItem& item, const Json& payload) {
+    const std::int64_t payload_created_ms = parse_valid_payload_created_at_ms(payload);
+    if (payload_created_ms > 0) return payload_created_ms;
+    return item.first_client_updated_at_ms > 0
+        ? item.first_client_updated_at_ms
+        : (item.first_server_received_at_ms > 0
+            ? item.first_server_received_at_ms
+            : (item.client_updated_at_ms > 0 ? item.client_updated_at_ms : item.server_received_at_ms));
+}
+
+// Match ReaderSyncModels.truncateUtf16Safe(value, 512): count UTF-16 code units across
+// valid UTF-8, avoid splitting surrogate pairs at unit 512, require exact length match
+// with the selected range, and require exact byte equality of the safe preview prefix.
+bool locator_preview_matches_utf16(std::string_view full_utf8,
+                                   std::size_t expected_utf16_len,
+                                   std::string_view preview_utf8,
+                                   std::size_t max_utf16_units = 512) {
+    if (full_utf8.empty() || preview_utf8.empty() || expected_utf16_len <= max_utf16_units) {
+        return false;
+    }
+    std::size_t utf16_units = 0;
+    std::size_t preview_byte_end = 0;
+    bool preview_end_set = false;
+    std::size_t i = 0;
+    while (i < full_utf8.size()) {
+        const auto b0 = static_cast<unsigned char>(full_utf8[i]);
+        std::uint32_t cp = 0;
+        std::size_t char_bytes = 0;
+        if (b0 < 0x80) {
+            cp = b0; char_bytes = 1;
+        } else if ((b0 & 0xE0) == 0xC0 && i + 1 < full_utf8.size()) {
+            const auto b1 = static_cast<unsigned char>(full_utf8[i + 1]);
+            if ((b1 & 0xC0) != 0x80) return false;
+            cp = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+            if (cp < 0x80) return false;
+            char_bytes = 2;
+        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < full_utf8.size()) {
+            const auto b1 = static_cast<unsigned char>(full_utf8[i + 1]);
+            const auto b2 = static_cast<unsigned char>(full_utf8[i + 2]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+            cp = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+            char_bytes = 3;
+        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < full_utf8.size()) {
+            const auto b1 = static_cast<unsigned char>(full_utf8[i + 1]);
+            const auto b2 = static_cast<unsigned char>(full_utf8[i + 2]);
+            const auto b3 = static_cast<unsigned char>(full_utf8[i + 3]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            cp = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) | ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+            if (cp < 0x10000 || cp > 0x10FFFF) return false;
+            char_bytes = 4;
+        } else {
+            return false;
+        }
+        const std::size_t units = (cp > 0xFFFF) ? 2 : 1;
+        if (!preview_end_set && utf16_units + units > max_utf16_units) {
+            preview_byte_end = i;
+            preview_end_set = true;
+        }
+        utf16_units += units;
+        i += char_bytes;
+    }
+    if (!preview_end_set || utf16_units != expected_utf16_len) return false;
+    return full_utf8.substr(0, preview_byte_end) == preview_utf8;
+}
+
+bool locator_anchor_consistent(const Json& lj,
+                               const AnnotationLocator& loc,
+                               std::string_view loc_sha,
+                               std::string_view item_sha) {
+    if (!lj.is_object()) return false;
+    if (!item_sha.empty() && !loc_sha.empty() && loc_sha != item_sha) return false;
+    if (const auto it = lj.find("unit"); it != lj.end()) {
+        if (!it->is_string() || it->get<std::string>() != "utf16_code_unit") return false;
+    }
+    if (const auto it = lj.find("si"); it != lj.end()) {
+        if (!it->is_number_integer() || it->get<std::int64_t>() != loc.chapter_index) return false;
+    }
+    if (const auto it = lj.find("bi"); it != lj.end()) {
+        if (!it->is_number_integer() || it->get<std::int64_t>() != loc.block_id) return false;
+    }
+    if (const auto it = lj.find("s"); it != lj.end()) {
+        if (!it->is_number_integer() || it->get<std::int64_t>() != loc.utf16_start) return false;
+    }
+    if (const auto it = lj.find("e"); it != lj.end()) {
+        if (!it->is_number_integer() || it->get<std::int64_t>() != loc.utf16_end) return false;
+    }
+    return true;
+}
 
 Json locator_to_json(const AnnotationLocator& loc) {
     Json j{
@@ -1123,9 +1256,10 @@ struct LibrarySearchStore::Impl {
                     } else if (legacy_projection) {
                         part.synced_checkpoint.reset();
                     }
-                    // S175: Replay from the sync journal once when upgrading pre-v2 projections
-                    // so existing synced rows recover full Reader locator evidence without a new edit.
-                    if (projection_version < 2 &&
+                    // S175 / S186 / S187: Replay from the sync journal once when upgrading pre-v4 projections
+                    // so existing synced rows recover locator evidence, valid payload.createdAtMs, and full
+                    // locator quotes without requiring a new edit or rewriting sync events.
+                    if (projection_version < 4 &&
                         part.synced_checkpoint && part.synced_checkpoint->seq > 0) {
                         part.synced_checkpoint.reset();
                     }
@@ -1232,7 +1366,7 @@ struct LibrarySearchStore::Impl {
         }
         Json root{
             {"version", 1},
-            {"syncProjectionVersion", 2},
+            {"syncProjectionVersion", 4},
             {"ownerId", std::string(owner_id)},
             {"generation", next_gen},
             {"syncCheckpoint", checkpoint ? Json{{"seq", checkpoint->seq},
@@ -1562,11 +1696,10 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
         }
         rec.id = ann_id;
         rec.deleted = item.deleted;
-        const std::int64_t created_ms = item.first_client_updated_at_ms > 0
-            ? item.first_client_updated_at_ms
-            : (item.first_server_received_at_ms > 0
-                ? item.first_server_received_at_ms
-                : (item.client_updated_at_ms > 0 ? item.client_updated_at_ms : item.server_received_at_ms));
+        Json payload = Json::parse(item.payload_json, nullptr, false);
+        if (!payload.is_object()) payload = Json::object();
+
+        const std::int64_t created_ms = resolve_annotation_created_ms(item, payload);
         const std::int64_t updated_ms = item.client_updated_at_ms > 0
             ? item.client_updated_at_ms : item.server_received_at_ms;
         const std::string created_iso = created_ms > 0 ? format_epoch_ms_iso8601(created_ms) : now_utc_iso8601();
@@ -1574,15 +1707,13 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
         rec.created_at = created_iso;
         rec.updated_at = updated_iso;
 
-        Json payload = Json::parse(item.payload_json, nullptr, false);
-        if (!payload.is_object()) payload = Json::object();
-
         std::string pub_id;
         std::string loc_sha;
         std::string loc_href;
         std::string loc_frag;
         std::string loc_quote;
         std::string raw_reader_locator_json;
+        Json loc_json;
         if (payload.contains("locatorJson") && payload["locatorJson"].is_string()) {
             const std::string candidate = payload["locatorJson"].get<std::string>();
             const Json lj = Json::parse(candidate, nullptr, false);
@@ -1593,13 +1724,14 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
                 loc_href = optional_string(lj, "href");
                 loc_frag = optional_string(lj, "frag");
                 loc_quote = optional_string(lj, "q");
+                loc_json = lj;
             }
         }
+        const std::string norm_item_sha = normalize_sha256_edition_id(item.book_sha256);
 
         if (!item.deleted || rec.book_id.empty()) {
             // Persist the fallback independently of exact edition matches, which
             // can appear or disappear without another Reader event.
-            const std::string norm_item_sha = normalize_sha256_edition_id(item.book_sha256);
             const std::string known_sha = !norm_item_sha.empty()
                 ? norm_item_sha
                 : (is_sha256_hex(loc_sha) ? loc_sha : std::string{});
@@ -1652,8 +1784,6 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
         }
 
         if (!item.deleted || !payload.empty()) {
-            rec.quote = optional_string(payload, "quote");
-            if (rec.quote.empty()) rec.quote = std::move(loc_quote);
             rec.note = optional_string(payload, "noteText");
             rec.color = optional_string(payload, "colorHex");
 
@@ -1670,6 +1800,19 @@ std::size_t LibrarySearchStore::sync_annotations_from(std::string_view owner_id,
                 ? payload["endOffset"].get<std::int32_t>() : 0;
             loc.anchor_status = effective_annotation_anchor_status(loc);
             loc.reader_locator_json = std::move(raw_reader_locator_json);
+
+            rec.quote = optional_string(payload, "quote");
+            if (rec.quote.empty()) {
+                rec.quote = std::move(loc_quote);
+            } else if (!loc_quote.empty() &&
+                       loc.utf16_start >= 0 && loc.utf16_end > loc.utf16_start &&
+                       locator_anchor_consistent(loc_json, loc, loc_sha, norm_item_sha) &&
+                       locator_preview_matches_utf16(
+                           loc_quote,
+                           static_cast<std::size_t>(loc.utf16_end - loc.utf16_start),
+                           rec.quote)) {
+                rec.quote = std::move(loc_quote);
+            }
             rec.locator = std::move(loc);
         }
 

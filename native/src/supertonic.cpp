@@ -142,7 +142,8 @@ public:
         }
     }
     EngineResult render(std::string_view raw,float speed,PcmSink& sink,Style& duration,Style& voice,
-                        bool ensure_terminal=true,bool allow_split=true,int depth=0) {
+                        bool ensure_terminal=true,bool allow_split=true,int depth=0,
+                        const std::function<void(std::size_t)>& on_rendered_count={}) {
         auto tagged=prepare(raw, ensure_terminal);
         if (tagged.empty()) return EngineResult::failed;
         auto text=icu::UnicodeString::fromUTF8(tagged);
@@ -213,19 +214,7 @@ public:
         auto audio=run(3,{"latent"},{latent});
         size_t count=std::min<size_t>(length,audio.GetTensorTypeAndShapeInfo().GetElementCount());
         const auto* samples=audio.GetTensorData<float>();
-        std::vector<int16_t> pcm;
-        for (size_t offset=0; offset<count;) {
-            auto size=std::min<size_t>(4096,count-offset);
-            pcm.resize(size);
-            for (size_t i=0;i<size;++i) {
-                float v=samples[offset+i];
-                if (!std::isfinite(v)) return EngineResult::failed;
-                pcm[i]=static_cast<int16_t>(std::nearbyint(std::clamp(v,-1.f,1.f)*32767.f));
-            }
-            if (!sink.send(pcm)) return EngineResult::cancelled;
-            offset+=size;
-        }
-        return count ? EngineResult::completed : EngineResult::failed;
+        return emit_supertonic_float_pcm(samples, count, sink, on_rendered_count);
     }
 };
 
@@ -271,16 +260,39 @@ public:
             if (sink.cancelled()) return EngineResult::cancelled;
             const bool terminal = (i + 1 == spans.size()) || (spans[i + 1].break_before == frontend::SpanBreak::Sentence);
             const std::uint64_t span_start = rendered_frames;
-            const auto result=model_->render(spans[i].text,speed,counted,duration_,style_,terminal,false);
+            const auto on_count = [&](std::size_t frame_count) {
+                if (frame_count > 0 && spans[i].utf16_end > spans[i].utf16_start) {
+                    sink.emit_span({spans[i].utf16_start, spans[i].utf16_end,
+                                    span_start, span_start + frame_count});
+                }
+            };
+            const auto result=model_->render(spans[i].text,speed,counted,duration_,style_,terminal,false,0,on_count);
             if (result!=EngineResult::completed) return result;
-            if (rendered_frames > span_start && spans[i].utf16_end > spans[i].utf16_start) {
-                sink.emit_span({spans[i].utf16_start, spans[i].utf16_end, span_start, rendered_frames});
-            }
             emitted=true;
         }
         return emitted ? EngineResult::completed : EngineResult::failed;
     }
 };
+}
+EngineResult emit_supertonic_float_pcm(const float* samples, std::size_t count, PcmSink& sink,
+                                       const std::function<void(std::size_t)>& on_rendered_count) {
+    if (!samples || count == 0) return EngineResult::failed;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(samples[i])) return EngineResult::failed;
+    }
+    if (on_rendered_count) on_rendered_count(count);
+    std::vector<std::int16_t> pcm;
+    for (std::size_t offset = 0; offset < count;) {
+        const auto size = std::min<std::size_t>(4096, count - offset);
+        pcm.resize(size);
+        for (std::size_t i = 0; i < size; ++i) {
+            const float v = samples[offset + i];
+            pcm[i] = static_cast<std::int16_t>(std::nearbyint(std::clamp(v, -1.f, 1.f) * 32767.f));
+        }
+        if (!sink.send(pcm)) return EngineResult::cancelled;
+        offset += size;
+    }
+    return EngineResult::completed;
 }
 std::shared_ptr<Engine> open_supertonic(const std::filesystem::path& assets,const std::filesystem::path& lib,
                                        unsigned threads,std::string voice) {

@@ -1748,6 +1748,354 @@ int main() {
         }
     }
 
+    // S195: Match Reader's first existing eligible OPF rootfile (omitted or application/oebps-package+xml)
+    {
+        const auto s195_dir = temp_root / "s195_rootfiles";
+        const std::string blue_cover = std::string(png_bytes) + "BLUE";
+        const std::string first_cover = std::string(png_bytes) + "FIRST";
+        const std::string book_opf =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><package version=\"3.0\" xmlns=\"http://www.idpf.org/2007/opf\">"
+            "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+            "<dc:title>Blue River</dc:title><dc:creator>Lee</dc:creator>"
+            "<dc:identifier>urn:s195:blue</dc:identifier></metadata>"
+            "<manifest><item id=\"cov\" href=\"covers/blue.png\" media-type=\"image/png\" properties=\"cover-image\"/></manifest>"
+            "<spine/></package>";
+        const std::string earlier_opf =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><package version=\"3.0\" xmlns=\"http://www.idpf.org/2007/opf\">"
+            "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+            "<dc:title>First Title</dc:title><dc:creator>Kim</dc:creator>"
+            "<dc:identifier>urn:s195:first</dc:identifier></metadata>"
+            "<manifest><item id=\"cov\" href=\"first.png\" media-type=\"image/png\" properties=\"cover-image\"/></manifest>"
+            "<spine/></package>";
+        const std::string docbook_xml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><book><title>Other Title</title></book>";
+
+        auto build_s195_epub = [&](const std::string& rootfiles_xml, bool include_earlier, bool include_book) {
+            std::vector<ZipInput> files;
+            files.push_back({"mimetype", "application/epub+zip", false});
+            files.push_back({"META-INF/container.xml",
+                "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+                "<rootfiles>" + rootfiles_xml + "</rootfiles></container>", true});
+            files.push_back({"other.xml", docbook_xml, true});
+            if (include_earlier) {
+                files.push_back({"alt/earlier.opf", earlier_opf, true});
+                files.push_back({"alt/first.png", first_cover, true});
+            }
+            if (include_book) {
+                files.push_back({"pkg/book.opf", book_opf, true});
+                files.push_back({"pkg/covers/blue.png", blue_cover, true});
+            }
+            return make_zip(files);
+        };
+
+        auto check_s195 = [&](const std::string& name, const std::string& epub,
+                              const std::string& expected_title,
+                              const std::string& expected_author,
+                              const std::string& expected_cover) {
+            const auto d = s195_dir / name;
+            write_bytes(d / "scan-42.epub", epub);
+            holos::OpdsCatalog cat(d);
+            const std::string feed = cat.render_feed(1, 10);
+            require(feed.find("<title>" + expected_title + "</title>") != std::string::npos,
+                    "#195 " + name + " expected title " + expected_title);
+            if (!expected_author.empty()) {
+                require(feed.find("<name>" + expected_author + "</name>") != std::string::npos,
+                        "#195 " + name + " expected author " + expected_author);
+            } else {
+                require(feed.find("<author>") == std::string::npos,
+                        "#195 " + name + " expected no author");
+            }
+            const auto cov_pos = feed.find("/books/");
+            if (!expected_cover.empty()) {
+                require(cov_pos != std::string::npos, "#195 " + name + " has /books/ link");
+                const auto id_end = feed.find('/', cov_pos + 7);
+                const auto book_id = feed.substr(cov_pos + 7, id_end - (cov_pos + 7));
+                const auto ed_str = extract_between(feed, "/cover?edition=", "\"");
+                const auto cov = cat.read_cover(book_id, ed_str);
+                require(cov.has_value() && cov->bytes == expected_cover,
+                        "#195 " + name + " cover resolved relative to selected OPF");
+            } else {
+                require(feed.find("/cover?edition=") == std::string::npos,
+                        "#195 " + name + " expected no cover link");
+            }
+        };
+
+        // 1. book.opf alone
+        check_s195("single",
+            build_s195_epub("<rootfile full-path=\"pkg/book.opf\" media-type=\"application/oebps-package+xml\"/>", false, true),
+            "Blue River", "Lee", blue_cover);
+        // 2. Non-OPF DocBook rootfile before book.opf -> Blue River / Lee wins
+        check_s195("docbook_first",
+            build_s195_epub(
+                "<rootfile full-path=\"other.xml\" media-type=\"application/docbook+xml\"/>"
+                "<rootfile full-path=\"pkg/book.opf\" media-type=\"application/oebps-package+xml\"/>", false, true),
+            "Blue River", "Lee", blue_cover);
+        // 3. Missing OPF rootfile before book.opf -> Blue River / Lee wins
+        check_s195("missing_first",
+            build_s195_epub(
+                "<rootfile full-path=\"absent.opf\" media-type=\"application/oebps-package+xml\"/>"
+                "<rootfile full-path=\"pkg/book.opf\" media-type=\"application/oebps-package+xml\"/>", false, true),
+            "Blue River", "Lee", blue_cover);
+        // 4. Real earlier OPF before book.opf -> First Title / Kim wins
+        check_s195("earlier_opf",
+            build_s195_epub(
+                "<rootfile full-path=\"alt/earlier.opf\" media-type=\"application/oebps-package+xml\"/>"
+                "<rootfile full-path=\"pkg/book.opf\" media-type=\"application/oebps-package+xml\"/>", true, true),
+            "First Title", "Kim", first_cover);
+        // 5. Single OPF with omitted media-type -> Blue River / Lee
+        check_s195("omitted_type",
+            build_s195_epub("<rootfile full-path=\"pkg/book.opf\"/>", false, true),
+            "Blue River", "Lee", blue_cover);
+        // 6. All missing / non-OPF only -> safe filename-stem fallback
+        check_s195("all_missing",
+            build_s195_epub(
+                "<rootfile full-path=\"other.xml\" media-type=\"application/docbook+xml\"/>"
+                "<rootfile full-path=\"absent.opf\" media-type=\"application/oebps-package+xml\"/>", false, false),
+            "scan-42", "", "");
+    }
+
+    // S183: Preserve EPUB 3 title, series, and author refinements with long (non-SSO) IDs.
+    {
+        const auto s183_dir = temp_root / "s183_long_refines";
+        auto make_s183_epub = [&](const std::string& suffix, bool refines_before, bool with_missing) {
+            const std::string t_sub = "alt" + suffix;
+            const std::string t_main = "t" + suffix;
+            const std::string c_trl = "x" + suffix;
+            const std::string c_aut = "a" + suffix;
+            const std::string col_set = "c" + suffix;
+            const std::string col_ser = "d" + suffix;
+            const std::string decls =
+                "<dc:title id=\"" + t_sub + "\">Subtitle long</dc:title>"
+                "<dc:title id=\"" + t_main + "\">Main long</dc:title>"
+                "<dc:creator id=\"" + c_trl + "\">Translator</dc:creator>"
+                "<dc:creator id=\"" + c_aut + "\">Writer</dc:creator>"
+                "<meta id=\"" + col_set + "\" property=\"belongs-to-collection\">Set</meta>"
+                "<meta id=\"" + col_ser + "\" property=\"belongs-to-collection\">Series</meta>";
+            std::string refs =
+                "<meta refines=\"#" + t_sub + "\" property=\"title-type\">subtitle</meta>"
+                "<meta refines=\"  # " + t_main + "  \" property=\"title-type\">main</meta>"
+                "<meta refines=\"#" + c_trl + "\" property=\"role\">trl</meta>"
+                "<meta refines=\"#" + c_aut + "\" property=\"role\">aut</meta>"
+                "<meta refines=\"#" + col_set + "\" property=\"collection-type\">set</meta>"
+                "<meta refines=\"#" + col_ser + "\" property=\"collection-type\">series</meta>";
+            if (with_missing) {
+                refs += "<meta refines=\"#missing-long-target-identifier-9999\" property=\"title-type\">main</meta>"
+                        "<meta refines=\"#missing-long-target-creator-9999\" property=\"role\">aut</meta>"
+                        "<meta refines=\"#missing-long-target-collection-9999\" property=\"collection-type\">series</meta>";
+            }
+            const std::string meta_body =
+                "<dc:identifier id=\"uid\">urn:s183:" + suffix + "</dc:identifier>" +
+                (refines_before ? (refs + decls) : (decls + refs));
+            const std::string container =
+                "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+                "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+            const std::string opf =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><package version=\"3.0\" xmlns=\"http://www.idpf.org/2007/opf\">"
+                "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">" + meta_body + "</metadata>"
+                "<manifest/><spine/></package>";
+            return make_zip({
+                {"mimetype", "application/epub+zip", false},
+                {"META-INF/container.xml", container, true},
+                {"OEBPS/content.opf", opf, true},
+            });
+        };
+
+        const struct Case {
+            const char* name;
+            const char* suffix;
+            bool refines_before;
+            bool with_missing;
+        } cases[] = {
+            {"short_after", "2", false, false},
+            {"long_after", "-publication-credit-3919", false, false},
+            {"short_before", "2", true, false},
+            {"long_before", "-publication-credit-3919", true, false},
+            {"long_after_missing", "-publication-credit-3919", false, true},
+            {"long_before_missing", "-publication-credit-3919", true, true},
+        };
+        for (const auto& c : cases) {
+            const auto d = s183_dir / c.name;
+            write_bytes(d / "book.epub", make_s183_epub(c.suffix, c.refines_before, c.with_missing));
+            holos::OpdsCatalog cat(d);
+            const std::string feed = cat.render_feed(1, 10);
+            const std::string entry = extract_between(feed, "<entry>", "</entry>");
+            require(entry.find("<title>Main long</title>") != std::string::npos,
+                    std::string("#183 ") + c.name + " selects Main long");
+            require(entry.find("Subtitle long") == std::string::npos,
+                    std::string("#183 ") + c.name + " excludes Subtitle long");
+            require(entry.find("<name>Writer</name>") != std::string::npos,
+                    std::string("#183 ") + c.name + " selects Writer");
+            require(entry.find("Translator") == std::string::npos,
+                    std::string("#183 ") + c.name + " excludes Translator");
+            require(entry.find("Series") != std::string::npos,
+                    std::string("#183 ") + c.name + " selects Series");
+            require(entry.find("label=\"Set\"") == std::string::npos &&
+                    entry.find(">Set<") == std::string::npos &&
+                    entry.find("term=\"Set\"") == std::string::npos,
+                    std::string("#183 ") + c.name + " excludes Set");
+        }
+    }
+
+    // S180: Multiple role refinements per creator (ill+aut, aut+ill, trl+aut, duplicate aut, forward ref).
+    {
+        const auto s180_dir = std::filesystem::temp_directory_path() / "s180_multi_role";
+        auto make_s180_epub = [](const std::string& extra_roles_before, const std::string& extra_roles_after, bool with_sam, bool sole_ill) {
+            const std::string container =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                "<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+                "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles>"
+                "</container>";
+            std::string creators = "<dc:creator id=\"c1\">Ari</dc:creator>";
+            if (with_sam) creators += "<dc:creator id=\"c2\">Sam</dc:creator>";
+            if (sole_ill) creators = "<dc:creator id=\"c1\">Ari</dc:creator>";
+            const std::string opf =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"id1\">"
+                "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+                "<dc:identifier id=\"id1\">urn:uuid:s180</dc:identifier>"
+                "<dc:title>Tale</dc:title>"
+                "<dc:language>uk</dc:language>"
+                + extra_roles_before + creators + extra_roles_after +
+                "</metadata>"
+                "<manifest><item id=\"n\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/></manifest>"
+                "<spine><itemref idref=\"n\"/></spine>"
+                "</package>";
+            return make_zip({
+                {"mimetype", "application/epub+zip", false},
+                {"META-INF/container.xml", container, true},
+                {"OEBPS/content.opf", opf, true},
+            });
+        };
+        auto count_occ = [](const std::string& hay, const std::string& needle) {
+            std::size_t n = 0, pos = 0;
+            while ((pos = hay.find(needle, pos)) != std::string::npos) { ++n; pos += needle.size(); }
+            return n;
+        };
+        const struct Case { const char* name; const char* before; const char* after; bool sam; bool sole_ill; bool expect_ari; bool expect_sam; } cases[] = {
+            {"ill_aut_after", "", "<meta refines=\"#c1\" property=\"role\">ill</meta><meta refines=\"#c1\" property=\"role\">aut</meta>", true, false, true, false},
+            {"aut_ill_after", "", "<meta refines=\"#c1\" property=\"role\">aut</meta><meta refines=\"#c1\" property=\"role\">ill</meta>", true, false, true, false},
+            {"trl_aut_before", "<meta refines=\"#c1\" property=\"role\">trl</meta><meta refines=\"#c1\" property=\"role\">aut</meta>", "", true, false, true, false},
+            {"dup_aut", "", "<meta refines=\"#c1\" property=\"role\">aut</meta><meta refines=\"#c1\" property=\"role\">aut</meta>", false, false, true, false},
+            {"sole_ill_with_sam", "", "<meta refines=\"#c1\" property=\"role\">ill</meta>", true, false, false, true},
+            {"sole_ill_only", "", "<meta refines=\"#c1\" property=\"role\">ill</meta>", false, true, false, false},
+        };
+        for (const auto& c : cases) {
+            const auto d = s180_dir / c.name;
+            write_bytes(d / "book.epub", make_s180_epub(c.before, c.after, c.sam, c.sole_ill));
+            holos::OpdsCatalog cat(d);
+            const std::string entry = extract_between(cat.render_feed(1, 10), "<entry>", "</entry>");
+            require(count_occ(entry, "<name>Ari</name>") == (c.expect_ari ? 1u : 0u),
+                    std::string("#180 ") + c.name + " Ari author count");
+            require(count_occ(entry, "<name>Sam</name>") == (c.expect_sam ? 1u : 0u),
+                    std::string("#180 ") + c.name + " Sam fallback count");
+        }
+    }
+
+    // S185: Publish EPUB 3 group-position / matching calibre:series_index without borrowing from boxed sets.
+    {
+        const auto s185_dir = std::filesystem::temp_directory_path() / "s185_series_index";
+        auto make_s185_epub = [](const std::string& meta_inner) {
+            const std::string container =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                "<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+                "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles>"
+                "</container>";
+            const std::string opf =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"id1\">"
+                "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+                "<dc:identifier id=\"id1\">urn:uuid:s185</dc:identifier>"
+                "<dc:language>uk</dc:language>"
+                + meta_inner +
+                "</metadata>"
+                "<manifest><item id=\"n\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/></manifest>"
+                "<spine><itemref idref=\"n\"/></spine>"
+                "</package>";
+            return make_zip({
+                {"mimetype", "application/epub+zip", false},
+                {"META-INF/container.xml", container, true},
+                {"OEBPS/content.opf", opf, true},
+            });
+        };
+        // EPUB 3 series with fractional position 1.5, plus a boxed set with position 9 and unrelated calibre:series_index 99.
+        write_bytes(s185_dir / "mirror.epub", make_s185_epub(
+            "<dc:title>Mirror</dc:title>"
+            "<meta property=\"belongs-to-collection\" id=\"s_set\">Boxed Set</meta>"
+            "<meta refines=\"#s_set\" property=\"collection-type\">set</meta>"
+            "<meta refines=\"#s_set\" property=\"group-position\">9</meta>"
+            "<meta property=\"belongs-to-collection\" id=\"s_main\">Tide Cycle</meta>"
+            "<meta refines=\"#s_main\" property=\"collection-type\">series</meta>"
+            "<meta refines=\"#s_main\" property=\"group-position\">1.5</meta>"
+            "<meta name=\"calibre:series\" content=\"Other\"/>"
+            "<meta name=\"calibre:series_index\" content=\"99\"/>"
+        ));
+        // EPUB 3 series without position (must keep name visible and NOT borrow calibre:series_index or synthesize 0).
+        write_bytes(s185_dir / "nopos.epub", make_s185_epub(
+            "<dc:title>NoPos</dc:title>"
+            "<meta property=\"belongs-to-collection\" id=\"s_main\">Tide Cycle</meta>"
+            "<meta refines=\"#s_main\" property=\"collection-type\">series</meta>"
+            "<meta name=\"calibre:series\" content=\"Other\"/>"
+            "<meta name=\"calibre:series_index\" content=\"7\"/>"
+        ));
+        holos::OpdsCatalog cat(s185_dir);
+        const std::string feed = cat.render_feed(1, 10);
+        require(feed.find("xmlns:calibre=\"http://calibre.kovidgoyal.net/2009/metadata\"") != std::string::npos,
+                "#185 feed declares calibre namespace");
+        // Verify Mirror entry
+        const auto mpos = feed.find("<title>Mirror</title>");
+        require(mpos != std::string::npos, "#185 Mirror present");
+        const auto mentry = feed.substr(mpos, feed.find("</entry>", mpos) - mpos);
+        require(mentry.find("<dc:isPartOf>Tide Cycle</dc:isPartOf>") != std::string::npos, "#185 Mirror series");
+        require(mentry.find("<calibre:series_index>1.5</calibre:series_index>") != std::string::npos, "#185 Mirror preserves 1.5");
+        // Verify NoPos entry
+        const auto npos = feed.find("<title>NoPos</title>");
+        require(npos != std::string::npos, "#185 NoPos present");
+        const auto nentry = feed.substr(npos, feed.find("</entry>", npos) - npos);
+        require(nentry.find("<dc:isPartOf>Tide Cycle</dc:isPartOf>") != std::string::npos, "#185 NoPos series visible");
+        require(nentry.find("<calibre:series_index>") == std::string::npos, "#185 NoPos does not borrow/synthesize index");
+    }
+
+
+    // S199: EPUB 3 <collection role="index"><metadata>...</metadata></collection> must NOT override book title/author.
+    {
+        const auto s199_dir = std::filesystem::temp_directory_path() / ("holos_opds_s199_" + std::to_string(getpid()));
+        std::filesystem::remove_all(s199_dir);
+        std::filesystem::create_directories(s199_dir);
+        auto make_s199_epub = [](const std::string& collection_xml) {
+            const std::string container =
+                "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+                "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+            const std::string opf =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                "<package xmlns=\"http://www.idpf.org/2007/opf\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" version=\"3.0\" unique-identifier=\"uid\">"
+                "<metadata><dc:identifier id=\"uid\">urn:uuid:s199-test</dc:identifier>"
+                "<dc:title>Moonrise</dc:title><dc:creator>Taylor</dc:creator><dc:language>en</dc:language></metadata>"
+                "<manifest><item id=\"c1\" href=\"ch1.xhtml\" media-type=\"application/xhtml+xml\"/>"
+                "<item id=\"idx\" href=\"index.xhtml\" media-type=\"application/xhtml+xml\"/></manifest>"
+                "<spine><itemref idref=\"c1\"/></spine>"
+                + collection_xml +
+                "</package>";
+            return make_zip({
+                {"META-INF/container.xml", container},
+                {"OEBPS/content.opf", opf},
+                {"OEBPS/ch1.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Hello</p></body></html>"},
+                {"OEBPS/index.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Index</p></body></html>"},
+            });
+        };
+        const std::string col_both =
+            "<collection role=\"index\"><metadata>"
+            "<dc:title id=\"t\">Glossary Index</dc:title><meta refines=\"#t\" property=\"title-type\">main</meta>"
+            "<dc:creator id=\"c\">Blair</dc:creator><meta refines=\"#c\" property=\"role\" scheme=\"marc:relators\">aut</meta>"
+            "</metadata><link href=\"index.xhtml\"/></collection>";
+        write_bytes(s199_dir / "book.epub", make_s199_epub(col_both));
+        holos::OpdsCatalog cat(s199_dir);
+        const std::string feed = cat.render_feed(1, 10);
+        require(feed.find("<title>Moonrise</title>") != std::string::npos, "#199 book title Moonrise preserved");
+        require(feed.find("<name>Taylor</name>") != std::string::npos, "#199 book author Taylor preserved");
+        require(feed.find("Glossary Index") == std::string::npos, "#199 index title excluded");
+        require(feed.find("Blair") == std::string::npos, "#199 index creator excluded");
+    }
+
     std::cout << "opds_catalog_contract: PASS\n";
     return 0;
 }

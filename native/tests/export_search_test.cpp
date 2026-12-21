@@ -3120,6 +3120,639 @@ void test_s178_reader_locator_unit_exposed_as_offset_unit() {
     std::cout << "[PASS] test_s178_reader_locator_unit_exposed_as_offset_unit\n";
 }
 
+void test_s186_preserve_payload_created_at_ms() {
+    TempDir tmp("s186_created_at_ms");
+    const std::string sha = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    constexpr std::int64_t jan1_ms = 1767225600000LL; // 2026-01-01T00:00:00Z
+    constexpr std::int64_t jan2_ms = 1767312000000LL; // 2026-01-02T00:00:00Z
+    constexpr std::int64_t jan3_ms = 1767398400000LL; // 2026-01-03T00:00:00Z
+
+    auto push_note = [&](holos::SyncStore& store, std::string_view owner,
+                         const std::string& sync_id, const std::string& event_id,
+                         int base_rev, std::int64_t client_updated_ms,
+                         const std::string& note, std::optional<Json> payload_created_at) {
+        Json payload{
+            {"noteText", note},
+            {"quote", "Original passage"},
+            {"spineIndex", 0},
+            {"blockIndex", 1},
+            {"startOffset", 0},
+            {"endOffset", 16},
+        };
+        if (payload_created_at.has_value()) payload["createdAtMs"] = *payload_created_at;
+        const auto resp = store.push_events(owner, Json{
+            {"deviceId", "dev-s186"},
+            {"events", Json::array({{
+                {"eventId", event_id},
+                {"entityType", "annotation"},
+                {"syncId", sync_id},
+                {"bookSha256", sha},
+                {"editionGroupId", "work:Journal S186|Author"},
+                {"baseRevision", base_rev},
+                {"op", "upsert"},
+                {"clientUpdatedAtMs", client_updated_ms},
+                {"payload", std::move(payload)},
+            }})}
+        }.dump());
+        assert(resp.status == 200);
+        const Json body = Json::parse(resp.body_json);
+        assert(body["results"][0]["status"] == "applied");
+    };
+
+    auto assert_dates = [&](const holos::LibrarySearchStore& search, std::string_view owner,
+                            const std::string& sync_id,
+                            const std::string& expected_created,
+                            const std::string& expected_updated) {
+        bool found_list = false;
+        for (const auto& r : search.list_annotations(owner)) {
+            if (r.id == sync_id) {
+                assert(r.created_at == expected_created);
+                assert(r.updated_at == expected_updated);
+                found_list = true;
+            }
+        }
+        assert(found_list);
+
+        holos::AnnotationExportOptions jopt;
+        jopt.format = holos::AnnotationExportFormat::json;
+        const Json jexp = Json::parse(search.export_annotations(owner, jopt).body);
+        bool found_json = false;
+        for (const auto& a : jexp["annotations"]) {
+            if (a["id"] == sync_id) {
+                assert(a["createdAt"] == expected_created);
+                assert(a["updatedAt"] == expected_updated);
+                found_json = true;
+            }
+        }
+        assert(found_json);
+
+        holos::AnnotationExportOptions mopt;
+        mopt.format = holos::AnnotationExportFormat::markdown;
+        const auto md = search.export_annotations(owner, mopt).body;
+        assert(md.find("- Created: `" + expected_created + "`") != std::string::npos);
+        assert(md.find("- Updated: `" + expected_updated + "`") != std::string::npos);
+    };
+
+    // 1. One-upsert fixture: created Jan 1, edited offline Jan 2 before first push.
+    {
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore search(tmp.path / "search", true);
+        push_note(sync, "owner-a", "ann-s186", "ev-1", 0, jan2_ms, "edited offline", Json(jan1_ms));
+        assert(search.sync_annotations_from("owner-a", sync) == 1);
+        assert_dates(search, "owner-a", "ann-s186", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z");
+    }
+
+    // Restart preserves Jan 1 / Jan 2 across list, JSON and Markdown.
+    {
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore search(tmp.path / "search", true);
+        assert_dates(search, "owner-a", "ann-s186", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z");
+
+        // 2. Subsequent edit (Jan 3) changes only Updated.
+        push_note(sync, "owner-a", "ann-s186", "ev-2", 1, jan3_ms, "edited again", Json(jan1_ms));
+        assert(search.sync_annotations_from("owner-a", sync) == 1);
+        assert_dates(search, "owner-a", "ann-s186", "2026-01-01T00:00:00Z", "2026-01-03T00:00:00Z");
+    }
+
+    // Rebuild from scratch retains Jan 1 / Jan 3.
+    {
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore rebuilt(tmp.path / "search_rebuilt", true);
+        assert(rebuilt.sync_annotations_from("owner-a", sync) == 1);
+        assert_dates(rebuilt, "owner-a", "ann-s186", "2026-01-01T00:00:00Z", "2026-01-03T00:00:00Z");
+    }
+
+    // Pre-v3 materialized projection (syncProjectionVersion == 2 with stale createdAt = Jan 2)
+    // replays once and repairs createdAt to Jan 1 without modifying SyncStore events.
+    {
+        std::filesystem::path ann_file;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(tmp.path / "search")) {
+            if (entry.is_regular_file() && entry.path().filename() == "annotations.json") {
+                ann_file = entry.path();
+                break;
+            }
+        }
+        assert(!ann_file.empty());
+        Json persisted;
+        {
+            std::ifstream in(ann_file);
+            persisted = Json::parse(in);
+        }
+        persisted["syncProjectionVersion"] = 2;
+        for (auto& aj : persisted["annotations"]) {
+            if (aj["id"] == "ann-s186") aj["createdAt"] = "2026-01-02T00:00:00Z";
+        }
+        {
+            std::ofstream out(ann_file);
+            out << persisted.dump(2) << "\n";
+        }
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore upgraded(tmp.path / "search", true);
+        assert(upgraded.sync_annotations_from("owner-a", sync) == 1);
+        assert_dates(upgraded, "owner-a", "ann-s186", "2026-01-01T00:00:00Z", "2026-01-03T00:00:00Z");
+        std::ifstream in(ann_file);
+        const Json after = Json::parse(in);
+        assert(after.at("syncProjectionVersion") == 4);
+        const auto pull = sync.pull_events("owner-a", 0, 10);
+        assert(pull.status == 200);
+        const Json pbody = Json::parse(pull.body_json);
+        assert(pbody["events"].size() == 2);
+        assert(pbody["events"][0]["eventId"] == "ev-1");
+        assert(pbody["events"][1]["eventId"] == "ev-2");
+    }
+
+    // 3. Invalid or missing payload.createdAtMs falls back to firstClientUpdatedAtMs (#160).
+    {
+        TempDir inv_tmp("s186_invalid");
+        holos::SyncStore sync(inv_tmp.path / "sync");
+        holos::LibrarySearchStore search(inv_tmp.path / "search", true);
+        const std::pair<std::string, std::optional<Json>> invalid_cases[] = {
+            {"missing", std::nullopt},
+            {"zero", Json(0)},
+            {"negative", Json(-1000)},
+            {"float", Json(1767225600000.5)},
+            {"string", Json("1767225600000")},
+            {"bool", Json(true)},
+            {"null", Json(nullptr)},
+            {"year10000", Json(253402300800000LL)},
+        };
+        for (std::size_t i = 0; i < std::size(invalid_cases); ++i) {
+            const std::string sid = "ann-s186-inv-" + invalid_cases[i].first;
+            push_note(sync, "owner-a", sid, "ev-inv-" + std::to_string(i), 0, jan2_ms,
+                      "invalid " + invalid_cases[i].first, invalid_cases[i].second);
+        }
+        assert(search.sync_annotations_from("owner-a", sync) == std::size(invalid_cases));
+        for (const auto& [label, _] : invalid_cases) {
+            const std::string sid = "ann-s186-inv-" + label;
+            assert_dates(search, "owner-a", sid, "2026-01-02T00:00:00Z", "2026-01-02T00:00:00Z");
+        }
+    }
+
+    std::cout << "[PASS] test_s186_preserve_payload_created_at_ms\n";
+}
+
+void test_s187_promote_full_locator_quote_for_search_and_export() {
+    TempDir tmp("s187_full_quote");
+    const std::string sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const std::string other_sha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    constexpr std::int64_t ts_ms = 1767225600000LL;
+
+    auto make_locator = [&](const std::string& lsha, int si, int bi, int s, int e,
+                            const std::string& q, const std::string& unit = "utf16_code_unit") {
+        return Json{
+            {"v", 1}, {"pub", "pub-s187"}, {"sha", lsha},
+            {"si", si}, {"href", "ch1.xhtml"}, {"occ", 0}, {"bi", bi},
+            {"unit", unit}, {"s", s}, {"e", e}, {"q", q},
+        }.dump();
+    };
+
+    auto push_hl = [&](holos::SyncStore& store, const std::string& sync_id, const std::string& event_id,
+                       int start, int end, const std::string& preview,
+                       const std::optional<std::string>& locator_json,
+                       const std::string& note = "") {
+        Json payload{
+            {"kind", "highlight"}, {"colorHex", "#FDE047"},
+            {"noteText", note}, {"quote", preview},
+            {"spineIndex", 0}, {"blockIndex", 2},
+            {"startOffset", start}, {"endOffset", end},
+            {"createdAtMs", ts_ms},
+        };
+        if (locator_json.has_value()) payload["locatorJson"] = *locator_json;
+        const auto resp = store.push_events("owner-a", Json{
+            {"deviceId", "dev-s187"},
+            {"events", Json::array({{
+                {"eventId", event_id}, {"entityType", "annotation"}, {"syncId", sync_id},
+                {"bookSha256", sha}, {"editionGroupId", "work:Long Quote|Author"},
+                {"baseRevision", 0}, {"op", "upsert"}, {"clientUpdatedAtMs", ts_ms},
+                {"payload", std::move(payload)},
+            }})}
+        }.dump());
+        assert(resp.status == 200);
+        assert(Json::parse(resp.body_json)["results"][0]["status"] == "applied");
+    };
+
+    auto assert_all_four_formats = [&](const holos::LibrarySearchStore& search,
+                                       const std::string& sync_id,
+                                       const std::string& expected_quote) {
+        holos::AnnotationExportOptions jopt;
+        jopt.format = holos::AnnotationExportFormat::json;
+        const Json jexp = Json::parse(search.export_annotations("owner-a", jopt).body);
+        bool found_json = false;
+        for (const auto& a : jexp["annotations"]) {
+            if (a["id"] == sync_id) {
+                assert(a["quote"] == expected_quote);
+                found_json = true;
+            }
+        }
+        assert(found_json);
+
+        holos::AnnotationExportOptions mopt;
+        mopt.format = holos::AnnotationExportFormat::markdown;
+        assert(search.export_annotations("owner-a", mopt).body.find(expected_quote) != std::string::npos);
+
+        holos::AnnotationExportOptions topt;
+        topt.format = holos::AnnotationExportFormat::text;
+        assert(search.export_annotations("owner-a", topt).body.find(expected_quote) != std::string::npos);
+
+        holos::AnnotationExportOptions hopt;
+        hopt.format = holos::AnnotationExportFormat::html;
+        assert(search.export_annotations("owner-a", hopt).body.find(expected_quote) != std::string::npos);
+    };
+
+    auto search_has = [&](const holos::LibrarySearchStore& search, const std::string& query,
+                          const std::string& sync_id) {
+        holos::SearchQueryRequest req;
+        req.scope = holos::SearchScope::annotations;
+        req.query = query;
+        const auto res = search.search("owner-a", req);
+        for (const auto& h : res.hits) {
+            if (h.id == sync_id) return true;
+        }
+        return false;
+    };
+
+    // Build test selections matching ReaderSyncModels.truncateUtf16Safe(value, 512):
+    const std::string q512 = std::string(505, 'a') + " quartz"; // 512 UTF-16 units
+    const std::string q513 = std::string(506, 'a') + " quartz"; // 513 UTF-16 units
+    const std::string q600 = std::string(593, 'b') + " quartz"; // 600 UTF-16 units
+    // Surrogate pair (U+1F600, 2 UTF-16 units) spanning cutoff 511/512:
+    const std::string sur_prefix(511, 'c');
+    const std::string q_surrogate = sur_prefix + "\xF0\x9F\x98\x80" + " quartz"; // 511 + 2 + 7 = 520 UTF-16 units
+    const std::string preview_surrogate = sur_prefix; // truncateUtf16Safe backs up to 511
+
+    // Control cases that must NOT promote:
+    const std::string q_mismatch_len = std::string(590, 'd') + " obsidian"; // 599 units vs range 600
+    const std::string q_mismatch_prev = std::string(593, 'e') + " emerald"; // prefix 'e' != preview 'f'
+    const std::string q_mismatch_sha = std::string(593, 'g') + " topaz";
+    const std::string q_mismatch_block = std::string(593, 'h') + " garnet";
+    const std::string q_mismatch_unit = std::string(593, 'j') + " amber";
+    const std::string preview_legacy = std::string(512, 'k');
+
+    {
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore search(tmp.path / "search", true);
+        push_hl(sync, "hl-512", "ev-512", 0, 512, q512, make_locator(sha, 0, 2, 0, 512, q512));
+        push_hl(sync, "hl-513", "ev-513", 0, 513, q513.substr(0, 512), make_locator(sha, 0, 2, 0, 513, q513));
+        push_hl(sync, "hl-600", "ev-600", 10, 610, q600.substr(0, 512), make_locator(sha, 0, 2, 10, 610, q600));
+        push_hl(sync, "hl-sur", "ev-sur", 0, 520, preview_surrogate, make_locator(sha, 0, 2, 0, 520, q_surrogate));
+        push_hl(sync, "hl-bad-len", "ev-bl", 0, 600, q_mismatch_len.substr(0, 512), make_locator(sha, 0, 2, 0, 600, q_mismatch_len));
+        push_hl(sync, "hl-bad-prev", "ev-bp", 0, 601, std::string(512, 'f'), make_locator(sha, 0, 2, 0, 601, q_mismatch_prev));
+        push_hl(sync, "hl-bad-sha", "ev-bs", 0, 599, q_mismatch_sha.substr(0, 512), make_locator(other_sha, 0, 2, 0, 599, q_mismatch_sha));
+        push_hl(sync, "hl-bad-bi", "ev-bb", 0, 600, q_mismatch_block.substr(0, 512), make_locator(sha, 0, 9, 0, 600, q_mismatch_block));
+        push_hl(sync, "hl-bad-unit", "ev-bu", 0, 599, q_mismatch_unit.substr(0, 512), make_locator(sha, 0, 2, 0, 599, q_mismatch_unit, "utf8_byte"));
+        push_hl(sync, "hl-legacy", "ev-leg", 0, 600, preview_legacy, std::nullopt);
+
+        // Also seed a direct record that must stay untouched.
+        holos::AnnotationRecord direct;
+        direct.id = "direct-s187";
+        direct.book_id = sha;
+        direct.edition_id = sha;
+        direct.quote = "direct-only quote";
+        direct.note = "untouched";
+        direct.created_at = "2026-01-01T00:00:00Z";
+        direct.updated_at = "2026-01-01T00:00:00Z";
+        search.upsert_annotation("owner-a", direct);
+
+        assert(search.sync_annotations_from("owner-a", sync) == 10);
+
+        auto verify_store = [&](const holos::LibrarySearchStore& st) {
+            assert_all_four_formats(st, "hl-512", q512);
+            assert_all_four_formats(st, "hl-513", q513);
+            assert_all_four_formats(st, "hl-600", q600);
+            assert_all_four_formats(st, "hl-sur", q_surrogate);
+            assert_all_four_formats(st, "hl-bad-len", q_mismatch_len.substr(0, 512));
+            assert_all_four_formats(st, "hl-bad-prev", std::string(512, 'f'));
+            assert_all_four_formats(st, "hl-bad-sha", q_mismatch_sha.substr(0, 512));
+            assert_all_four_formats(st, "hl-bad-bi", q_mismatch_block.substr(0, 512));
+            assert_all_four_formats(st, "hl-bad-unit", q_mismatch_unit.substr(0, 512));
+            assert_all_four_formats(st, "hl-legacy", preview_legacy);
+            assert_all_four_formats(st, "direct-s187", "direct-only quote");
+
+            // Search finds quartz beyond 512 without any matching note.
+            assert(search_has(st, "quartz", "hl-512"));
+            assert(search_has(st, "quartz", "hl-513"));
+            assert(search_has(st, "quartz", "hl-600"));
+            assert(search_has(st, "quartz", "hl-sur"));
+            assert(!search_has(st, "obsidian", "hl-bad-len"));
+            assert(!search_has(st, "emerald", "hl-bad-prev"));
+            assert(!search_has(st, "topaz", "hl-bad-sha"));
+            assert(!search_has(st, "garnet", "hl-bad-bi"));
+            assert(!search_has(st, "amber", "hl-bad-unit"));
+        };
+
+        verify_store(search);
+    }
+
+    // Restart preserves full promoted quotes and search hits.
+    {
+        holos::LibrarySearchStore restarted(tmp.path / "search", true);
+        assert_all_four_formats(restarted, "hl-600", q600);
+        assert_all_four_formats(restarted, "hl-sur", q_surrogate);
+        assert(search_has(restarted, "quartz", "hl-600"));
+        assert(search_has(restarted, "quartz", "hl-sur"));
+        assert(!search_has(restarted, "obsidian", "hl-bad-len"));
+    }
+
+    // Fresh rebuild from SyncStore retains full promoted quotes and search hits.
+    {
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore rebuilt(tmp.path / "search_rebuilt", true);
+        assert(rebuilt.sync_annotations_from("owner-a", sync) == 10);
+        assert_all_four_formats(rebuilt, "hl-513", q513);
+        assert_all_four_formats(rebuilt, "hl-600", q600);
+        assert_all_four_formats(rebuilt, "hl-sur", q_surrogate);
+        assert(search_has(rebuilt, "quartz", "hl-513"));
+        assert(search_has(rebuilt, "quartz", "hl-600"));
+        assert(search_has(rebuilt, "quartz", "hl-sur"));
+        assert(!search_has(rebuilt, "emerald", "hl-bad-prev"));
+    }
+
+    // Pre-v4 projection (syncProjectionVersion == 3 with truncated quote) replays once and promotes.
+    {
+        std::filesystem::path ann_file;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(tmp.path / "search")) {
+            if (entry.is_regular_file() && entry.path().filename() == "annotations.json") {
+                ann_file = entry.path();
+                break;
+            }
+        }
+        assert(!ann_file.empty());
+        Json persisted;
+        {
+            std::ifstream in(ann_file);
+            persisted = Json::parse(in);
+        }
+        persisted["syncProjectionVersion"] = 3;
+        for (auto& aj : persisted["annotations"]) {
+            if (aj["id"] == "hl-600") aj["quote"] = q600.substr(0, 512);
+        }
+        {
+            std::ofstream out(ann_file);
+            out << persisted.dump(2) << "\n";
+        }
+        holos::SyncStore sync(tmp.path / "sync");
+        holos::LibrarySearchStore upgraded(tmp.path / "search", true);
+        assert(upgraded.sync_annotations_from("owner-a", sync) == 10);
+        assert_all_four_formats(upgraded, "hl-600", q600);
+        assert(search_has(upgraded, "quartz", "hl-600"));
+        std::ifstream in(ann_file);
+        assert(Json::parse(in).at("syncProjectionVersion") == 4);
+    }
+
+    std::cout << "[PASS] test_s187_promote_full_locator_quote_for_search_and_export\n";
+}
+
+void test_s194_soft_hyphen_in_books_and_synced_annotations() {
+    const std::string shy = "\xC2\xAD"; // U+00AD
+    const std::string word_plain = "бібліотека";
+    const std::string word_shy = "бібліо" + shy + "тека";
+    const std::string word_hyph = "бібліо-тека";
+    const std::string sha = "1941941941941941941941941941941941941941941941941941941941941941";
+
+    auto verify_books = [&](const auto& request) {
+        for (bool accent_insensitive : {false, true}) {
+            for (const std::string& q : {word_plain, word_shy}) {
+                const auto res = request("POST", "/v1/search/query", Json{
+                    {"query", q},
+                    {"scope", "books"},
+                    {"accentInsensitive", accent_insensitive},
+                    {"bookId", "shy-demo"},
+                }.dump());
+                assert(res["hits"].size() == 2);
+                bool saw_b0 = false, saw_b1 = false;
+                for (const auto& h : res["hits"]) {
+                    const int bid = h["blockId"].template get<int>();
+                    assert(bid == 0 || bid == 1);
+                    if (bid == 0) {
+                        assert(h["matchOffsetUtf16"] == 0);
+                        assert(h["matchLengthUtf16"] == 11);
+                        assert(h["snippet"] == word_shy);
+                        saw_b0 = true;
+                    } else {
+                        assert(h["matchOffsetUtf16"] == 0);
+                        assert(h["matchLengthUtf16"] == 10);
+                        assert(h["snippet"] == word_plain);
+                        saw_b1 = true;
+                    }
+                }
+                assert(saw_b0 && saw_b1);
+            }
+        }
+    };
+
+    // Clean dedicated fixture matching the card (blocks 0, 1, 2) + extra control + reopen + synced highlight.
+    TempDir clean_tmp("s194_clean");
+    const std::string loc_json = Json{
+        {"v", 1}, {"pub", "pub-s194"}, {"sha", sha},
+        {"si", 0}, {"href", "ch1.xhtml"}, {"occ", 0}, {"bi", 0},
+        {"unit", "utf16_code_unit"}, {"s", 0}, {"e", 11}, {"q", word_shy},
+    }.dump();
+
+    with_search_gateway(clean_tmp.path, [&](const auto& request) {
+        request("PUT", "/v1/search/books/shy-demo", Json{
+            {"title", "Demo"},
+            {"chapters", Json::array({{
+                {"index", 0},
+                {"blocks", Json::array({
+                    {{"blockId", 0}, {"text", word_shy}},
+                    {{"blockId", 1}, {"text", word_plain}},
+                    {{"blockId", 2}, {"text", word_hyph}},
+                })},
+            }})},
+        }.dump());
+        verify_books(request);
+
+        // Extra control: consecutive soft hyphens + combining acute stress mark.
+        const std::string word_dbl_shy_stress = "бібліо" + shy + shy + "\xCC\x81тека";
+        request("PUT", "/v1/search/books/shy-extra", Json{
+            {"title", "Extra"},
+            {"chapters", Json::array({{
+                {"index", 0},
+                {"blocks", Json::array({
+                    {{"blockId", 0}, {"text", word_dbl_shy_stress}},
+                    {{"blockId", 1}, {"text", word_hyph}},
+                })},
+            }})},
+        }.dump());
+        const auto rx = request("POST", "/v1/search/query", Json{
+            {"query", word_plain},
+            {"scope", "books"},
+            {"accentInsensitive", true},
+            {"bookId", "shy-extra"},
+        }.dump());
+        assert(rx["hits"].size() == 1);
+        assert(rx["hits"][0]["blockId"] == 0);
+        assert(rx["hits"][0]["matchOffsetUtf16"] == 0);
+        assert(rx["hits"][0]["matchLengthUtf16"] == 13);
+
+        // Push synced highlight containing U+00AD and verify annotation-scope search + unchanged quote/locator.
+        request("POST", "/v1/sync/events", Json{
+            {"deviceId", "dev-s194"},
+            {"deviceLabel", "Phone"},
+            {"events", Json::array({{
+                {"eventId", "ev-s194-1"}, {"entityType", "annotation"}, {"syncId", "ann-s194"},
+                {"bookSha256", sha}, {"editionGroupId", "work:shy"}, {"baseRevision", 0},
+                {"op", "upsert"}, {"clientUpdatedAtMs", 1767225600000LL},
+                {"payload", {
+                    {"kind", "highlight"}, {"colorHex", "#FDE047"},
+                    {"spineIndex", 0}, {"blockIndex", 0},
+                    {"startOffset", 0}, {"endOffset", 11},
+                    {"quote", word_shy}, {"noteText", ""},
+                    {"locatorJson", loc_json},
+                }},
+            }})},
+        }.dump());
+
+        for (bool accent_insensitive : {false, true}) {
+            for (const std::string& q : {word_plain, word_shy}) {
+                const auto ares = request("POST", "/v1/search/query", Json{
+                    {"query", q},
+                    {"scope", "annotations"},
+                    {"accentInsensitive", accent_insensitive},
+                }.dump());
+                assert(ares["hits"].size() == 1);
+                assert(ares["hits"][0]["id"] == "ann-s194");
+                assert(ares["hits"][0]["matchOffsetUtf16"] == 0);
+                assert(ares["hits"][0]["matchLengthUtf16"] == 11);
+            }
+        }
+        const auto exp = request("GET", "/v1/annotations/export?format=json", "");
+        bool found = false;
+        for (const auto& a : exp["annotations"]) {
+            if (a["id"] == "ann-s194") {
+                assert(a["quote"] == word_shy);
+                assert(a["locator"]["readerLocator"]["q"] == word_shy);
+                assert(a["locator"]["utf16Start"] == 0);
+                assert(a["locator"]["utf16End"] == 11);
+                found = true;
+            }
+        }
+        assert(found);
+    });
+
+    // Reopen fresh gateway on the same persisted directory and verify postings rebuilt cleanly.
+    with_search_gateway(clean_tmp.path, [&](const auto& request) {
+        verify_books(request);
+        const auto ares = request("POST", "/v1/search/query", Json{
+            {"query", word_plain},
+            {"scope", "annotations"},
+            {"accentInsensitive", true},
+        }.dump());
+        assert(ares["hits"].size() == 1);
+        assert(ares["hits"][0]["id"] == "ann-s194");
+        assert(ares["hits"][0]["matchOffsetUtf16"] == 0);
+        assert(ares["hits"][0]["matchLengthUtf16"] == 11);
+    });
+
+    std::cout << "[PASS] test_s194_soft_hyphen_in_books_and_synced_annotations\n";
+}
+
+void test_s182_preserve_devanagari_nonspacing_vowel_signs() {
+    TempDir tmp("s182_devanagari");
+    const std::string emoji_prefix = "\xF0\x9F\x99\x82 "; // U+1F642 (2 UTF-16 units) + space (1 unit) = 3
+    struct WordCase {
+        int id;
+        const char* word;
+        std::int32_t utf16_len;
+    };
+    const WordCase words[] = {
+        {1, "पुल", 3},
+        {2, "पल", 2},
+        {3, "फूल", 3},
+        {4, "फल", 2},
+    };
+
+    with_search_gateway(tmp.path, [&](const auto& request) {
+        Json blocks = Json::array();
+        for (const auto& w : words) {
+            blocks.push_back({{"blockId", w.id}, {"text", emoji_prefix + w.word}});
+        }
+        // Accent folding controls: cafe/café and замок/за́мок.
+        blocks.push_back({{"blockId", 5}, {"text", "caf\xC3\xA9"}});
+        blocks.push_back({{"blockId", 6}, {"text", "за\xCC\x81мок"}});
+
+        request("PUT", "/v1/search/books/vowel-sign-fixture", Json{
+            {"title", "Vowel sign fixture"},
+            {"language", "hi"},
+            {"chapters", Json::array({{{"index", 0}, {"blocks", std::move(blocks)}}})},
+        }.dump());
+
+        for (const auto& w : words) {
+            const std::string ann_id = "ann-s182-" + std::to_string(w.id);
+            request("PUT", "/v1/annotations/" + ann_id, Json{
+                {"id", ann_id},
+                {"bookId", "vowel-sign-fixture"},
+                {"editionId", "vowel-sign-fixture"},
+                {"bookTitle", "Vowel sign fixture"},
+                {"locator", {{"chapterIndex", 0}, {"blockId", w.id}, {"utf16Start", 3}, {"utf16End", 3 + w.utf16_len}}},
+                {"note", emoji_prefix + w.word},
+                {"quote", ""},
+            }.dump());
+        }
+
+        for (const bool accent_insensitive : {true, false}) {
+            for (const auto& w : words) {
+                const std::string expected_snippet = emoji_prefix + w.word;
+                const auto br = request("POST", "/v1/search/query", Json{
+                    {"query", w.word},
+                    {"scope", "book"},
+                    {"bookId", "vowel-sign-fixture"},
+                    {"accentInsensitive", accent_insensitive},
+                }.dump());
+                assert(br["hits"].size() == 1);
+                assert(br["hits"][0]["blockId"] == w.id);
+                assert(br["hits"][0]["matchOffsetUtf16"] == 3);
+                assert(br["hits"][0]["matchLengthUtf16"] == w.utf16_len);
+                assert(br["hits"][0]["snippet"] == expected_snippet);
+
+                const auto ar = request("POST", "/v1/search/query", Json{
+                    {"query", w.word},
+                    {"scope", "annotations"},
+                    {"bookId", "vowel-sign-fixture"},
+                    {"accentInsensitive", accent_insensitive},
+                }.dump());
+                assert(ar["hits"].size() == 1);
+                assert(ar["hits"][0]["id"] == "ann-s182-" + std::to_string(w.id));
+                assert(ar["hits"][0]["matchOffsetUtf16"] == 3);
+                assert(ar["hits"][0]["matchLengthUtf16"] == w.utf16_len);
+                assert(ar["hits"][0]["snippet"] == expected_snippet);
+            }
+        }
+
+        // Verify omitted accentInsensitive defaults to true and still distinguishes पुल/पल/फूल/फल.
+        for (const auto& w : words) {
+            const auto dr = request("POST", "/v1/search/query", Json{
+                {"query", w.word},
+                {"scope", "book"},
+                {"bookId", "vowel-sign-fixture"},
+            }.dump());
+            assert(dr["hits"].size() == 1);
+            assert(dr["hits"][0]["blockId"] == w.id);
+        }
+
+        // Latin accent & Ukrainian stress controls stay folded in default mode, distinct in sensitive mode.
+        const auto cafe_def = request("POST", "/v1/search/query", Json{
+            {"query", "cafe"}, {"scope", "book"}, {"bookId", "vowel-sign-fixture"},
+        }.dump());
+        assert(cafe_def["hits"].size() == 1 && cafe_def["hits"][0]["blockId"] == 5);
+        const auto cafe_sens = request("POST", "/v1/search/query", Json{
+            {"query", "cafe"}, {"scope", "book"}, {"bookId", "vowel-sign-fixture"}, {"accentInsensitive", false},
+        }.dump());
+        assert(cafe_sens["hits"].empty());
+
+        const auto zamok_def = request("POST", "/v1/search/query", Json{
+            {"query", "замок"}, {"scope", "book"}, {"bookId", "vowel-sign-fixture"},
+        }.dump());
+        assert(zamok_def["hits"].size() == 1 && zamok_def["hits"][0]["blockId"] == 6);
+        const auto zamok_sens = request("POST", "/v1/search/query", Json{
+            {"query", "замок"}, {"scope", "book"}, {"bookId", "vowel-sign-fixture"}, {"accentInsensitive", false},
+        }.dump());
+        assert(zamok_sens["hits"].empty());
+    });
+
+    std::cout << "[PASS] test_s182_preserve_devanagari_nonspacing_vowel_signs\n";
+}
+
 } // namespace
 
 int main() {
@@ -3146,6 +3779,10 @@ int main() {
     test_s167_deleted_sync_annotation_consistency_across_rebuild();
     test_s175_preserve_quote_context_and_spine_occurrence_in_json_export();
     test_s178_reader_locator_unit_exposed_as_offset_unit();
+    test_s186_preserve_payload_created_at_ms();
+    test_s187_promote_full_locator_quote_for_search_and_export();
+    test_s194_soft_hyphen_in_books_and_synced_annotations();
+    test_s182_preserve_devanagari_nonspacing_vowel_signs();
     std::cout << "ALL C13 EXPORT & SEARCH TESTS PASSED\n";
     return 0;
 }

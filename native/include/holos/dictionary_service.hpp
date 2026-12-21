@@ -79,6 +79,8 @@ struct DictionaryLookupResponse {
     std::string translation;
     std::size_t total_matches = 0;
     std::size_t returned_matches = 0;
+    // True when additional matches remain after the returned page
+    // (returned_matches < total_matches - min(offset, total_matches)) for both Lookup and Translate.
     bool truncated = false;
     std::vector<DictionaryEntry> entries;
 };

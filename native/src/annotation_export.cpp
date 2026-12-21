@@ -363,7 +363,7 @@ std::string render_text(
         out += "Chapter: " + (item.locator.chapter_title.empty()
             ? std::to_string(item.locator.chapter_index)
             : item.locator.chapter_title) + "\n";
-        out += "Annotation ID: " + item.id + "\n";
+        out += "Annotation ID: " + item.id + (item.deleted ? " [DELETED]\n" : "\n");
         out += "Locator: " + format_locator_inline(item.locator) + "\n";
         if (!item.created_at.empty()) out += "Created: " + item.created_at + "\n";
         if (!item.updated_at.empty()) out += "Updated: " + item.updated_at + "\n";
@@ -396,8 +396,10 @@ std::string render_html(
             const std::string status = effective_annotation_anchor_status(item.locator);
             out += "<article data-annotation-id=\"" + html_escape(item.id)
                 + "\" data-book-id=\"" + html_escape(item.book_id)
-                + "\" data-anchor-status=\"" + status + "\">\n";
-            out += "  <h2>" + html_escape(item.book_title.empty() ? item.book_id : item.book_title) + "</h2>\n";
+                + "\" data-anchor-status=\"" + status
+                + "\" data-deleted=\"" + (item.deleted ? "true" : "false") + "\">\n";
+            out += "  <h2>" + html_escape(item.book_title.empty() ? item.book_id : item.book_title)
+                + (item.deleted ? " [DELETED]" : "") + "</h2>\n";
             if (!item.locator.chapter_title.empty()) {
                 out += "  <h3>" + html_escape(item.locator.chapter_title) + "</h3>\n";
             }

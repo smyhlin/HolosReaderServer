@@ -315,7 +315,12 @@ private:
                         }
                         const auto prior_stage = failure;
                         failure = "artifact_write_failed";
-                        writer.append(pcm);
+                        try {
+                            writer.append(pcm);
+                        } catch (const ChapterLimitError&) {
+                            failure = "output_limit";
+                            throw;
+                        }
                         failure = prior_stage;
                         job->pcm_bytes += pcm.size_bytes();
                         return true;

@@ -207,7 +207,7 @@ When configured with `--dictionary-dir <path>` (or `HOLOS_DICTIONARY_DIR`) along
 - **Endpoint** (`POST /v1/dictionary/lookup`, Bearer auth required):
   - Accepts JSON `{"text": "<word or phrase>", "source_lang": "de", "target_lang": "uk", "mode": "translate", "allow_external_transfer": false, "approved_context": "<optional bounded snippet>", "offset": 0, "limit": 100}` when the corresponding pack and mode are installed. Discover supported directions and modes from `dictionary.languagePairs` without sending any lookup text. `source_lang: "auto"` uses script detection, which cannot distinguish Latin-script languages such as English and German; send an explicit advertised source when the user chooses one.
   - Applies canonical Unicode NFC normalization to pack headwords and lookup queries (while echoing the submitted spelling in `query`), normalizes Ukrainian apostrophe variants (`'`, `’`, `ʼ`), strips combining acute stress marks (`\u0301`) for lemma resolution while prioritizing matching stressed homographs (`за́мок` vs `замо́к`) — including consulting compatible same-source bilingual fallbacks in same-language `lookup` mode when primary monolingual packs lack the requested stressed form — and resolves common Ukrainian/English inflections.
-  - Returns `200` with structured `entries` (strictly bounded to at most `100` entries and `128 KiB` (`131072` bytes) serialized JSON per response, including the envelope and first entry at any `offset`), `status` (`"found"`, `"ambiguous"`, `"not_found"`), `mode`, `source_id`, `source_version`, `external_transfer: false`, `privacy_policy`, `context_used`, `translation`, `total_matches`, `returned_matches`, and `truncated`; `422 {"error":"unsupported_language_pair"}` when the requested language pair or translation direction is unavailable; or bounded `422 {"error":"dictionary_response_too_large","max_response_bytes":131072,...}` when even the first matching row at the requested `offset` exceeds the `128 KiB` serialized response cap (distinct from `200 {"status":"not_found"}`).
+  - Returns `200` with structured `entries` (strictly bounded to at most `100` entries and `128 KiB` (`131072` bytes) serialized JSON per response, including the envelope and first entry at any `offset`), `status` (`"found"`, `"ambiguous"`, `"not_found"`), `mode`, `source_id`, `source_version`, `external_transfer: false`, `privacy_policy`, `context_used`, `translation`, `total_matches`, `returned_matches`, and `truncated` (forward-only: `true` when additional matches remain after the returned page, i.e. `returned_matches < total_matches - min(offset, total_matches)`, for both `"lookup"` and `"translate"`); `422 {"error":"unsupported_language_pair"}` when the requested language pair or translation direction is unavailable; or bounded `422 {"error":"dictionary_response_too_large","max_response_bytes":131072,...}` when even the first matching row at the requested `offset` exceeds the `128 KiB` serialized response cap (distinct from `200 {"status":"not_found"}`).
 - **Privacy & independence**: Queried words and optional `approved_context` are never logged or retained on disk. Lookups run independently of live or offline narration jobs.
 
 ## Opt-in library search & annotation export (`--search-store`)
@@ -221,3 +221,28 @@ When configured with `--search-store <path>` alongside authentication, the gatew
 - **Search hits (`GET/POST /v1/search/query`)**: Each hit preserves source coordinates (`matchOffsetUtf16`, `matchLengthUtf16`) for jump-to-position and reports snippet-relative UTF-16 highlight coordinates (`snippetMatchOffsetUtf16`, `snippetMatchLengthUtf16`, `snippetMatchTruncated`). Long matched phrases keep the opening match visible inside the bounded snippet.
 - **Annotation anchors & export (`GET/PUT/DELETE /v1/annotations*`, `GET/POST /v1/annotations/export`)**: Missing, empty, or unplaced (`chapterIndex < 0` or `blockId < 0`) locators and zero-evidence default coordinates are normalized to `anchorStatus: "unresolved"` (preserving original evidence) and excluded when `includeUnresolved=false`. In `POST /v1/annotations/export`, omitting `annotationIds` exports the full matching scope while supplying an explicit empty array `annotationIds: []` returns zero annotations across Markdown, JSON, plain text, and HTML.
 - **Durability**: `books.json` and `annotations.json` are single atomic commit points (`0600` files, `O_NOFOLLOW`); `.generation` is maintained best-effort and authoritative generations are recovered on reopen. Storage failures return `503` separately from `400` malformed request errors.
+
+### Supertonic & Combined Deployment Compatibility (S191)
+
+Android Reader's "Test and save" check requires a **prepared primary voice** (`live.textModes` containing `reader-prepared-v1`). Standalone Supertonic 3 F1 is healthy for raw OpenAI/legacy requests but does **not** advertise a prepared primary voice, so pairing directly against standalone F1 is rejected without overwriting the saved endpoint.
+
+| Deployment Profile | Descriptor Keys | `live.textModes` | Sample Rate | Advertised Timing | Opus Eligibility |
+| --- | --- | --- | --- | --- | --- |
+| Standalone Supertonic 3 F1 | `live` only (no prepared primary) | omitted / legacy only | 44,100 Hz | none / unverified | no |
+| Combined Holos + prepared Supertonic (native) | `live`, `offline`, `preparedVoiceCatalog` | includes `reader-prepared-v1` | 44,100 Hz | sentence/word when emitted | eligible when supported |
+| Combined Holos + negotiated mixed Supertonic | `live`, `offline`, `mixedVoiceCatalog` | includes `reader-prepared-v1` | 48,000 Hz | sentence/word when emitted | eligible (Opus profile) |
+
+Before pairing, verify `live.textModes` contains `reader-prepared-v1` and confirm the selected preset appears in the relevant `preparedVoiceCatalog` or `mixedVoiceCatalog`. See `docs/operations.md` for combined deployment setup; do not relax client validation or fall back to raw book text.
+
+### Optional Timing Sidecar 404 vs. Explicit Block Track (S193)
+
+When a saved chapter's optional timing sidecar returns `404 Not Found`:
+
+- The ready audio chapter supplies **no verified timing spans**.
+- Block navigation remains available from the chapter's sample index.
+- In Word highlighting mode, Reader may display local word-timeline **estimates** derived from the available word timeline (never claiming verified word alignment).
+
+By contrast, when a valid sidecar returns an **explicit block-only track** or a **per-block downgraded invalid span**:
+
+- The affected block receives **no estimated word highlight**.
+- Valid neighboring sentence/word tracks in the same sidecar remain usable.

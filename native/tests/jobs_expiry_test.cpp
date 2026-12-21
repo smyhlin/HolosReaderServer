@@ -1,12 +1,16 @@
 #include "jobs.hpp"
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -482,9 +486,242 @@ void run_s80_chapter_limit_maps_to_output_limit() {
             "s80 failed chapter must not publish chapter.wav.ready");
 }
 
+void run_s188_pcm_limit_classification() {
+    // At 24 kHz mono PCM16, the chapter cap is 256 MiB (134,217,728 frames).
+    // 677 blocks of 192,000 speech frames + 6,240 pause frames = 134,208,480 frames,
+    // leaving 9,248 frames for the 678th and final block:
+    //   - 3,008 speech frames + 6,240 pause frames = exact fit (ready)
+    //   - 3,009 speech frames + 6,240 pause frames = 1-frame pause overrun (output_limit)
+    //   - 9,249 speech frames = 1-frame speech overrun (output_limit)
+    class BoundaryEngine final : public holos::Engine {
+        bool catch_exceptions_;
+        std::size_t speech_frames_;
+    public:
+        BoundaryEngine(bool catch_exceptions, std::size_t speech_frames)
+            : catch_exceptions_(catch_exceptions), speech_frames_(speech_frames) {}
+        std::string_view backend() const noexcept override { return "onnx-test"; }
+        holos::EngineResult synthesize(std::string_view text, float, holos::PcmSink& sink) override {
+            static const std::vector<std::int16_t> full_block(192000, 0);
+            static const std::vector<std::int16_t> small_block(64, 1);
+            static const std::vector<std::int16_t> final_buf(192000, 0);
+            const std::span<const std::int16_t> payload =
+                (text == "full")
+                    ? std::span<const std::int16_t>(full_block)
+                    : (text == "small")
+                        ? std::span<const std::int16_t>(small_block)
+                        : std::span<const std::int16_t>(final_buf.data(), speech_frames_);
+            try {
+                if (!sink.send(payload)) return holos::EngineResult::cancelled;
+                return holos::EngineResult::completed;
+            } catch (...) {
+                if (catch_exceptions_) return holos::EngineResult::failed;
+                throw;
+            }
+        }
+    };
+
+    auto make_boundary_chapters = [](const std::shared_ptr<holos::Engine>& engine,
+                                     std::size_t full_blocks,
+                                     bool include_leading_small_chapter) {
+        std::vector<holos::Chapter> chapters;
+        int chapter_id = 1;
+        if (include_leading_small_chapter) {
+            holos::Block b{1, {holos::Segment{"small", engine}}};
+            chapters.push_back(holos::Chapter{chapter_id++, {std::move(b)}, {}});
+        }
+        holos::Chapter ch;
+        ch.id = chapter_id;
+        ch.blocks.reserve(full_blocks + 1);
+        for (std::size_t i = 0; i < full_blocks; ++i) {
+            ch.blocks.push_back(holos::Block{static_cast<int>(i + 1), {holos::Segment{"full", engine}}});
+        }
+        ch.blocks.push_back(holos::Block{static_cast<int>(full_blocks + 1), {holos::Segment{"final", engine}}});
+        chapters.push_back(std::move(ch));
+        return chapters;
+    };
+
+    const struct Case {
+        const char* name;
+        std::size_t final_frames;
+        const char* expected_state;
+        const char* expected_failure;
+    } cases[] = {
+        {"exact_fit", 3008, "ready", ""},
+        {"pause_overrun_1", 3009, "failed", "output_limit"},
+        {"speech_overrun_1", 9249, "failed", "output_limit"},
+    };
+
+    auto run_format = [&](bool ogg_opus) {
+        const std::string fmt = ogg_opus ? "ogg_opus" : "wav";
+        for (bool catch_exc : {false, true}) {
+            const std::string mode = catch_exc ? "catching" : "direct";
+            for (const auto& c : cases) {
+                auto engine = std::make_shared<BoundaryEngine>(catch_exc, c.final_frames);
+                holos::Jobs jobs;
+                const std::string key = "s188-" + fmt + "-" + mode + "-" + c.name;
+                std::string job_id;
+                {
+                    std::lock_guard lock(jobs.mutex);
+                    job_id = jobs.create(make_boundary_chapters(engine, 677, false),
+                                         false, 1.0, false, key, "fp-" + key, "r1", "",
+                                         engine->rate(), false, ogg_opus);
+                    require(!job_id.empty(), key + ": create job");
+                }
+                const auto deadline = std::chrono::steady_clock::now() + 180s;
+                std::string state;
+                while (std::chrono::steady_clock::now() < deadline) {
+                    {
+                        std::lock_guard lock(jobs.mutex);
+                        auto job = jobs.lookup(job_id);
+                        if (job && (job->state == "ready" || job->state == "failed")) {
+                            state = job->state;
+                            break;
+                        }
+                    }
+                    std::this_thread::sleep_for(5ms);
+                }
+                std::lock_guard lock(jobs.mutex);
+                auto job = jobs.lookup(job_id);
+                require(job != nullptr, key + ": job present");
+                require(state == c.expected_state,
+                        key + ": expected state " + c.expected_state + ", got " + state);
+                require(job->failure == c.expected_failure,
+                        key + ": expected failure '" + c.expected_failure + "', got '" + std::string(job->failure) + "'");
+                const auto ready_path = job->dir / "1" / "chapter.wav.ready";
+                if (std::string_view(c.expected_state) == "ready") {
+                    require(std::filesystem::exists(ready_path), key + ": ready marker must exist");
+                } else {
+                    require(!std::filesystem::exists(ready_path), key + ": failed chapter must not have ready marker");
+                }
+            }
+        }
+    };
+
+    run_format(false);
+#ifdef HOLOS_OGG_OPUS
+    run_format(true);
+#endif
+
+    // Batch check: chapter 1 succeeds and remains available when chapter 2 hits output_limit
+    // through a Holos-style exception-catching engine.
+    for (bool ogg_opus : {false
+#ifdef HOLOS_OGG_OPUS
+                          , true
+#endif
+    }) {
+        const std::string fmt = ogg_opus ? "ogg_opus" : "wav";
+        auto engine = std::make_shared<BoundaryEngine>(true, 9249);
+        holos::Jobs jobs;
+        const std::string key = "s188-batch-" + fmt;
+        std::string job_id;
+        {
+            std::lock_guard lock(jobs.mutex);
+            job_id = jobs.create(make_boundary_chapters(engine, 677, true),
+                                 true, 1.0, false, key, "fp-" + key, "r1", "",
+                                 engine->rate(), false, ogg_opus);
+            require(!job_id.empty(), key + ": create batch job");
+        }
+        const auto deadline = std::chrono::steady_clock::now() + 180s;
+        std::string state;
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                std::lock_guard lock(jobs.mutex);
+                auto job = jobs.lookup(job_id);
+                if (job && (job->state == "ready" || job->state == "failed")) {
+                    state = job->state;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(5ms);
+        }
+        std::lock_guard lock(jobs.mutex);
+        auto job = jobs.lookup(job_id);
+        require(job != nullptr && state == "failed", key + ": batch failed on chapter 2");
+        require(job->failure == "output_limit",
+                key + ": expected output_limit, got " + std::string(job->failure));
+        require(job->completed_chapters == 1, key + ": chapter 1 must remain completed");
+        require(std::filesystem::exists(job->dir / "1" / "chapter.wav.ready"),
+                key + ": chapter 1 ready marker must remain available");
+        require(!std::filesystem::exists(job->dir / "2" / "chapter.wav.ready"),
+                key + ": failed chapter 2 must have no ready marker");
+    }
+
+    // Genuine write error check in an isolated child process using RLIMIT_FSIZE.
+    // Chapter 1 (64 speech + 6,240 pause = 12,608 PCM bytes + 44 header = 12,652 bytes) fits under 32 KiB.
+    // Chapter 2 (32,768 speech frames = 65,536 bytes) exceeds 32 KiB and triggers EFBIG inside writer.append().
+    for (bool catch_exc : {false, true}) {
+        const pid_t pid = ::fork();
+        require(pid >= 0, "s188 fork for genuine write error test");
+        if (pid == 0) {
+            try {
+                ::signal(SIGXFSZ, SIG_IGN);
+                rlimit lim{};
+                lim.rlim_cur = 32768;
+                lim.rlim_max = 32768;
+                if (::setrlimit(RLIMIT_FSIZE, &lim) != 0) _exit(2);
+
+                class DiskFaultEngine final : public holos::Engine {
+                    bool catch_exceptions_;
+                public:
+                    explicit DiskFaultEngine(bool catch_exceptions) : catch_exceptions_(catch_exceptions) {}
+                    std::string_view backend() const noexcept override { return "onnx-test"; }
+                    holos::EngineResult synthesize(std::string_view text, float, holos::PcmSink& sink) override {
+                        const std::vector<std::int16_t> samples(text == "small" ? 64 : 32768, 1);
+                        try {
+                            if (!sink.send(samples)) return holos::EngineResult::cancelled;
+                            return holos::EngineResult::completed;
+                        } catch (...) {
+                            if (catch_exceptions_) return holos::EngineResult::failed;
+                            throw;
+                        }
+                    }
+                };
+
+                auto engine = std::make_shared<DiskFaultEngine>(catch_exc);
+                holos::Jobs jobs;
+                std::vector<holos::Chapter> chapters;
+                chapters.push_back(holos::Chapter{1, {holos::Block{1, {holos::Segment{"small", engine}}}}, {}});
+                chapters.push_back(holos::Chapter{2, {holos::Block{1, {holos::Segment{"big", engine}}}}, {}});
+                std::string job_id;
+                {
+                    std::lock_guard lock(jobs.mutex);
+                    const std::string key = catch_exc ? "s188-io-catching" : "s188-io-direct";
+                    job_id = jobs.create(std::move(chapters), true, 1.0, false,
+                                         key, "fp-" + key, "r1", "", engine->rate(), false, false);
+                    if (job_id.empty()) _exit(3);
+                }
+                wait_for_state(jobs, job_id, "failed");
+                std::lock_guard lock(jobs.mutex);
+                auto job = jobs.lookup(job_id);
+                if (!job) _exit(4);
+                if (job->failure != "artifact_write_failed") {
+                    std::cerr << "s188 io expected artifact_write_failed, got " << job->failure << '\n';
+                    _exit(5);
+                }
+                if (job->completed_chapters != 1) {
+                    std::cerr << "s188 io expected completed_chapters=1, got " << job->completed_chapters << '\n';
+                    _exit(6);
+                }
+                if (!std::filesystem::exists(job->dir / "1" / "chapter.wav.ready")) _exit(7);
+                if (std::filesystem::exists(job->dir / "2" / "chapter.wav.ready")) _exit(8);
+                _exit(0);
+            } catch (const std::exception& e) {
+                std::cerr << "s188 io child exception: " << e.what() << '\n';
+                _exit(9);
+            }
+        }
+        int status = 0;
+        require(::waitpid(pid, &status, 0) == pid, "s188 waitpid");
+        require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                std::string("s188 genuine write error child failed (catch_exc=") +
+                (catch_exc ? "true" : "false") + "), exit=" + std::to_string(WEXITSTATUS(status)));
+    }
+}
+
 int main() {
     run_s79_named_owner_timing_generation();
     run_s80_chapter_limit_maps_to_output_limit();
+    run_s188_pcm_limit_classification();
 
     try {
         run_fake_clock_expiry();

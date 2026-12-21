@@ -22,7 +22,23 @@ All routes are authenticated. Request capabilities with `X-Holos-Voice-Enrollmen
 | `GET /v1/private-voices` | Lists the installation's current private Holos IDs. |
 | `DELETE /v1/private-voices/{id}` | Removes the voice and vector. An identical delete is idempotent. New synthesis or Save requests using the unavailable ID return `private_voice_unavailable`. Already admitted operations keep their exact shared vector and can finish. Prior job Retry returns the original receipt while the job is retained. |
 
-The service admits one encoder operation at a time and up to eight active voices. Completed records are published atomically and survive restart. A cancelled connection detected before publication leaves no catalog entry. A lost response after publication is recoverable with the same idempotency key. Original WAV bytes are used only in memory and are never retained by the service. The private store contains embeddings and minimal metadata, including a digest for idempotency. The deletion record retains metadata for retry and omits the embedding. Exclude this directory from application logs, Git, CI, and shared backups.
+The service admits one encoder operation at a time and defaults to up to **8 active private voices per owner**. In `--owners-file` (`HOLOS_OWNERS_FILE`) multi-owner deployments, each owner entry can override that default with `maxPrivateVoices` (inclusive range **1 through 64**; omit it to keep the default of 8). Completed records are published atomically and survive restart.
+
+**Quota and concurrency responses:**
+- `409 private_voice_limit`: the authenticated owner has reached their configured active private voice quota (default 8, or `maxPrivateVoices` between 1 and 64). Removing an active voice frees a slot immediately. Retrying an already-enrolled `PUT /v1/voice-enrollments/{key}` with identical WAV bytes reuses the existing receipt without consuming another slot.
+- `409 voice_enrollment_conflict`: the same 32-hex idempotency key was reused with different WAV bytes (or while conflicting with an existing key record).
+- `503 voice_encoder_busy`: the single in-process voice encoder slot is currently busy with another enrollment; retry after backoff.
+
+Example multi-owner configuration with non-default `maxPrivateVoices` overrides:
+```json
+{
+  "version": 1,
+  "owners": [
+    {"id": "owner-a", "role": "owner", "token": "<64-hex-token-a>", "maxPrivateVoices": 1},
+    {"id": "owner-b", "role": "owner", "token": "<64-hex-token-b>", "maxPrivateVoices": 9}
+  ]
+}
+``` A cancelled connection detected before publication leaves no catalog entry. A lost response after publication is recoverable with the same idempotency key. Original WAV bytes are used only in memory and are never retained by the service. The private store contains embeddings and minimal metadata, including a digest for idempotency. The deletion record retains metadata for retry and omits the embedding. Exclude this directory from application logs, Git, CI, and shared backups.
 
 Use the per-operation catalog version, stable ID and exact recipe in ordinary single-voice and adaptive role requests. Standard prepared playback uses 24 kHz for a private Holos voice. It can also join a 48 kHz mixed plan with Supertonic. If FlashSR is provisioned, it can use the 48 kHz FlashSR Holos profile in either plan. Contextual Stress and paragraph Dynamic Emotions use their existing prepared paths. The aggregate offline catalog recipe remains stable as private voices appear and disappear. It is supplemented by the precise per-segment voice recipe and plan digest. A changed or missing voice never falls back to a preset.
 

@@ -362,13 +362,57 @@ std::vector<std::string> candidate_lemmas(std::string_view raw_surface,
             if (norm.size() > 2 && norm.ends_with('s') && !norm.ends_with("ss")) {
                 add(norm.substr(0, norm.size() - 1), 10);
             }
+            auto is_en_vowel = [](char c) {
+                return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u';
+            };
+            auto is_en_consonant = [&](char c) {
+                return c >= 'a' && c <= 'z' && !is_en_vowel(c);
+            };
+            auto is_cvc_silent_e_stem = [&](std::string_view stem) {
+                // Single-vowel CVC stem (e.g. hop -> hoping/hoped, car -> caring/cared):
+                // because the final consonant was NOT doubled before -ing/-ed, silent-e (hope, care)
+                // is more plausible than the bare CVC stem (hop, car). Exclude w/x/y endings and
+                // double-vowel stems (read -> reading).
+                if (stem.size() < 3) return false;
+                const char c1 = stem[stem.size() - 1];
+                const char v = stem[stem.size() - 2];
+                const char c0 = stem[stem.size() - 3];
+                if (!is_en_consonant(c1) || c1 == 'w' || c1 == 'x' || c1 == 'y') return false;
+                if (!is_en_vowel(v)) return false;
+                if (!is_en_consonant(c0)) return false;
+                return true;
+            };
+            auto is_doubled_consonant_stem = [&](std::string_view stem) {
+                if (stem.size() < 3) return false;
+                const char c1 = stem[stem.size() - 1];
+                const char c2 = stem[stem.size() - 2];
+                return c1 == c2 && is_en_consonant(c1);
+            };
             if (norm.size() > 5 && norm.ends_with("ing")) {
-                add(norm.substr(0, norm.size() - 3), 12);
-                add(norm.substr(0, norm.size() - 3) + "e", 13);
+                const std::string stem = norm.substr(0, norm.size() - 3);
+                if (is_cvc_silent_e_stem(stem)) {
+                    add(stem + "e", 12);
+                    add(stem, 13);
+                } else {
+                    add(stem, 12);
+                    if (is_doubled_consonant_stem(stem)) {
+                        add(stem.substr(0, stem.size() - 1), 13);
+                    }
+                    add(stem + "e", 14);
+                }
             }
             if (norm.size() > 4 && norm.ends_with("ed")) {
-                add(norm.substr(0, norm.size() - 2), 12);
-                add(norm.substr(0, norm.size() - 1), 13);
+                const std::string stem = norm.substr(0, norm.size() - 2);
+                if (is_cvc_silent_e_stem(stem)) {
+                    add(stem + "e", 12);
+                    add(stem, 13);
+                } else {
+                    add(stem, 12);
+                    if (is_doubled_consonant_stem(stem)) {
+                        add(stem.substr(0, stem.size() - 1), 13);
+                    }
+                    add(norm.substr(0, norm.size() - 1), 14);
+                }
             }
         }
     }
@@ -447,10 +491,11 @@ std::string DictionaryService::normalize_for_lookup(std::string_view raw) {
     };
     std::size_t start = 0;
     std::size_t end = cps.size();
-    while (start < end && is_leading_trim(cps[start])) ++start;
-    while (end > start && is_trailing_trim(cps[end - 1])) --end;
-    while (start < end && (cps[start] == '\'' || cps[start] == '-')) ++start;
-    while (end > start && (cps[end - 1] == '\'' || cps[end - 1] == '-')) --end;
+    // S197: Trim the full outer run of punctuation, quotes/apostrophes, and hyphens
+    // iteratively so punctuation inside single quotes (e.g. ‘book.’, ‘замо́к!’) is stripped
+    // while internal apostrophes/hyphens and trailing combining vowel signs remain intact.
+    while (start < end && (is_leading_trim(cps[start]) || cps[start] == '\'' || cps[start] == '-')) ++start;
+    while (end > start && (is_trailing_trim(cps[end - 1]) || cps[end - 1] == '\'' || cps[end - 1] == '-')) --end;
 
     icu::UnicodeString out;
     bool prev_space = false;
@@ -582,7 +627,14 @@ void DictionaryService::load_pack_file(const std::filesystem::path& file_path, s
     std::map<std::string, std::string> headers;
     std::vector<std::vector<std::string>> rows;
 
-    std::istringstream lines(content);
+    std::string_view parse_view = content;
+    if (parse_view.size() >= 3 &&
+        static_cast<unsigned char>(parse_view[0]) == 0xEF &&
+        static_cast<unsigned char>(parse_view[1]) == 0xBB &&
+        static_cast<unsigned char>(parse_view[2]) == 0xBF) {
+        parse_view.remove_prefix(3);
+    }
+    std::istringstream lines{std::string(parse_view)};
     std::string line;
     while (std::getline(lines, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();

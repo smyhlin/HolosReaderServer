@@ -533,10 +533,12 @@ struct XmlElement {
     std::string name;
     XmlAttrs attrs;
     std::string text;
+    std::vector<std::string> ancestors;
 };
 
 std::vector<XmlElement> scan_xml_elements(std::string_view xml) {
     std::vector<XmlElement> result;
+    std::vector<std::string> stack;
     std::size_t i = 0;
     while (i < xml.size()) {
         const auto lt = xml.find('<', i);
@@ -559,9 +561,22 @@ std::vector<XmlElement> scan_xml_elements(std::string_view xml) {
             i = end + 2;
             continue;
         }
-        if (lt + 1 < xml.size() && (xml[lt + 1] == '!' || xml[lt + 1] == '/')) {
+        if (lt + 1 < xml.size() && xml[lt + 1] == '!') {
             const auto gt = xml.find('>', lt + 2);
             if (gt == std::string_view::npos) break;
+            i = gt + 1;
+            continue;
+        }
+        if (lt + 1 < xml.size() && xml[lt + 1] == '/') {
+            const auto gt = xml.find('>', lt + 2);
+            if (gt == std::string_view::npos) break;
+            const auto cname = local_tag_name(trim_ws(xml.substr(lt + 2, gt - (lt + 2))));
+            for (std::size_t k = stack.size(); k > 0; --k) {
+                if (stack[k - 1] == cname) {
+                    stack.resize(k - 1);
+                    break;
+                }
+            }
             i = gt + 1;
             continue;
         }
@@ -623,7 +638,8 @@ std::vector<XmlElement> scan_xml_elements(std::string_view xml) {
             }
             text = trim_ws(text);
         }
-        result.push_back(XmlElement{lname, std::move(attrs), std::move(text)});
+        result.push_back(XmlElement{lname, std::move(attrs), std::move(text), stack});
+        if (!self_closing && !lname.empty()) stack.push_back(lname);
         i = p + 1;
     }
     return result;
@@ -826,8 +842,18 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
         return trim_ws(t);
     };
     for (const auto& el : scan_xml_elements(*opf_xml)) {
+        const bool in_collection =
+            std::find(el.ancestors.begin(), el.ancestors.end(), "collection") != el.ancestors.end();
+        const bool in_package_metadata =
+            !in_collection &&
+            std::find(el.ancestors.begin(), el.ancestors.end(), "metadata") != el.ancestors.end();
         if (el.name == "package" && unique_id_ref.empty()) {
             unique_id_ref = el.attrs.get("unique-identifier");
+        } else if (el.name == "item" && !in_collection) {
+            ManifestItem item{el.attrs.get("id"), el.attrs.get("href"), el.attrs.get("media-type"), el.attrs.get("properties")};
+            if (!item.href.empty()) manifest.push_back(std::move(item));
+        } else if (!in_package_metadata) {
+            continue;
         } else if (el.name == "title" && !el.text.empty()) {
             titles.emplace_back(trim_ws(el.attrs.get("id")), el.text);
         } else if (el.name == "creator" && !el.text.empty()) {
@@ -883,9 +909,6 @@ void parse_epub_metadata(BoundedZip& zip, BookMetadata& meta) {
                     }
                 }
             }
-        } else if (el.name == "item") {
-            ManifestItem item{el.attrs.get("id"), el.attrs.get("href"), el.attrs.get("media-type"), el.attrs.get("properties")};
-            if (!item.href.empty()) manifest.push_back(std::move(item));
         }
     }
     // S164: Select dc:title refined as title-type=main (order-independent), falling back to first dc:title.

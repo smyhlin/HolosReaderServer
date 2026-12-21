@@ -2055,6 +2055,47 @@ int main() {
         require(nentry.find("<calibre:series_index>") == std::string::npos, "#185 NoPos does not borrow/synthesize index");
     }
 
+
+    // S199: EPUB 3 <collection role="index"><metadata>...</metadata></collection> must NOT override book title/author.
+    {
+        const auto s199_dir = std::filesystem::temp_directory_path() / ("holos_opds_s199_" + std::to_string(getpid()));
+        std::filesystem::remove_all(s199_dir);
+        std::filesystem::create_directories(s199_dir);
+        auto make_s199_epub = [](const std::string& collection_xml) {
+            const std::string container =
+                "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+                "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+            const std::string opf =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                "<package xmlns=\"http://www.idpf.org/2007/opf\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" version=\"3.0\" unique-identifier=\"uid\">"
+                "<metadata><dc:identifier id=\"uid\">urn:uuid:s199-test</dc:identifier>"
+                "<dc:title>Moonrise</dc:title><dc:creator>Taylor</dc:creator><dc:language>en</dc:language></metadata>"
+                "<manifest><item id=\"c1\" href=\"ch1.xhtml\" media-type=\"application/xhtml+xml\"/>"
+                "<item id=\"idx\" href=\"index.xhtml\" media-type=\"application/xhtml+xml\"/></manifest>"
+                "<spine><itemref idref=\"c1\"/></spine>"
+                + collection_xml +
+                "</package>";
+            return make_zip({
+                {"META-INF/container.xml", container},
+                {"OEBPS/content.opf", opf},
+                {"OEBPS/ch1.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Hello</p></body></html>"},
+                {"OEBPS/index.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Index</p></body></html>"},
+            });
+        };
+        const std::string col_both =
+            "<collection role=\"index\"><metadata>"
+            "<dc:title id=\"t\">Glossary Index</dc:title><meta refines=\"#t\" property=\"title-type\">main</meta>"
+            "<dc:creator id=\"c\">Blair</dc:creator><meta refines=\"#c\" property=\"role\" scheme=\"marc:relators\">aut</meta>"
+            "</metadata><link href=\"index.xhtml\"/></collection>";
+        write_bytes(s199_dir / "book.epub", make_s199_epub(col_both));
+        holos::OpdsCatalog cat(s199_dir);
+        const std::string feed = cat.render_feed(1, 10);
+        require(feed.find("<title>Moonrise</title>") != std::string::npos, "#199 book title Moonrise preserved");
+        require(feed.find("<name>Taylor</name>") != std::string::npos, "#199 book author Taylor preserved");
+        require(feed.find("Glossary Index") == std::string::npos, "#199 index title excluded");
+        require(feed.find("Blair") == std::string::npos, "#199 index creator excluded");
+    }
+
     std::cout << "opds_catalog_contract: PASS\n";
     return 0;
 }

@@ -1745,6 +1745,133 @@ void test_s189_english_ied_verbs_before_generic_ed() {
     }
 }
 
+
+void test_s197_s198_s200_wave2_dictionary_contracts() {
+    namespace fs = std::filesystem;
+    const auto base = fs::temp_directory_path() / ("holos_dict_w2_" + std::to_string(getpid()));
+    fs::remove_all(base);
+    fs::create_directories(base);
+
+    auto do_lookup = [](const holos::DictionaryService& svc,
+                        const std::string& text,
+                        const std::string& src,
+                        const std::string& dst,
+                        const std::string& mode) {
+        holos::DictionaryLookupRequest req;
+        req.text = text;
+        req.source_lang = src;
+        req.target_lang = dst;
+        req.mode = mode;
+        return svc.lookup(req);
+    };
+
+    // S198: UTF-8 BOM before first # source_lang header with CRLF
+    {
+        const auto d_plain = base / "s198_plain";
+        const auto d_bom = base / "s198_bom";
+        fs::create_directories(d_plain);
+        fs::create_directories(d_bom);
+        const std::string body =
+            "# source_lang: en\r\n"
+            "# target_lang: uk\r\n"
+            "# id: books\r\n"
+            "breakwater\tbreakwater\tnoun\tCoastal barrier\tхвилелом\r\n";
+        {
+            std::ofstream out(d_plain / "test.hdict", std::ios::binary);
+            out << body;
+        }
+        {
+            std::ofstream out(d_bom / "test.hdict", std::ios::binary);
+            out << "\xEF\xBB\xBF" << body;
+        }
+        holos::DictionaryService svc_plain(d_plain);
+        holos::DictionaryService svc_bom(d_bom);
+        assert(svc_plain.sources().size() == 1 && svc_bom.sources().size() == 1);
+        assert(svc_bom.sources()[0].id == "books");
+        assert(svc_bom.sources()[0].entry_count == 1);
+        assert(svc_bom.language_pairs().size() == svc_plain.language_pairs().size());
+        bool has_en_uk = false;
+        for (const auto& lp : svc_bom.language_pairs()) {
+            if (lp.source == "en" && lp.target == "uk") has_en_uk = true;
+        }
+        assert(has_en_uk);
+        const auto res = do_lookup(svc_bom, "breakwater", "en", "uk", "translate");
+        assert(res.status == "found");
+        assert(res.translation == "хвилелом");
+        assert(res.entries.size() == 1 && res.entries[0].lemma == "breakwater");
+    }
+
+    // S197 & S200: Outer single-quoted punctuation + English hoping/hopping/caring ranking
+    {
+        const auto d_en = base / "s197_s200";
+        fs::create_directories(d_en);
+        {
+            std::ofstream out(d_en / "en_uk.hdict", std::ios::binary);
+            out << "# source_lang: en\n# target_lang: uk\n"
+                << "book\tbook\tnoun\tprinted work\tкни́га\n"
+                << "hop\thop\tverb\tjump\tстрибати\n"
+                << "hope\thope\tverb\texpect\tсподіватися\n"
+                << "car\tcar\tnoun\tvehicle\tавтомобіль\n"
+                << "care\tcare\tverb\tbe concerned\tдбати\n"
+                << "read\tread\tverb\tread\tчитати\n"
+                << "call\tcall\tverb\tphone\tтелефонувати\n";
+        }
+        {
+            std::ofstream out(d_en / "uk_en.hdict", std::ios::binary);
+            out << "# source_lang: uk\n# target_lang: en\n"
+                << "замок\tза́мок\tnoun\tcastle\tcastle\n"
+                << "замок\tзамо́к\tnoun\tlock\tlock\n"
+                << "м'яч\tм'яч\tnoun\tball\tball\n"
+                << "книга\tкнига\tnoun\tbook\tbook\n";
+        }
+        holos::DictionaryService svc(d_en);
+
+        // S197
+        for (const std::string& mode : {"translate", "lookup"}) {
+            auto r_book = do_lookup(svc, "\xE2\x80\x98" "book.\xE2\x80\x99", "en", "uk", mode);
+            assert(r_book.status == "found" && !r_book.entries.empty() && r_book.entries[0].lemma == "book");
+            assert(r_book.query == "\xE2\x80\x98" "book.\xE2\x80\x99");
+
+            auto r_lock = do_lookup(svc, "\xE2\x80\x98замо\xCC\x81к!\xE2\x80\x99", "uk", "en", mode);
+            assert(!r_lock.entries.empty() && r_lock.entries[0].translation == "lock");
+
+            auto r_castle = do_lookup(svc, "\xE2\x80\x98за\xCC\x81мок!\xE2\x80\x99", "uk", "en", mode);
+            assert(!r_castle.entries.empty() && r_castle.entries[0].translation == "castle");
+
+            auto r_ball = do_lookup(svc, "'м\xE2\x80\x99яч!'", "uk", "en", mode);
+            assert(r_ball.status == "found" && !r_ball.entries.empty() && r_ball.entries[0].lemma == "м'яч");
+
+            auto r_knyha = do_lookup(svc, "\xE2\x80\x98книга,\xE2\x80\x99", "uk", "en", mode);
+            assert(r_knyha.status == "found" && !r_knyha.entries.empty() && r_knyha.entries[0].lemma == "книга");
+        }
+
+        // S200
+        for (const std::string& mode : {"translate", "lookup"}) {
+            for (const std::string& q : {"hoping", "hoped"}) {
+                auto r = do_lookup(svc, q, "en", "uk", mode);
+                assert(!r.entries.empty() && r.entries[0].lemma == "hope");
+                assert(r.translation == "сподіватися");
+            }
+            for (const std::string& q : {"hopping", "hopped"}) {
+                auto r = do_lookup(svc, q, "en", "uk", mode);
+                assert(!r.entries.empty() && r.entries[0].lemma == "hop");
+                assert(r.translation == "стрибати");
+            }
+            for (const std::string& q : {"caring", "cared"}) {
+                auto r = do_lookup(svc, q, "en", "uk", mode);
+                assert(!r.entries.empty() && r.entries[0].lemma == "care");
+                assert(r.translation == "дбати");
+            }
+            auto r_read = do_lookup(svc, "reading", "en", "uk", mode);
+            assert(!r_read.entries.empty() && r_read.entries[0].lemma == "read");
+            for (const std::string& q : {"calling", "called"}) {
+                auto r = do_lookup(svc, q, "en", "uk", mode);
+                assert(!r.entries.empty() && r.entries[0].lemma == "call");
+            }
+        }
+    }
+    fs::remove_all(base);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1768,6 +1895,7 @@ int main(int argc, char** argv) {
     test_s157_response_byte_cap_enforced_including_first_row();
     test_s181_dictionary_truncated_pagination();
     test_s189_english_ied_verbs_before_generic_ed();
+    test_s197_s198_s200_wave2_dictionary_contracts();
     std::cout << "dictionary_service_contract: PASS\n";
     return 0;
 }
